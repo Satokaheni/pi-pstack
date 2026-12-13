@@ -59,6 +59,8 @@ const WorkflowSchema = Type.Object({
 	interrogateRisky: Type.Boolean(),
 	curator: Type.Boolean(),
 	lessonsPerBrief: Type.Integer({ minimum: 0 }),
+	/** Extra tools the orchestrator may use besides its read-only set, such as read-only MCP tools. */
+	orchestratorAllowTools: Type.Array(Type.String()),
 }, { additionalProperties: false });
 
 export type WorkflowConfig = Static<typeof WorkflowSchema>;
@@ -90,6 +92,7 @@ export const DEFAULT_WORKFLOW: WorkflowConfig = {
 	interrogateRisky: true,
 	curator: true,
 	lessonsPerBrief: 10,
+	orchestratorAllowTools: [],
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>

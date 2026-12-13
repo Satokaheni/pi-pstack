@@ -1,14 +1,14 @@
 // Wires the epic state machine to Pi: role spawns, result routing, the epic tool, the commands and orchestrator mode. effects.ts applies the effects.
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
 import { epicStatus, extensionFacts, resolveTestCommand, rolePrompt } from "./briefs.ts";
+import type { PiLink } from "./core.ts";
 import { Effects, type OrchestratorDeps } from "./effects.ts";
 import {
 	approve,
 	checkSpawn,
-	readyStories,
 	recordExit,
 	recordReview,
 	recordSpawn,
@@ -19,7 +19,6 @@ import {
 	storyOf,
 	waitingOnMerge,
 	type Effect,
-	type EpicPhase,
 	type EpicSize,
 	type EpicState,
 	type Step,
@@ -27,14 +26,15 @@ import {
 } from "./epic.ts";
 import { recentLessons } from "./lessons.ts";
 import { resolveRoleModel, shortModel, type ModelContext } from "./models.ts";
-import { isWriteCommand, ORCHESTRATOR_REMOVED_TOOLS } from "./orchestrator-mode.ts";
+import { ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import type { ExtraPrs } from "./pr-state.ts";
 import { ReviewResultSchema, schemaForStage, type Finding } from "./results.ts";
+import { nextSteps, planPending, spawnProblem, stageOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 import { ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
-import { DEFAULT_WORKFLOW, loadWorkflow, type StageKey, type WorkflowConfig } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
 
 export interface RoleTaskParams {
 	role: string;
@@ -44,6 +44,9 @@ export interface RoleTaskParams {
 	model?: string;
 	readonly?: boolean;
 	subagent_type?: string;
+	worktree?: boolean;
+	base_branch?: string;
+	cwd?: string;
 	run_in_background?: boolean;
 }
 
@@ -58,31 +61,24 @@ export interface EpicToolParams {
 type Ctx = ExtensionContext & ModelContext;
 
 const RERUN_TIMEOUT = 120_000;
-const EPIC_STAGE: Partial<Record<EpicPhase, StageKey>> = {
-	spec: "spec",
-	"spec-review": "spec-review",
-	split: "split",
-	issues: "issues",
-	curate: "curator",
-};
-const REMOVED: readonly string[] = ORCHESTRATOR_REMOVED_TOOLS;
 const BLOCK_REASON =
-	"Orchestrator mode: the main session never changes files. Delegate the change through the task tool with a role (see the orchestrate skill), or ask the user to type /orchestrator off.";
+	"Orchestrator mode: the main session keeps only read-only tools and never changes files. Delegate the work through the task tool with a role (see the orchestrate skill), or ask the user to type /orchestrator off.";
+/** How long a drop waits for its stopped runs to exit before it removes their worktree. */
+const DROP_WAIT = 10_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-function stageOfRole(config: WorkflowConfig, role: string): StageKey | undefined {
-	for (const [stage, value] of Object.entries(config.roles)) {
-		if (Array.isArray(value) ? value.includes(role) : value === role) return stage as StageKey;
-	}
-	return undefined;
+/** True when `work` settles within `ms`. */
+function within(work: Promise<unknown>, ms: number): Promise<boolean> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve(false), ms);
+		timer.unref?.();
+		work.then(
+			() => resolve(true),
+			() => resolve(true),
+		).finally(() => clearTimeout(timer));
+	});
 }
-
-const roleNames = (config: WorkflowConfig, stage: StageKey): string[] => [config.roles[stage]].flat();
-
-/** A small epic's plan runs before approval, so auto mode approves only once the plan review has passed. */
-const planPending = (state: EpicState): boolean =>
-	state.size === "small" && Object.values(state.stories).some((s) => s.stage === "impl" || s.stage === "impl-review");
 
 export class Orchestrator {
 	epic: EpicState | undefined;
@@ -93,13 +89,13 @@ export class Orchestrator {
 	private autoOverride: boolean | undefined;
 	private removedTools: string[] = [];
 	private readonly mergedPrs = new Set<string>();
-	private readonly roleRuns = new Map<string, { role: string; stage: StageKey; story?: string }>();
+	private readonly roleRuns = new Map<string, RoleRun>();
 	private ui: ExtensionContext["ui"] | undefined;
 	private spawnQueue: Promise<unknown> = Promise.resolve();
 	private readonly effects: Effects;
 
 	constructor(
-		private readonly pi: ExtensionAPI,
+		private readonly link: PiLink,
 		private readonly manager: SubagentManager,
 		private readonly deps: OrchestratorDeps,
 		private readonly pkgDir: string,
@@ -152,11 +148,14 @@ export class Orchestrator {
 		return notes;
 	}
 
+	/** Sends through the live session's Pi. Never throws: with no live session the message is dropped and logged. */
 	private send(text: string): void {
-		this.pi.sendMessage({ customType: "pstack-epic", content: text, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+		this.link.call("a pstack message", (pi) =>
+			pi.sendMessage({ customType: "pstack-epic", content: text, display: true }, { triggerTurn: true, deliverAs: "followUp" }),
+		);
 	}
 
-	/** Sends one message to the orchestrator once `work` is done: its lines, then what can start next. */
+	/** Sends one message to the orchestrator once `work` is done: its lines, then what can start next. Never rejects. */
 	private async followUp(work: Promise<string[] | undefined>, lead?: string): Promise<void> {
 		let lines: string[] | undefined;
 		try {
@@ -165,23 +164,45 @@ export class Orchestrator {
 			lines = [`pstack could not finish recording this: ${errorText(error)}`];
 		}
 		if (lines === undefined) return;
-		const body = [...lines, this.next()].filter(Boolean).join("\n");
+		let next: string;
+		try {
+			next = this.next();
+		} catch (error) {
+			next = `pstack could not work out what is next: ${errorText(error)}`;
+		}
+		const body = [...lines, next].filter(Boolean).join("\n");
 		this.send(lead ? `${lead}\n\n## pstack\n${body}` : body);
 	}
 
 	// ---- session ----
 
-	async sessionStart(ctx: ExtensionContext): Promise<void> {
+	/** Loads settings for a session and applies orchestrator mode to its tools. */
+	private bindSession(ctx: ExtensionContext): string | undefined {
 		this.ui = ctx.hasUI ? ctx.ui : undefined;
-		if (this.mode) this.setMode(true);
 		const root = this.root(ctx.cwd);
-		// A new session in the same process keeps its live runs and the epic they belong to.
-		if (!root || (this.epic && this.manager.running().length > 0)) return;
 		try {
-			this.settings();
+			if (root) this.settings();
 		} catch (error) {
 			this.ui?.notify(`pstack: ${errorText(error)}`, "warning");
 		}
+		if (this.mode) this.setMode(true);
+		return root;
+	}
+
+	/** A session in a runtime that adopted this core (after /new, /resume, /fork or /reload): the runs, epic and effects carry on. */
+	adopt(ctx: ExtensionContext): void {
+		this.bindSession(ctx);
+	}
+
+	/** The session's Pi is gone; its UI must not be used again. */
+	detach(): void {
+		this.ui = undefined;
+	}
+
+	/** The first session of the process: loads the active epic and redoes the test runs and PRs due when Pi stopped. */
+	async sessionStart(ctx: ExtensionContext): Promise<void> {
+		const root = this.bindSession(ctx);
+		if (!root) return;
 		const { epic, skipped } = loadActiveEpic(root);
 		if (skipped.length > 0) {
 			this.ui?.notify(`pstack could not read these epics and skipped them: ${skipped.join(", ")}. Fix or remove their state.json in ${join(root, ".pi", "pstack", "epics")}.`, "warning");
@@ -205,25 +226,32 @@ export class Orchestrator {
 
 	// ---- orchestrator mode ----
 
+	/** The tools orchestrator mode keeps: its read-only set and workflow.json orchestratorAllowTools. */
+	allowedTools(): Set<string> {
+		return new Set([...ORCHESTRATOR_TOOLS, ...this.config.orchestratorAllowTools]);
+	}
+
 	setMode(on: boolean): void {
 		this.mode = on;
-		const active = this.pi.getActiveTools();
-		if (on) {
-			this.removedTools = [...new Set([...this.removedTools, ...active.filter((t) => REMOVED.includes(t))])];
-			this.pi.setActiveTools(active.filter((t) => !REMOVED.includes(t)));
-		} else {
-			this.pi.setActiveTools([...new Set([...active, ...this.removedTools])]);
-			this.removedTools = [];
-		}
+		const pi = this.link.live;
+		if (!pi) return;
+		this.link.call("a tool change", () => {
+			const active = pi.getActiveTools();
+			if (on) {
+				const allowed = this.allowedTools();
+				this.removedTools = [...new Set([...this.removedTools, ...active.filter((t) => !allowed.has(t))])];
+				pi.setActiveTools(active.filter((t) => allowed.has(t)));
+			} else {
+				pi.setActiveTools([...new Set([...active, ...this.removedTools])]);
+				this.removedTools = [];
+			}
+		});
 	}
 
 	toolCall(event: ToolCallEvent): ToolCallEventResult | undefined {
 		if (!this.mode) return undefined;
-		if (REMOVED.includes(event.toolName)) return { block: true, reason: BLOCK_REASON };
-		if (event.toolName === "bash" || event.toolName === "powershell") {
-			if (isWriteCommand(String(event.input.command ?? ""))) return { block: true, reason: BLOCK_REASON };
-		}
-		return undefined;
+		const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
+		return toolBlocked(event.toolName, command, this.allowedTools()) ? { block: true, reason: BLOCK_REASON } : undefined;
 	}
 
 	promptLines(): string[] {
@@ -264,9 +292,9 @@ export class Orchestrator {
 
 	/** Checks a role spawn and starts it. Spawns run one at a time, so two calls cannot both pass the same check. */
 	private async spawnRole(params: RoleTaskParams, ctx: Ctx): Promise<string | { run: SubagentRun; started: string }> {
-		const given = (["model", "readonly", "subagent_type"] as const).filter((key) => params[key] !== undefined);
+		const given = (["model", "readonly", "subagent_type", "worktree", "base_branch", "cwd"] as const).filter((key) => params[key] !== undefined);
 		if (given.length > 0) {
-			return `A task with role takes no ${given.join(", ")}: the role file sets the model, thinking and readonly flag. Call task again without ${given.join(" or ")}.`;
+			return `A task with role takes no ${given.join(", ")}: the role file sets the model, thinking and readonly flag, and pstack picks the story's worktree. Call task again without ${given.join(" or ")}.`;
 		}
 		const root = this.root(ctx.cwd);
 		if (!root) return "Role tasks need a git repository: the epic lives in its main checkout.";
@@ -293,22 +321,27 @@ export class Orchestrator {
 		const story = params.story;
 		const check = checkSpawn(this.epic, config, stage, story, this.auto());
 		if (!check.ok) return [...notes, check.reason].join("\n");
-		const extra = this.spawnProblem(stage, story, role.name);
+		const extra = spawnProblem(this.board(), stage, story, role.name);
 		if (extra) return [...notes, extra].join("\n");
 
 		const id = this.manager.reserveId();
-		let worktree: { branch: string; dir: string; base: string } | undefined;
+		let worktree: { branch: string; dir: string; base: string; note?: string } | undefined;
 		const s = story === undefined ? undefined : this.epic.stories[story];
 		if (story !== undefined && s?.worktree && s.branch) worktree = { branch: s.branch, dir: s.worktree, base: s.base ?? "" };
 		else if (story !== undefined && s) {
 			try {
-				worktree = await this.makeWorktree(story, s, id);
+				worktree = await this.effects.makeWorktree(story, s, id);
 			} catch (error) {
 				return `Could not create the worktree for story ${story}: ${errorText(error)}`;
 			}
 			// A run that ended while git worked may have changed the epic (a dependency dropped, say).
 			const again = checkSpawn(this.epic, config, stage, story, this.auto());
-			if (!again.ok) return again.reason;
+			const problem = again.ok ? spawnProblem(this.board(), stage, story, role.name) : again.reason;
+			if (problem) {
+				const removed = await this.effects.removeWorktree(worktree.dir, worktree.branch);
+				return [problem, ...removed].join("\n");
+			}
+			if (worktree.note) notes.push(worktree.note);
 		}
 
 		const state = recordSpawn(this.epic, stage, story, id);
@@ -358,64 +391,25 @@ export class Orchestrator {
 		return { run, started: [...notes, started].join("\n") };
 	}
 
-	/** Spawn refusals beyond `checkSpawn`: dependencies not merged yet, and one live run per interrogator role. */
-	private spawnProblem(stage: StageKey, story: string | undefined, role: string): string | undefined {
-		const state = this.epic as EpicState;
-		if (story === undefined) return undefined;
-		const s = state.stories[story];
-		const unmerged = s.started ? undefined : waitingOnMerge(state, this.mergedPrs)[story];
-		if (unmerged) return `Story ${story} depends on several stories, so it starts after the user merges their PRs: ${unmerged.join(", ")}. Nothing here merges.`;
-		if (stage !== "interrogate") return undefined;
-		const live = [...this.roleRuns].find(([, r]) => r.role === role && r.story === story);
-		if (live) return `${role} is already running on story ${story} (${live[0]}). Wait for its result.`;
-		if (s.interrogateResults.some((r) => r.role === role)) {
-			return `${role} already reported on story ${story} this round. Spawn ${this.interrogatorsLeft(story).join(" and ") || "nothing: the round is decided"}.`;
-		}
-		return undefined;
-	}
-
-	private interrogatorsLeft(story: string): string[] {
-		const s = (this.epic as EpicState).stories[story];
-		const live = [...this.roleRuns.values()].filter((r) => r.story === story).map((r) => r.role);
-		return this.config.roles.interrogate.filter((role) => !live.includes(role) && !s.interrogateResults.some((r) => r.role === role));
-	}
-
-	/** The story's worktree: a single dependency's branch is its base, else the default branch (fetched first). */
-	private async makeWorktree(id: string, s: StoryState, runId: string): Promise<{ branch: string; dir: string; base: string }> {
-		const state = this.epic as EpicState;
-		const root = this.mainRoot as string;
-		let base: string;
-		let startPoint: string;
-		const dep = s.spec.dependsOn.length === 1 ? storyOf(state, s.spec.dependsOn[0]) : undefined;
-		if (dep?.branch) {
-			base = dep.branch;
-			startPoint = dep.branch;
-		} else {
-			const remote = await this.deps.exec("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], root);
-			const ref = remote.error ? "" : remote.stdout.trim();
-			if (ref) {
-				base = ref.replace(/^origin\//, "");
-				startPoint = ref;
-				// Picks up merged dependency PRs. A failed fetch leaves the last known remote branch.
-				await this.deps.exec("git", ["fetch", "origin", base], root);
-			} else {
-				const current = await this.deps.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], root);
-				base = current.error ? "" : current.stdout.trim();
-				if (!base || base === "HEAD") throw new Error("origin/HEAD is not set and the main checkout has no current branch, so the base branch is unknown");
-				startPoint = base;
-			}
-		}
-		const made = this.deps.createWorktree(root, `${id} ${state.name}`, runId, startPoint);
-		return { ...made, base };
-	}
-
 	// ---- results and effects ----
 
 	/** Records a role run's result and applies the effects. Undefined when nothing needs reporting (a dropped story's run). */
 	private async onExit(run: SubagentRun): Promise<string[] | undefined> {
 		const meta = this.roleRuns.get(run.id);
-		this.roleRuns.delete(run.id);
-		if (!meta || !this.epic) return [];
+		if (!meta || !this.epic) {
+			this.roleRuns.delete(run.id);
+			return [];
+		}
+		try {
+			return await this.recordRun(run, meta);
+		} finally {
+			// Also when recording threw.
+			this.roleRuns.delete(run.id);
+		}
+	}
+
+	private async recordRun(run: SubagentRun, meta: RoleRun): Promise<string[] | undefined> {
+		if (!this.epic) return [];
 		const { stage, story, role } = meta;
 		const result = run.status === "stopped" ? undefined : run.result;
 		const lines: string[] = [];
@@ -436,6 +430,8 @@ export class Orchestrator {
 		} else {
 			step = recordExit(this.epic, this.config, stage, story, run.id, result === undefined ? undefined : { stage, data: result }, this.deps.now());
 		}
+		// Recorded: the run no longer counts as live (until now a second interrogator of this role was refused).
+		this.roleRuns.delete(run.id);
 		const at = story === undefined ? undefined : step.state.stories[story]?.stage;
 		if (at === "dropped" || at === "blocked") {
 			this.commit(step.state);
@@ -454,42 +450,13 @@ export class Orchestrator {
 
 	// ---- what next ----
 
-	private busyPorts(): Set<number> {
-		const state = this.epic as EpicState;
-		const ports = Object.values(state.stories)
-			.filter((s) => s.stage === "proof" && s.running.length > 0)
-			.flatMap((s) => s.plan?.ports ?? []);
-		return new Set(ports);
+	private board(): Board {
+		return { state: this.epic as EpicState, config: this.config, auto: this.auto(), mergedPrs: this.mergedPrs, roleRuns: this.roleRuns };
 	}
 
 	/** What the orchestrator can spawn now, what waits, and why. */
 	next(): string {
-		const state = this.epic;
-		if (!state) return "";
-		const config = this.config;
-		const auto = this.auto();
-		if (state.phase === "done") return "Next: nothing. The epic is done.";
-		const epicStage = EPIC_STAGE[state.phase];
-		if (epicStage) {
-			const check = checkSpawn(state, config, epicStage, undefined, auto);
-			return check.ok ? `Next: spawn ${roleNames(config, epicStage).join(" and ")} (${epicStage}).` : `Next: ${check.reason}`;
-		}
-		const items: string[] = [];
-		for (const id of readyStories(state, config, this.mergedPrs, this.busyPorts(), auto)) {
-			const stage = state.stories[id].stage as StageKey;
-			const roles = stage === "interrogate" ? this.interrogatorsLeft(id) : roleNames(config, stage);
-			items.push(`story ${id}: spawn ${roles.join(" and ")} (${stage})`);
-		}
-		for (const [id, urls] of Object.entries(waitingOnMerge(state, this.mergedPrs))) items.push(`story ${id} waits for the user to merge ${urls.join(", ")}`);
-		for (const id of state.order) {
-			const s = state.stories[id];
-			if (s.testsPending) items.push(`story ${id}: tests running`);
-			if (s.running.length > 0) items.push(`story ${id}: ${s.stage} running (${s.running.join(", ")})`);
-			if (s.stage === "stuck") items.push(`story ${id} is stuck: ${s.stuckReason ?? "a loop hit its limit"}`);
-		}
-		if (state.phase === "awaiting-approval" && !state.approved && !auto && !planPending(state)) items.push("the plan waits for the user to type /approve");
-		if (items.length === 0) return "Next: nothing can start now.";
-		return ["Next:", ...items.map((item) => `- ${item}`)].join("\n");
+		return this.epic ? nextSteps(this.board()) : "";
 	}
 
 	// ---- the epic tool ----
@@ -590,7 +557,7 @@ export class Orchestrator {
 			return;
 		}
 		this.setMode(wanted === "on");
-		ctx.ui.notify(wanted === "on" ? "Orchestrator mode on: edit and write are removed, and bash commands that write files are blocked." : "Orchestrator mode off: this session can edit files again.", "info");
+		ctx.ui.notify(wanted === "on" ? "Orchestrator mode on: only read-only tools, bash that does not write, pstack's tools and orchestratorAllowTools stay." : "Orchestrator mode off: this session has all its tools again.", "info");
 	}
 
 	async storyCommand(args: string, ctx: ExtensionContext): Promise<void> {
@@ -603,7 +570,17 @@ export class Orchestrator {
 		const state = this.requireEpic(ctx);
 		if (!state) return;
 		const before = storyOf(state, id);
-		if (action === "drop" && before && !this.auto() && ctx.hasUI) {
+		if (action === "retry" && before?.stage === "pr" && (!before.prUrl || before.draft)) {
+			// The story passed every stage but its PR failed to open (or to leave draft): try the PR again.
+			ctx.ui.notify(`Story ${id}: trying its PR again.`, "info");
+			void this.followUp(this.effects.apply([{ type: "open-pr", story: id, draft: false }]), `The user ran /story ${args.trim()}.`);
+			return;
+		}
+		if (action === "drop" && before && !this.auto() && !ctx.hasUI) {
+			ctx.ui.notify(`Dropping story ${id} closes its PR and issue and removes its worktree, and needs the user's confirmation. Without a UI, turn auto mode on first (/auto on).`, "warning");
+			return;
+		}
+		if (action === "drop" && before && !this.auto()) {
 			const ok = await ctx.ui.confirm(
 				`Drop story ${id}?`,
 				"This closes its PR and issue, removes its worktree and local branch, stops its subagents, and blocks the stories that depend on it.",
@@ -624,11 +601,18 @@ export class Orchestrator {
 		void this.followUp(work, `The user ran /story ${args.trim()}.`);
 	}
 
-	/** Stops a dropped story's subagents, then cleans up its PR, issue, worktree and branch. */
+	/** Stops a dropped story's subagents and waits for them to exit (up to 10 s), then cleans up its PR, issue, worktree and branch. */
 	private async drop(id: string, s: StoryState): Promise<string[]> {
 		const lines: string[] = [];
+		const exits: Promise<unknown>[] = [];
 		for (const [runId, meta] of this.roleRuns) {
-			if (meta.story === id && this.manager.stop(runId)) lines.push(`Stopped ${runId} (${meta.role}).`);
+			if (meta.story !== id || !this.manager.stop(runId)) continue;
+			lines.push(`Stopped ${runId} (${meta.role}).`);
+			const run = this.manager.get(runId);
+			if (run) exits.push(run.done);
+		}
+		if (exits.length > 0 && !(await within(Promise.all(exits), DROP_WAIT))) {
+			lines.push(`A stopped subagent had not exited after ${DROP_WAIT / 1000} s; its worktree is removed anyway.`);
 		}
 		return [...lines, ...(await this.effects.cleanupDropped(s))];
 	}

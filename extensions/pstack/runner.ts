@@ -141,6 +141,86 @@ function textOf(content: unknown): string {
 		.join("\n");
 }
 
+/** Reads one subagent's JSON event stream (`pi --mode json`) into its run. */
+export class RunEvents {
+	/** The stop reason of the last assistant message. */
+	stopReason: string | undefined;
+	private readonly pendingBash = new Map<string, string>();
+	private readonly pendingResults = new Map<string, unknown>();
+
+	constructor(
+		private readonly run: SubagentRun,
+		private readonly changed: () => void,
+		private readonly onUsage: (usage: AssistantUsage) => void,
+		private readonly label: string,
+	) {}
+
+	handle(line: string): void {
+		if (!line.trim()) return;
+		let event: any;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			return;
+		}
+		switch (event.type) {
+			case "tool_execution_start": {
+				const args = (event.args ?? {}) as Record<string, unknown>;
+				if (event.toolName === "report_step") {
+					const text = String(args.step ?? "").trim();
+					if (text) {
+						this.run.step = {
+							text,
+							index: typeof args.index === "number" ? args.index : undefined,
+							total: typeof args.total === "number" ? args.total : undefined,
+							playbook: typeof args.playbook === "string" ? args.playbook : this.run.step?.playbook,
+						};
+					}
+					if (typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) this.run.prUrl = lastPrUrl(args.pr_url);
+				} else if (event.toolName === "submit_result") {
+					this.pendingResults.set(event.toolCallId, args);
+					this.run.activity = "submitting its result";
+				} else {
+					this.run.activity = describeTool(event.toolName, args);
+					if (event.toolName === "bash") this.pendingBash.set(event.toolCallId, String(args.command ?? ""));
+				}
+				this.changed();
+				break;
+			}
+			case "tool_execution_end": {
+				// A call Pi rejected (arguments that fail the stage schema) is not a result.
+				if (this.pendingResults.has(event.toolCallId) && !event.isError) this.run.result = this.pendingResults.get(event.toolCallId);
+				this.pendingResults.delete(event.toolCallId);
+				const command = this.pendingBash.get(event.toolCallId);
+				this.pendingBash.delete(event.toolCallId);
+				if (command && /\bgh\s+pr\s+create\b/.test(command) && !event.isError) {
+					const url = lastPrUrl(textOf(event.result?.content));
+					if (url) {
+						this.run.prUrl = url;
+						this.changed();
+					}
+				}
+				break;
+			}
+			case "message_end": {
+				const message = event.message;
+				if (message?.role !== "assistant") break;
+				this.run.turns++;
+				this.run.cost += message.usage?.cost?.total ?? 0;
+				this.stopReason = message.stopReason;
+				if (message.errorMessage) this.run.error = message.errorMessage;
+				const text = textOf(message.content).trim();
+				if (text) this.run.output = text;
+				if (message.usage && message.provider && message.model) {
+					this.onUsage({ provider: message.provider, model: message.model, usage: message.usage, note: this.label });
+				}
+				this.changed();
+				break;
+			}
+		}
+	}
+}
+
 export class SubagentManager {
 	readonly runs: SubagentRun[] = [];
 	private readonly processes = new Map<string, ChildProcess>();
@@ -245,6 +325,7 @@ export class SubagentManager {
 				PSTACK_ROLE: undefined,
 				PSTACK_STAGE: undefined,
 				PSTACK_STORY: undefined,
+				PSTACK_READONLY_HELPER: undefined,
 				...options.env,
 				PSTACK_SUBAGENT_ID: id,
 				PSTACK_SUBAGENT_LABEL: options.label,
@@ -254,80 +335,13 @@ export class SubagentManager {
 		this.processes.set(id, child);
 
 		let buffer = "";
-		let lastStopReason: string | undefined;
-		const pendingBash = new Map<string, string>();
-		const pendingResults = new Map<string, unknown>();
-
-		const handle = (line: string) => {
-			if (!line.trim()) return;
-			let event: any;
-			try {
-				event = JSON.parse(line);
-			} catch {
-				return;
-			}
-			switch (event.type) {
-				case "tool_execution_start": {
-					const args = (event.args ?? {}) as Record<string, unknown>;
-					if (event.toolName === "report_step") {
-						const text = String(args.step ?? "").trim();
-						if (text) {
-							run.step = {
-								text,
-								index: typeof args.index === "number" ? args.index : undefined,
-								total: typeof args.total === "number" ? args.total : undefined,
-								playbook: typeof args.playbook === "string" ? args.playbook : run.step?.playbook,
-							};
-						}
-						if (typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) run.prUrl = lastPrUrl(args.pr_url);
-					} else if (event.toolName === "submit_result") {
-						pendingResults.set(event.toolCallId, args);
-						run.activity = "submitting its result";
-					} else {
-						run.activity = describeTool(event.toolName, args);
-						if (event.toolName === "bash") pendingBash.set(event.toolCallId, String(args.command ?? ""));
-					}
-					this.changed();
-					break;
-				}
-				case "tool_execution_end": {
-					// A call Pi rejected (arguments that fail the stage schema) is not a result.
-					if (pendingResults.has(event.toolCallId) && !event.isError) run.result = pendingResults.get(event.toolCallId);
-					pendingResults.delete(event.toolCallId);
-					const command = pendingBash.get(event.toolCallId);
-					pendingBash.delete(event.toolCallId);
-					if (command && /\bgh\s+pr\s+create\b/.test(command) && !event.isError) {
-						const url = lastPrUrl(textOf(event.result?.content));
-						if (url) {
-							run.prUrl = url;
-							this.changed();
-						}
-					}
-					break;
-				}
-				case "message_end": {
-					const message = event.message;
-					if (message?.role !== "assistant") break;
-					run.turns++;
-					run.cost += message.usage?.cost?.total ?? 0;
-					lastStopReason = message.stopReason;
-					if (message.errorMessage) run.error = message.errorMessage;
-					const text = textOf(message.content).trim();
-					if (text) run.output = text;
-					if (message.usage && message.provider && message.model) {
-						this.onUsage({ provider: message.provider, model: message.model, usage: message.usage, note: options.label });
-					}
-					this.changed();
-					break;
-				}
-			}
-		};
+		const events = new RunEvents(run, () => this.changed(), this.onUsage, options.label);
 
 		child.stdout?.on("data", (chunk: Buffer) => {
 			const lines = chunk.toString().split("\n");
 			lines[0] = buffer + lines[0];
 			buffer = lines.pop() ?? "";
-			for (const line of lines) handle(line);
+			for (const line of lines) events.handle(line);
 		});
 		child.stderr?.on("data", (chunk: Buffer) => {
 			run.stderr = (run.stderr + chunk.toString()).slice(-8000);
@@ -335,11 +349,11 @@ export class SubagentManager {
 
 		const finish = (code: number | null, spawnError?: Error) => {
 			if (run.status !== "running") return;
-			if (buffer.trim()) handle(buffer);
+			if (buffer.trim()) events.handle(buffer);
 			this.processes.delete(id);
 			run.endedAt = Date.now();
 			if (this.stopped.has(id)) run.status = "stopped";
-			else if (spawnError || code !== 0 || lastStopReason === "error" || lastStopReason === "aborted") {
+			else if (spawnError || code !== 0 || events.stopReason === "error" || events.stopReason === "aborted") {
 				run.status = "failed";
 				run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
 			} else run.status = "done";

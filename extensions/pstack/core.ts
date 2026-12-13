@@ -1,0 +1,78 @@
+// One orchestrator per repository for the life of the Pi process. /new, /resume, /fork and /reload load the
+// extension again; the new runtime adopts the core (runs, epic, merged PRs, effects in flight) and only rebinds Pi.
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Orchestrator } from "./orchestrator.ts";
+import type { SubagentManager } from "./runner.ts";
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** The Pi of the live session. A replaced session's Pi throws when used, so every call goes through here. */
+export class PiLink {
+	private pi: ExtensionAPI | undefined;
+	/** What was dropped, newest last: a call with no live session, or one that threw. */
+	readonly dropped: string[] = [];
+
+	constructor(private readonly logFile?: string) {}
+
+	bind(pi: ExtensionAPI): void {
+		this.pi = pi;
+	}
+
+	/** Forgets `pi` if it is still the bound one. */
+	unbind(pi: ExtensionAPI): void {
+		if (this.pi === pi) this.pi = undefined;
+	}
+
+	get live(): ExtensionAPI | undefined {
+		return this.pi;
+	}
+
+	/** Runs `use` on the live Pi. With no live session, or when it throws, logs and drops it. Never throws. */
+	call<T>(what: string, use: (pi: ExtensionAPI) => T): T | undefined {
+		const pi = this.pi;
+		if (!pi) {
+			this.drop(what, "no live session");
+			return undefined;
+		}
+		try {
+			return use(pi);
+		} catch (error) {
+			this.drop(what, errorText(error));
+			return undefined;
+		}
+	}
+
+	private drop(what: string, why: string): void {
+		const line = `${new Date().toISOString()} pstack dropped ${what}: ${why}`;
+		this.dropped.push(line);
+		if (this.dropped.length > 100) this.dropped.shift();
+		if (!this.logFile) return;
+		try {
+			mkdirSync(dirname(this.logFile), { recursive: true });
+			appendFileSync(this.logFile, `${line}\n`);
+		} catch {
+			// The log is best effort.
+		}
+	}
+}
+
+export interface Core {
+	/** The main checkout root, or the session directory outside git. */
+	key: string;
+	link: PiLink;
+	manager: SubagentManager;
+	orchestrator: Orchestrator;
+	/** Stops the PR watcher. */
+	stopWatch: () => void;
+}
+
+const REGISTRY = Symbol.for("pi-pstack.orchestrator-cores");
+
+/** The process-wide cores by key. It lives on globalThis because each reload imports this module again. */
+export function cores(): Map<string, Core> {
+	const global = globalThis as { [REGISTRY]?: Map<string, Core> };
+	global[REGISTRY] ??= new Map();
+	return global[REGISTRY];
+}

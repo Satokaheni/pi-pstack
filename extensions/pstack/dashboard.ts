@@ -481,7 +481,11 @@ export function mountDashboard(
 				return slot;
 			});
 		}
-		if (manager.running().length > 0 && !timer) timer = setInterval(tick, 200);
+		if (manager.running().length > 0 && !timer) {
+			timer = setInterval(tick, 200);
+			// A redraw timer must not keep Pi alive (it never clears itself while no widget is mounted).
+			timer.unref?.();
+		}
 		tick();
 	};
 

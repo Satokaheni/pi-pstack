@@ -9,7 +9,7 @@ import { prBody, type CommandResult, type OpenPrOptions, type ToolOutput } from 
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult } from "./results.ts";
 import type { Role } from "./roles.ts";
-import { lessonsFile } from "./store.ts";
+import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
 /** Everything with a side effect outside the process, so tests can replace it. */
@@ -41,6 +41,9 @@ const TEST_TIMEOUT = 600_000;
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export class Effects {
+	/** run-tests and open-pr effects now running, as "story kind": the same one never runs twice at once. */
+	private readonly inFlight = new Set<string>();
+
 	constructor(
 		private readonly host: EffectHost,
 		private readonly deps: OrchestratorDeps,
@@ -61,10 +64,10 @@ export class Effects {
 					break;
 				}
 				case "run-tests":
-					lines.push(...(await this.runTests(effect.story)));
+					lines.push(...(await this.once(effect.story, "run-tests", () => this.runTests(effect.story))));
 					break;
 				case "open-pr":
-					lines.push(...(await this.openStoryPr(effect.story, effect.draft)));
+					lines.push(...(await this.once(effect.story, "open-pr", () => this.openStoryPr(effect.story, effect.draft))));
 					break;
 				case "curator-edits":
 					lines.push(...(await this.curatorEdits(effect.edits)));
@@ -72,6 +75,17 @@ export class Effects {
 			}
 		}
 		return lines;
+	}
+
+	private async once(story: string, kind: "run-tests" | "open-pr", work: () => Promise<string[]>): Promise<string[]> {
+		const key = `${story} ${kind}`;
+		if (this.inFlight.has(key)) return [`Story ${story}: ${kind === "run-tests" ? "its tests are" : "its PR is"} already being handled.`];
+		this.inFlight.add(key);
+		try {
+			return await work();
+		} finally {
+			this.inFlight.delete(key);
+		}
 	}
 
 	private async runTests(id: string): Promise<string[]> {
@@ -119,11 +133,11 @@ export class Effects {
 				if (!draft) await this.tool("gh", ["pr", "ready", s.prUrl], s.worktree);
 				url = s.prUrl;
 			} else {
-				const body = prBody(state, s, reviewSummary(s), proofSummary(s));
+				const body = prBody(state, s, reviewSummary(s), proofSummary(s, join(epicDir(this.host.mainRoot(), state.slug), "proof", id)));
 				url = await this.deps.openPr({ cwd: s.worktree, branch: s.branch, base: s.base, title: s.spec.title, body, draft });
 			}
 		} catch (error) {
-			const retry = draft ? "" : " Fix the cause (gh auth status, the origin remote), then restart Pi: it tries again for stories at pr.";
+			const retry = draft ? "" : ` Fix the cause (gh auth status, the origin remote), then ask the user to type /story ${id} retry.`;
 			return [`Story ${id}: the ${draft ? "draft " : ""}PR could not be opened: ${errorText(error)} The story stays at ${s.stage}.${retry}`];
 		}
 		let step: Step;
@@ -135,6 +149,48 @@ export class Effects {
 		}
 		const lead = `Story ${id}: ${draft ? "draft PR" : "PR"} ${url} (base ${s.base}).`;
 		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+	}
+
+	/** A new worktree for the story. A single dependency's branch is its base, else the default branch, fetched first. */
+	async makeWorktree(id: string, s: StoryState, runId: string): Promise<{ branch: string; dir: string; base: string; note?: string }> {
+		const state = this.host.epic() as EpicState;
+		const root = this.host.mainRoot();
+		let base: string;
+		let startPoint: string;
+		let note: string | undefined;
+		const dep = s.spec.dependsOn.length === 1 ? storyOf(state, s.spec.dependsOn[0]) : undefined;
+		if (dep?.branch) {
+			base = dep.branch;
+			startPoint = dep.branch;
+		} else {
+			const remote = await this.deps.exec("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], root);
+			const ref = remote.error ? "" : remote.stdout.trim();
+			if (ref) {
+				base = ref.replace(/^origin\//, "");
+				startPoint = ref;
+				// Picks up merged dependency PRs.
+				const fetched = await this.deps.exec("git", ["fetch", "origin", base], root);
+				if (fetched.error) note = `Could not fetch origin/${base}; branched story ${id} from the last known ${ref}.`;
+			} else {
+				const current = await this.deps.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], root);
+				base = current.error ? "" : current.stdout.trim();
+				if (!base || base === "HEAD") throw new Error("origin/HEAD is not set and the main checkout has no current branch, so the base branch is unknown");
+				startPoint = base;
+			}
+		}
+		const made = this.deps.createWorktree(root, `${id} ${state.name}`, runId, startPoint);
+		return { ...made, base, note };
+	}
+
+	/** Removes a worktree and its local branch that no run used. Returns what failed. */
+	async removeWorktree(dir: string, branch: string): Promise<string[]> {
+		const root = this.host.mainRoot();
+		const lines: string[] = [];
+		const removed = await this.deps.exec("git", ["worktree", "remove", "--force", dir], root);
+		if (removed.error) lines.push(`Could not remove the unused worktree ${dir}: ${`${removed.stderr}${removed.stdout}`.trim() || removed.error.message}`);
+		const deleted = await this.deps.exec("git", ["branch", "-D", branch], root);
+		if (deleted.error) lines.push(`Could not delete the unused branch ${branch}: ${`${deleted.stderr}${deleted.stdout}`.trim() || deleted.error.message}`);
+		return lines;
 	}
 
 	userAgentsDir(): string {

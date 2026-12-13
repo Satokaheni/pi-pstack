@@ -35,5 +35,6 @@
 	"trackIssues": true,
 	"interrogateRisky": true,
 	"curator": true,
-	"lessonsPerBrief": 10
+	"lessonsPerBrief": 10,
+	"orchestratorAllowTools": []
 }

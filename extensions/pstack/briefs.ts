@@ -118,16 +118,14 @@ export function reviewSummary(s: StoryState): string {
 	return lines.join("\n");
 }
 
-const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max)}…` : text);
-
-/** The PR body's runtime proof section, after the method line. */
-export function proofSummary(s: StoryState): string {
+/** The PR body's runtime proof section, after the method line: each step's command and whether the proof passed. Output stays in `folder`, never in the PR. */
+export function proofSummary(s: StoryState, folder: string): string {
 	if (!s.plan) return "No runtime proof: this change has no plan.";
 	if (s.plan.proofMethod === "none") return "No runtime proof ran (method none).";
 	if (!s.proof) return "The runtime proof has not passed yet.";
-	const steps = s.proof.steps.map((step) => `- \`${step.command}\`: ${clip(step.output.trim(), 300)}`);
-	const artifacts = s.proof.artifacts.map((path) => `- ${path}`);
-	return [s.proof.behavior, "", ...steps, ...(artifacts.length > 0 ? ["", "Artifacts:", ...artifacts] : [])].join("\n");
+	const result = s.proof.ok ? "pass" : "fail";
+	const steps = s.proof.steps.map((step) => `- \`${step.command}\`: ${result}`);
+	return [s.proof.behavior, "", `Proof (${s.proof.method}): ${result}.`, ...steps, "", `Output and artifacts: ${folder} (on the machine that ran pstack).`].join("\n");
 }
 
 /** A line diff of two texts: unchanged lines start with two spaces, removed with "- ", added with "+ ". */

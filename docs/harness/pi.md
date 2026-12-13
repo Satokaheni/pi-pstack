@@ -73,8 +73,9 @@ The main session is an orchestrator by default. It never edits code: the extensi
 | --- | --- |
 | `/approve` | Approves the reported plan. Only the user can approve. |
 | `/auto on\|off` | Auto mode for this session: skips the plan approval and the Curator's confirmation, nothing else. The tab bar shows `AUTO`. |
-| `/orchestrator on\|off` | Orchestrator mode for this session. Off restores `edit`, `write` and writing `bash`. The tab bar shows `ORCH` while it is on. |
-| `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: continue as if the loop passed, grant n more rounds (default 1), or drop it and block its dependents. `/story spec retry [n]\|pass` does the same for the spec loop. |
+| `/orchestrator on\|off` | Orchestrator mode for this session. On keeps only `read`, `grep`, `find`, `ls`, `bash` (writes blocked), `task`, `task_control`, `epic`, `todo`, `ask_user` and the tools in `workflow.json` `orchestratorAllowTools`; a `task` without `role` is a read-only helper under the same limits. Off restores the other tools. The tab bar shows `ORCH` while it is on. |
+| `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: continue as if the loop passed, grant n more rounds (default 1), or drop it and block its dependents. `/story spec retry [n]\|pass` does the same for the spec loop. `retry` on a story at `pr` whose PR failed to open tries the PR again. |
+| `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
 
 Roles and `workflow.json` are looked up in `<repo>/.pi/pstack/`, then `~/.pi/agent/pstack/`, then `<pstack>`. The first found wins.
 

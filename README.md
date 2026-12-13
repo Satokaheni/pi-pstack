@@ -76,9 +76,10 @@ The flow:
 | --- | --- |
 | `/approve` | Approves the reported plan, so the stories start. |
 | `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else. The tab bar shows `AUTO`. |
-| `/orchestrator on\|off` | Orchestrator mode is on by default. Off gives you normal Pi, with `edit` and `write`, for this session. The tab bar shows `ORCH` while it is on. |
+| `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. In every mode and session, pstack blocks commands that merge a PR or delete a remote branch. |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: accept it as it is, grant n more rounds (default 1), or drop it and block the stories that depend on it. |
 | `/story spec retry [n]\|pass` | The same for a stuck spec loop. |
+| `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
 
 A story that hits its round limit is stuck. pstack opens a draft PR with the work so far, and the orchestrator tells you the open findings and these commands.
 
@@ -86,7 +87,7 @@ A story that hits its round limit is stuck. pstack opens a draft PR with the wor
 
 ### Roles and workflow files
 
-Each role is a Markdown file in `agents/`. The frontmatter sets `model` (a full `provider/id`), `thinking`, `readonly`, `kind` and `skills`, and the body holds the instructions. `workflow.json` names the role for each stage and sets the round limits, `maxParallelStories`, the `autoMode` default, the test command, the allowed `sandboxes`, and the `trackIssues`, `interrogateRisky` and `curator` switches.
+Each role is a Markdown file in `agents/`. The frontmatter sets `model` (a full `provider/id`), `thinking`, `readonly`, `kind` and `skills`, and the body holds the instructions. `workflow.json` names the role for each stage and sets the round limits, `maxParallelStories`, the `autoMode` default, the test command, the allowed `sandboxes`, the `trackIssues`, `interrogateRisky` and `curator` switches, and `orchestratorAllowTools` (extra tools, such as read-only MCP tools, the orchestrator may use).
 
 pstack looks for each role, and for `workflow.json`, in three places. The first one found wins:
 

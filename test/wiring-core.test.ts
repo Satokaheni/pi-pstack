@@ -1,0 +1,416 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, beforeEach, test } from "node:test";
+import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
+import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
+import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
+import { ALL_MODELS, dirs, FakeManager, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
+
+beforeEach(freshDirs);
+after(removeDirs);
+
+const REMOTE = "pstack never merges PRs or deletes remote branches; the user does that.";
+const OK = { code: 0, output: "ok", timedOut: false };
+
+/** Saves an epic-size epic, running and approved, with these stories. */
+function saveStories(stories: Record<string, Partial<StoryState>>): EpicState {
+	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12)), phase: "running", approved: true };
+	state.stories = {};
+	for (const [id, over] of Object.entries(stories)) {
+		const base = story({});
+		state.stories[id] = { ...base, ...over, spec: { ...base.spec, id, title: `Story ${id}`, ...over.spec } };
+	}
+	state.order = Object.keys(stories);
+	saveEpic(dirs.repo, state);
+	return state;
+}
+
+/** An exec fake: answers by the start of "file args", records every call. */
+function execAnswers(answers: Record<string, ToolOutput>, seen: string[]) {
+	return async (file: string, args: string[]): Promise<ToolOutput> => {
+		const line = `${file} ${args.join(" ")}`;
+		seen.push(line);
+		const key = Object.keys(answers).find((prefix) => line.startsWith(prefix));
+		return key ? answers[key] : { stdout: "", stderr: "" };
+	};
+}
+
+const failed = (stderr: string): ToolOutput => ({ stdout: "", stderr, error: new Error(stderr) });
+
+const toolCall = (toolName: string, input: Record<string, unknown>) => ({ type: "tool_call", toolName, toolCallId: "t", input });
+
+// ---- the shared core (session replacement) ----
+
+test("a replaced session adopts the core: no duplicate spawn, tests or PR, and the old Pi is left alone", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
+	const first = setup();
+	await first.start();
+	assert.match(await first.tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" }), /Started/);
+	await first.emit("session_shutdown", { reason: "new" }, first.ctx);
+	const oldCalls = first.log.length;
+	const oldMessages = first.messages.length;
+
+	const second = setup(ALL_MODELS, OK, { manager: new FakeManager() });
+	await second.start();
+	// Adopted, not restarted: the live run stays recorded and nothing due on a restart runs again.
+	assert.deepEqual(readState(state.slug).stories.s1.running, ["a1"]);
+	assert.equal(first.calls.commands.length, 0);
+	assert.equal(first.calls.prs.length, 0);
+	assert.equal(second.manager.started.length, 0, "the new runtime's own manager is unused");
+	assert.ok(!second.active().includes("edit"), "orchestrator mode applies to the new session's tools");
+	assert.match(await second.tool("epic", { action: "status" }), new RegExp(state.slug));
+	const again = await second.tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" });
+	assert.doesNotMatch(again, /Started/);
+	assert.equal(first.manager.started.length, 1);
+
+	const message = second.nextMessage();
+	first.manager.finish("a1", {});
+	const text = await message;
+	assert.match(text, /npm test/);
+	assert.equal(first.calls.commands.length, 1, "the tests ran once");
+	assert.equal(first.log.length, oldCalls, "the replaced Pi was never called");
+	assert.equal(first.messages.length, oldMessages);
+	assert.deepEqual(readdirSync(join(dirs.repo, ".pi", "pstack", "epics")), [state.slug]);
+	assert.equal(readState(state.slug).stories.s1.stage, "code-review");
+});
+
+test("a message with no live session is dropped and logged, and the next session still sees the result", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
+	const first = setup();
+	await first.start();
+	await first.tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" });
+	await first.emit("session_shutdown", { reason: "resume" }, first.ctx);
+	const oldCalls = first.log.length;
+	first.manager.finish("a1", {});
+	const log = join(dirs.repo, ".pi", "pstack", "pstack.log");
+	for (let i = 0; i < 50 && !existsSync(log); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.match(readFileSync(log, "utf8"), /dropped a pstack message: no live session/);
+	assert.equal(first.log.length, oldCalls);
+	assert.equal(readState(state.slug).stories.s1.stage, "code-review");
+
+	const second = setup();
+	await second.start();
+	assert.match(await second.tool("epic", { action: "status" }), /code-review/);
+});
+
+test("quit stops the runs and ends the core; the next start recovers from disk", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
+	const first = setup();
+	await first.start();
+	await first.tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" });
+	await first.emit("session_shutdown", { reason: "quit" }, first.ctx);
+	assert.equal(first.manager.runs[0].status, "stopped");
+	const second = setup();
+	await second.start();
+	assert.deepEqual(readState(state.slug).stories.s1.running, [], "a real start clears runs that died with the process");
+});
+
+// ---- orchestrator mode: the allowlist ----
+
+test("orchestrator mode keeps only allowed tools, plus workflow.json orchestratorAllowTools", async () => {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), JSON.stringify({ orchestratorAllowTools: ["mcp__docs__search"] }));
+	const { pi, start, emit, ctx, active, command } = setup();
+	for (const name of ["powershell", "mcp__docs__search", "mcp__fs__write_file"]) (pi as { registerTool(t: { name: string }): void }).registerTool({ name });
+	await start();
+	assert.deepEqual(
+		[...active()].sort(),
+		["ask_user", "bash", "epic", "find", "grep", "ls", "mcp__docs__search", "read", "task", "task_control", "todo"],
+	);
+	for (const name of ["powershell", "mcp__fs__write_file", "edit", "write"]) {
+		const blocked = (await emit("tool_call", toolCall(name, { command: "Get-ChildItem", path: "x" }), ctx)) as { block: boolean; reason: string };
+		assert.equal(blocked?.block, true, name);
+		assert.match(blocked.reason, /task tool with a role/);
+	}
+	assert.equal(await emit("tool_call", toolCall("mcp__docs__search", { q: "x" }), ctx), undefined);
+	await command("orchestrator", "off");
+	assert.ok(active().includes("powershell") && active().includes("mcp__fs__write_file") && active().includes("edit"));
+	assert.equal(await emit("tool_call", toolCall("mcp__fs__write_file", {}), ctx), undefined);
+});
+
+// ---- merging and remote branch deletion, in every session ----
+
+test("merges and remote branch deletions are blocked in the main session, in either mode", async () => {
+	const { start, emit, ctx, command } = setup();
+	await start();
+	for (const mode of ["on", "off"]) {
+		await command("orchestrator", mode);
+		for (const [name, cmd] of [
+			["bash", "gh pr merge 3 --squash"],
+			["bash", 'bash -c "git push origin --delete pstack/s1"'],
+			["bash", "echo $(gh api -X DELETE repos/o/r/git/refs/heads/b)"],
+			["powershell", "git push origin :pstack/s1"],
+		]) {
+			const blocked = (await emit("tool_call", toolCall(name, { command: cmd }), ctx)) as { block: boolean; reason: string };
+			assert.deepEqual(blocked, { block: true, reason: REMOTE }, `${mode}: ${cmd}`);
+		}
+	}
+	assert.equal(await emit("tool_call", toolCall("bash", { command: "git push -u origin pstack/s1" }), ctx), undefined);
+});
+
+test("merges and remote branch deletions are blocked in subagents too", async () => {
+	process.env.PSTACK_SUBAGENT_ID = "a4";
+	process.env.PSTACK_DEPTH = "1";
+	const { start, emit, ctx, tools } = setup();
+	await start();
+	assert.ok(!tools.has("epic"));
+	const blocked = await emit("tool_call", toolCall("bash", { command: "gh pr close 4 --delete-branch" }), ctx);
+	assert.deepEqual(blocked, { block: true, reason: REMOTE });
+	assert.equal(await emit("tool_call", toolCall("bash", { command: "git commit -m x && git push -u origin b" }), ctx), undefined);
+	assert.equal(await emit("tool_call", toolCall("edit", { path: "f" }), ctx), undefined, "a role subagent may edit");
+});
+
+// ---- read-only helpers ----
+
+test("a role-less task in orchestrator mode is a read-only helper and takes no worktree", async () => {
+	const { start, tool, manager, command } = setup();
+	await start();
+	const refused = await tool("task", { description: "try it", prompt: "p", worktree: true });
+	assert.match(refused, /no worktree/);
+	assert.equal(manager.started.length, 0);
+	assert.match(await tool("task", { description: "look", prompt: "p" }), /Started/);
+	assert.equal(manager.started[0].readonly, true);
+	assert.deepEqual(manager.started[0].env, { PSTACK_READONLY_HELPER: "1" });
+	await command("orchestrator", "off");
+	await tool("task", { description: "look", prompt: "p" });
+	assert.equal(manager.started[1].readonly, false);
+	assert.equal(manager.started[1].env, undefined);
+});
+
+test("a read-only helper keeps the allowlist and the bash guard, and its tasks are helpers too", async () => {
+	process.env.PSTACK_SUBAGENT_ID = "a2";
+	process.env.PSTACK_DEPTH = "1";
+	process.env.PSTACK_READONLY_HELPER = "1";
+	const { start, emit, ctx, active, tool, manager } = setup();
+	await start();
+	assert.ok(!active().includes("edit") && !active().includes("write"));
+	assert.ok(active().includes("read") && active().includes("report_step") && active().includes("task"));
+	assert.equal(((await emit("tool_call", toolCall("edit", { path: "f" }), ctx)) as { block: boolean }).block, true);
+	assert.equal(((await emit("tool_call", toolCall("bash", { command: "rm -rf src" }), ctx)) as { block: boolean }).block, true);
+	assert.equal(await emit("tool_call", toolCall("bash", { command: "git log --oneline" }), ctx), undefined);
+	assert.match(await tool("task", { description: "x", prompt: "p", worktree: true }), /no worktree/);
+	// A subagent's tasks run in the foreground: the call returns once the run ends.
+	const report = tool("task", { description: "look", prompt: "p", readonly: false });
+	assert.equal(manager.started[0].readonly, true);
+	assert.deepEqual(manager.started[0].env, { PSTACK_READONLY_HELPER: "1" });
+	manager.finish("a1", undefined);
+	assert.match(await report, /done/);
+});
+
+// ---- role spawns ----
+
+test("role tasks refuse worktree, base_branch and cwd", async () => {
+	const { start, tool, manager } = setup();
+	await start();
+	const text = await tool("task", { role: "code-writer", story: "s1", description: "x", prompt: "y", worktree: true, base_branch: "dev", cwd: "sub" });
+	assert.match(text, /worktree, base_branch, cwd/);
+	assert.equal(manager.started.length, 0);
+});
+
+test("an interrogator stays live until its review is recorded", async () => {
+	saveSmall({ stage: "interrogate", risky: true, worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	let release: (() => void) | undefined;
+	const { start, tool, manager, nextMessage } = setup(ALL_MODELS, OK, {
+		deps: {
+			// The proof rerun hangs until the test releases it.
+			runCommand: () => new Promise((resolve) => (release = () => resolve({ code: 1, output: "boom", timedOut: false }))),
+		},
+	});
+	await start();
+	assert.match(await tool("task", { role: "interrogator-a", story: "s1", description: "break it", prompt: "p" }), /Started/);
+	const message = nextMessage();
+	manager.finish("a1", { verdict: "fail", findings: [{ title: "crash", severity: "blocker", proven: true, command: "npm run crash" }] });
+	for (let i = 0; i < 50 && !release; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.ok(release, "the rerun started");
+	const during = await tool("task", { role: "interrogator-a", story: "s1", description: "break it", prompt: "p" });
+	assert.match(during, /already running/);
+	release?.();
+	await message;
+	assert.equal(manager.started.length, 1);
+});
+
+test("worktree base: a single dependency's branch", async () => {
+	saveStories({
+		s1: { stage: "done", branch: "pstack/s1", worktree: dirs.wt, base: "main", prUrl: "https://github.com/o/r/pull/1", started: true },
+		s2: { stage: "impl", spec: { id: "s2", title: "s2", acceptance: [], dependsOn: ["s1"] } },
+	});
+	const made: (string | undefined)[] = [];
+	const { start, tool } = setup(ALL_MODELS, OK, {
+		deps: { createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s2-a1", dir: dirs.wt }) },
+	});
+	await start();
+	assert.match(await tool("task", { role: "impl-planner", story: "s2", description: "plan", prompt: "p" }), /Started/);
+	assert.deepEqual(made, ["pstack/s1"]);
+	assert.equal(readState("2026-12-12-shop").stories.s2.base, "pstack/s1");
+});
+
+test("worktree base: origin/HEAD, fetched first; a failed fetch is reported", async () => {
+	saveStories({ s1: { stage: "impl" } });
+	const seen: string[] = [];
+	const made: (string | undefined)[] = [];
+	const { start, tool } = setup(ALL_MODELS, OK, {
+		deps: {
+			exec: execAnswers({ "git symbolic-ref": { stdout: "origin/main\n", stderr: "" }, "git fetch": failed("could not resolve host") }, seen),
+			createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
+		},
+	});
+	await start();
+	const text = await tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" });
+	assert.match(text, /Started/);
+	assert.match(text, /Could not fetch origin\/main/);
+	assert.ok(seen.includes("git fetch origin main"));
+	assert.deepEqual(made, ["origin/main"]);
+	assert.equal(readState("2026-12-12-shop").stories.s1.base, "main");
+});
+
+test("worktree base: the current branch without origin/HEAD, else a refusal", async () => {
+	saveStories({ s1: { stage: "impl" } });
+	const seen: string[] = [];
+	const made: (string | undefined)[] = [];
+	let current: ToolOutput = { stdout: "dev\n", stderr: "" };
+	const { start, tool, manager } = setup(ALL_MODELS, OK, {
+		deps: {
+			exec: async (file, args, cwd) => (args[0] === "rev-parse" ? current : execAnswers({ "git symbolic-ref": failed("not a symbolic ref") }, seen)(file, args)),
+			createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
+		},
+	});
+	await start();
+	current = { stdout: "HEAD\n", stderr: "" };
+	const refused = await tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" });
+	assert.match(refused, /Could not create the worktree for story s1: origin\/HEAD is not set/);
+	assert.equal(manager.started.length, 0);
+	current = { stdout: "dev\n", stderr: "" };
+	assert.match(await tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" }), /Started/);
+	assert.deepEqual(made, ["dev"]);
+	assert.ok(!seen.some((line) => line.startsWith("git fetch")));
+	assert.equal(readState("2026-12-12-shop").stories.s1.base, "dev");
+});
+
+test("a story with several dependencies waits until the user merges their PRs", async () => {
+	const urls = ["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/2"];
+	saveStories({
+		s1: { stage: "done", branch: "pstack/s1", prUrl: urls[0], started: true },
+		s2: { stage: "done", branch: "pstack/s2", prUrl: urls[1], started: true },
+		s3: { stage: "impl", spec: { id: "s3", title: "s3", acceptance: [], dependsOn: ["s1", "s2"] } },
+	});
+	const { start, tool, manager } = setup();
+	await start();
+	const text = await tool("task", { role: "impl-planner", story: "s3", description: "plan", prompt: "p" });
+	assert.match(text, /merges their PRs/);
+	for (const url of urls) assert.ok(text.includes(url), url);
+	assert.equal(manager.started.length, 0);
+});
+
+test("a worktree made for a spawn that the re-check refuses is removed with its branch", async () => {
+	saveStories({ s1: { stage: "impl" } });
+	const seen: string[] = [];
+	let dropping: Promise<unknown> | undefined;
+	const answers = execAnswers({ "git rev-parse": { stdout: "main\n", stderr: "" } }, seen);
+	const fake = setup(ALL_MODELS, OK, {
+		deps: {
+			exec: async (file, args, cwd) => {
+				// The user drops the story while git works out the base.
+				if (args[0] === "symbolic-ref") await (dropping = fake.command("story", "s1 drop"));
+				return answers(file, args);
+			},
+		},
+	});
+	await fake.start();
+	const text = await fake.tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" });
+	await dropping;
+	assert.doesNotMatch(text, /Started/);
+	assert.equal(fake.manager.started.length, 0);
+	assert.ok(seen.includes(`git worktree remove --force ${dirs.wt}`), seen.join("\n"));
+	assert.ok(seen.includes("git branch -D pstack/s1-a1"));
+});
+
+// ---- /story ----
+
+test("/story retry at pr opens the PR again, once, with a proof summary that has no output", async () => {
+	const state = saveSmall({
+		stage: "pr",
+		worktree: dirs.wt,
+		branch: "pstack/s1",
+		base: "main",
+		started: true,
+		plan: { summary: "x", proofMethod: "local", proofDetail: "npm start", ports: [] },
+		proof: { ok: true, method: "local", steps: [{ command: "npm start", output: "SECRET-OUTPUT" }], behavior: "It serves /version.", artifacts: ["shot.png"] },
+	});
+	let open: ((url: string) => void) | undefined;
+	const bodies: string[] = [];
+	const { start, command, nextMessage } = setup(ALL_MODELS, OK, {
+		deps: {
+			openPr: (opts) => {
+				bodies.push(opts.body);
+				// The PR due at startup fails; the retry's waits until the test opens it.
+				if (bodies.length === 1) return Promise.reject(new Error("gh: not logged in"));
+				return new Promise((resolve) => (open = resolve));
+			},
+		},
+	});
+	const resumed = nextMessage();
+	await start();
+	assert.match(await resumed, /could not be opened: gh: not logged in.*\/story s1 retry/s);
+	const first = nextMessage();
+	const second = nextMessage();
+	await command("story", "s1 retry");
+	await command("story", "s1 retry");
+	// The second retry answers first: the PR is still opening.
+	assert.match(await first, /already being handled/);
+	open?.("https://github.com/o/r/pull/9");
+	assert.match(await second, /PR https:\/\/github.com\/o\/r\/pull\/9/);
+	assert.equal(bodies.length, 2);
+	bodies.shift();
+	assert.equal(bodies.length, 1);
+	assert.match(bodies[0], /`npm start`: pass/);
+	assert.ok(bodies[0].includes(join(epicDir(dirs.repo, state.slug), "proof", "s1")));
+	assert.doesNotMatch(bodies[0], /SECRET-OUTPUT/);
+	assert.equal(readState(state.slug).stories.s1.stage, "done");
+});
+
+test("drop without a UI needs auto mode", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const { start, command, calls } = setup(ALL_MODELS, OK, { hasUI: false });
+	await start();
+	await command("story", "s1 drop");
+	assert.match(calls.notes.at(-1) ?? "", /auto mode/);
+	assert.equal(readState(state.slug).stories.s1.stage, "code");
+	assert.equal(calls.exec.length, 0);
+});
+
+test("drop waits for its stopped runs to exit before removing the worktree", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const manager = new HeldStops();
+	const { start, tool, command, calls, nextMessage } = setup(ALL_MODELS, OK, { manager });
+	await start();
+	await tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" });
+	const message = nextMessage();
+	await command("story", "s1 drop");
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.ok(!calls.exec.some((c) => c.args[0] === "worktree"), "nothing removed while the run is alive");
+	manager.exit("a1");
+	const text = await message;
+	assert.match(text, /Stopped a1/);
+	assert.ok(calls.exec.some((c) => c.args.join(" ") === `worktree remove --force ${dirs.wt}`));
+});
+
+/** stop() marks the run stopped, but it exits only when the test says so. */
+class HeldStops extends FakeManager {
+	private readonly held = new Map<string, () => void>();
+
+	override stop(id: string): boolean {
+		const run = this.runs.find((r) => r.id === id);
+		if (!run || run.status !== "running") return false;
+		this.held.set(id, () => {
+			run.status = "stopped";
+			this.finish(id, undefined);
+			run.status = "stopped";
+		});
+		return true;
+	}
+
+	exit(id: string): void {
+		this.held.get(id)?.();
+	}
+}

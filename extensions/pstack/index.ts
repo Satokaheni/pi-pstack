@@ -15,14 +15,18 @@ import {
 	mountDashboard,
 	type TodoItem,
 } from "./dashboard.ts";
+import { type Core, cores, PiLink } from "./core.ts";
+import type { OrchestratorDeps } from "./effects.ts";
 import { openPr, runCommand, runTool } from "./mechanics.ts";
 import { resolveModel, shortModel } from "./models.ts";
-import type { OrchestratorDeps } from "./effects.ts";
 import { Orchestrator } from "./orchestrator.ts";
+import { isForbiddenRemote, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForStage } from "./results.ts";
+import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
-import { DEFAULT_WORKFLOW, type StageKey } from "./workflow.ts";
+import { mainCheckoutRoot } from "./store.ts";
+import { DEFAULT_WORKFLOW, loadWorkflow, type StageKey } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
@@ -32,6 +36,9 @@ const MODEL_RULES = [
 ];
 const MAX_DEPTH = 3;
 const REPORT_CAP = 48 * 1024;
+const REMOTE_REASON = "pstack never merges PRs or deletes remote branches; the user does that.";
+const HELPER_REASON =
+	"You are a read-only helper: you keep only read-only tools, and bash cannot change files. Report what you found; the orchestrator delegates changes.";
 
 function loadAgents(): Map<string, string> {
 	const agents = new Map<string, string>();
@@ -81,12 +88,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const subagentId = process.env.PSTACK_SUBAGENT_ID;
 	const subagentLabel = process.env.PSTACK_SUBAGENT_LABEL;
 	const stage = process.env.PSTACK_STAGE;
+	// A role-less task spawned in orchestrator mode: the orchestrator's limits apply here and to every task it spawns.
+	const readonlyHelper = process.env.PSTACK_READONLY_HELPER === "1";
 	const agents = loadAgents();
-	const manager =
-		overrides.manager ??
-		new SubagentManager(({ provider, model, usage, note }) => {
-			pi.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note });
-		});
 	const deps: OrchestratorDeps = {
 		home: os.homedir(),
 		now: Date.now,
@@ -97,29 +101,111 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		fetchPrState: ghPrState,
 		...overrides,
 	};
-	// The main session orchestrates; subagents never do.
-	const orchestrator = subagentId ? undefined : new Orchestrator(pi, manager, deps, PKG_DIR, report);
+	// The main session orchestrates, from a core shared by every session of this process in the repository
+	// (core.ts): /new, /resume, /fork and /reload keep its runs and epic. Subagents never orchestrate and own their runs.
+	let core: Core | undefined;
+	let manager: SubagentManager | undefined = subagentId
+		? (overrides.manager ??
+			new SubagentManager(({ provider, model, usage, note }) => {
+				pi.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note });
+			}))
+		: undefined;
+	const runs = (): SubagentManager => {
+		if (!manager) throw new Error("pstack: no session has started yet");
+		return manager;
+	};
+	const orchestrator = (): Orchestrator => {
+		if (!core) throw new Error("pstack: no session has started yet");
+		return core.orchestrator;
+	};
+	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step"]) : undefined;
 	let todos: TodoItem[] = [];
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
-	const dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), manager, () => todos, () => layout);
-	manager.subscribe(() => dashboard.refresh());
-	// Subagents report their PR; only the session that shows the dashboard asks GitHub how it stands.
-	if (orchestrator) watchPrStates(manager, deps.fetchPrState, 60_000, orchestrator.prWatch());
+	let dashboard: ReturnType<typeof mountDashboard> | undefined;
+	let unsubscribe: (() => void) | undefined;
+	const mount = (m: SubagentManager) => {
+		const mounted = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout);
+		dashboard = mounted;
+		unsubscribe = m.subscribe(() => mounted.refresh());
+	};
+	if (manager) mount(manager);
+
+	const newCore = (key: string, root: string | undefined): Core => {
+		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
+		const m =
+			overrides.manager ??
+			new SubagentManager(({ provider, model, usage, note }) => {
+				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
+			});
+		const made: Core = { key, link, manager: m, orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report), stopWatch: () => {} };
+		// Subagents report their PR; only the main session asks GitHub how it stands.
+		made.stopWatch = watchPrStates(m, deps.fetchPrState, 60_000, made.orchestrator.prWatch());
+		cores().set(key, made);
+		return made;
+	};
 
 	pi.on("session_start", async (_event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;
 		for (const entry of ctx.sessionManager.getEntries()) {
 			if (entry.type === "custom" && entry.customType === "pstack-todo") todos = (entry.data as TodoItem[]) ?? [];
 		}
-		dashboard.refresh();
-		await orchestrator?.sessionStart(ctx);
+		if (!subagentId) {
+			const root = mainCheckoutRoot(ctx.cwd);
+			const key = root ?? path.resolve(ctx.cwd);
+			const found = cores().get(key);
+			core = found ?? newCore(key, root);
+			core.link.bind(pi);
+			manager = core.manager;
+			if (!dashboard) mount(manager);
+			dashboard?.refresh();
+			if (found) found.orchestrator.adopt(ctx);
+			else await core.orchestrator.sessionStart(ctx);
+			return;
+		}
+		if (helperTools) {
+			try {
+				const allow = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
+				helperTools = new Set([...helperTools, ...allow]);
+			} catch {
+				// A bad workflow.json keeps the read-only set.
+			}
+			const allowed = helperTools;
+			pi.setActiveTools(pi.getActiveTools().filter((name) => allowed.has(name)));
+		}
+		dashboard?.refresh();
 	});
 
-	if (orchestrator) pi.on("tool_call", async (event) => orchestrator.toolCall(event));
+	pi.on("tool_call", async (event) => {
+		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
+		if ((event.toolName === "bash" || event.toolName === "powershell") && isForbiddenRemote(String(event.input.command ?? ""))) {
+			return { block: true, reason: REMOTE_REASON };
+		}
+		if (helperTools) {
+			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
+			return toolBlocked(event.toolName, command, helperTools) ? { block: true, reason: HELPER_REASON } : undefined;
+		}
+		return core?.orchestrator.toolCall(event);
+	});
 
 	pi.on("session_shutdown", async (event) => {
-		if (event.reason === "quit" || event.reason === "reload") manager.stopAll();
+		// This runtime's Pi and UI are gone: nothing may use them again.
+		unsubscribe?.();
+		unsubscribe = undefined;
+		dashboard = undefined;
+		ui = undefined;
+		if (core) {
+			core.link.unbind(pi);
+			core.orchestrator.detach();
+			core = undefined;
+			if (event.reason === "quit") {
+				for (const each of cores().values()) {
+					each.manager.stopAll();
+					each.stopWatch();
+				}
+				cores().clear();
+			}
+		} else if (event.reason === "quit" || event.reason === "reload") manager?.stopAll();
 	});
 
 	pi.on("before_agent_start", async (event) => {
@@ -144,7 +230,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				`You run the ${stage} stage as role ${process.env.PSTACK_ROLE ?? "unknown"}${story}. End by calling submit_result once with your result. The extension reads only submit_result: a run without it counts as no result.`,
 			);
 		}
-		if (orchestrator) lines.push(...orchestrator.promptLines());
+		if (helperTools) lines.push("", HELPER_REASON);
+		if (core) lines.push(...core.orchestrator.promptLines());
 		event.systemPromptOptions.sections.pstack = lines.join("\n");
 	});
 
@@ -181,10 +268,16 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			}),
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 				if (params.role !== undefined) {
-					if (!orchestrator) return text("A task with role runs only from the main session, which orchestrates the epic.");
-					return text(await orchestrator.roleTask({ ...params, role: params.role }, signal, ctx));
+					if (subagentId) return text("A task with role runs only from the main session, which orchestrates the epic.");
+					return text(await orchestrator().roleTask({ ...params, role: params.role }, signal, ctx));
 				}
 				if (params.story !== undefined) return text("story goes with role. Give the role of the stage to run.");
+				// In orchestrator mode, and in its helpers, a task without role is a read-only helper.
+				const restricted = readonlyHelper || core?.orchestrator.mode === true;
+				if (restricted && params.worktree) {
+					return text("A task without role is a read-only helper here, so it takes no worktree. Run the stage with role, or ask the user to type /orchestrator off.");
+				}
+				const manager = runs();
 				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
 				const general = ["generalPurpose", "general-purpose", "general"].includes(type);
 				if (!general && !agents.has(type)) {
@@ -212,8 +305,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					model: choice.model,
 					thinking: choice.thinking,
 					modelNote: choice.note,
-					// In orchestrator mode a task without role is a read-only helper.
-					readonly: orchestrator?.mode ? true : (params.readonly ?? false),
+					readonly: restricted || (params.readonly ?? false),
+					env: restricted ? { PSTACK_READONLY_HELPER: "1" } : undefined,
 					background,
 					agentPrompt: general ? undefined : agents.get(type),
 					worktree,
@@ -221,10 +314,14 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				});
 
 				if (background) {
+					// Background runs exist only in the main session: the report goes to whichever session is live then.
+					const link = core?.link;
 					run.done.then((finished) => {
-						pi.sendMessage(
-							{ customType: "pstack-subagent", content: report(finished), display: true, details: { id: finished.id } },
-							{ triggerTurn: true, deliverAs: "followUp" },
+						link?.call("a subagent report", (live) =>
+							live.sendMessage(
+								{ customType: "pstack-subagent", content: report(finished), display: true, details: { id: finished.id } },
+								{ triggerTurn: true, deliverAs: "followUp" },
+							),
 						);
 					});
 					const where = worktree ? ` in worktree ${worktree.dir} on branch ${worktree.branch}` : "";
@@ -251,6 +348,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				id: Type.Optional(Type.String({ description: "Subagent id (a1, a2, ...) or label, for stop" })),
 			}),
 			async execute(_toolCallId, params) {
+				const manager = runs();
 				if (params.action === "clear") {
 					manager.clearFinished();
 					return text("Cleared finished subagents.");
@@ -335,7 +433,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		async execute(_toolCallId, params) {
 			todos = params.items;
 			pi.appendEntry("pstack-todo", todos);
-			dashboard.refresh();
+			dashboard?.refresh();
 			const done = todos.filter((item) => item.status === "completed").length;
 			const current = todos.find((item) => item.status === "in_progress");
 			return text(`Plan: ${done}/${todos.length} done.${current ? ` In progress: ${current.content}.` : ""}`);
@@ -356,7 +454,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		});
 	}
 
-	if (orchestrator) {
+	if (!subagentId) {
 		pi.registerTool({
 			name: "epic",
 			label: "Epic",
@@ -373,29 +471,29 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				risky: Type.Optional(Type.Boolean({ description: "flag_risky: true to flag, false to clear" })),
 			}),
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				return text(orchestrator.epicTool(params, ctx));
+				return text(orchestrator().epicTool(params, ctx));
 			},
 		});
 
 		pi.registerCommand("approve", {
 			description: "Approve the epic's plan so its stories can start",
-			handler: async (_args, ctx) => orchestrator.approveCommand(ctx),
+			handler: async (_args, ctx) => orchestrator().approveCommand(ctx),
 		});
 		pi.registerCommand("auto", {
 			description: "pstack auto mode on|off: skip plan approval and the curator's confirmation (never merges, loop limits still stop)",
-			handler: async (args, ctx) => orchestrator.autoCommand(args, ctx),
+			handler: async (args, ctx) => orchestrator().autoCommand(args, ctx),
 		});
 		pi.registerCommand("orchestrator", {
-			description: "Orchestrator mode on|off: on removes edit and write from this session and blocks bash commands that write files",
-			handler: async (args, ctx) => orchestrator.orchestratorCommand(args, ctx),
+			description: "Orchestrator mode on|off: on keeps only read-only tools, bash that does not write, and pstack's own tools in this session",
+			handler: async (args, ctx) => orchestrator().orchestratorCommand(args, ctx),
 		});
 		pi.registerCommand("story", {
 			description: "Resolve a story: /story <id> pass | retry [n] | drop (id spec for a stuck spec loop)",
-			handler: async (args, ctx) => orchestrator.storyCommand(args, ctx),
+			handler: async (args, ctx) => orchestrator().storyCommand(args, ctx),
 		});
 		pi.registerCommand("replan", {
 			description: "Send a plan awaiting approval back to the spec or the split: /replan spec | split",
-			handler: async (args, ctx) => orchestrator.replanCommand(args, ctx),
+			handler: async (args, ctx) => orchestrator().replanCommand(args, ctx),
 		});
 	}
 
@@ -434,13 +532,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				return;
 			}
 			layout = pick ?? DASHBOARD_LAYOUTS[(DASHBOARD_LAYOUTS.indexOf(layout) + 1) % DASHBOARD_LAYOUTS.length];
-			dashboard.refresh();
+			dashboard?.refresh();
 			ctx.ui.notify(`pstack dashboard: ${LAYOUT_NOTES[layout]}.`, "info");
 		},
 	});
 
 	const showAgents = async (ctx: ExtensionContext) => {
-		if (!ctx.hasUI) return;
+		if (!ctx.hasUI || !dashboard) return;
 		const result = await dashboard.openAgents(ctx.ui);
 		if (result) await ctx.ui.editor(`${result.report.id} ${result.report.label}`, report(result.report));
 	};
