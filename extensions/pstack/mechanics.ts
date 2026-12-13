@@ -2,6 +2,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
 import type { EpicState, StoryState } from "./epic.ts";
 
 const MAX_OUTPUT = 64 * 1024;
@@ -46,7 +47,10 @@ function killTree(pid: number | undefined): void {
 	}
 }
 
-/** Runs a shell command, merging stdout and stderr (last 64 KiB kept). Never rejects. */
+/**
+ * Runs a shell command, merging stdout and stderr (last 64 KiB kept). Never rejects.
+ * The commands are model-written (review proofs, test commands), so they run without GitHub credentials.
+ */
 export function runCommand(command: string, cwd: string, timeoutMs: number): Promise<CommandResult> {
 	return new Promise((resolve) => {
 		let settled = false;
@@ -65,7 +69,8 @@ export function runCommand(command: string, cwd: string, timeoutMs: number): Pro
 		};
 		try {
 			const bash = findBash();
-			const base = { cwd, detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
+			const env = withoutCredentials(USER_ENV, emptyGhConfigDir());
+			const base = { cwd, env, detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
 			const child = bash ? spawn(bash, ["-c", command], base) : spawn(command, { ...base, shell: true });
 			child.stdout?.on("data", append);
 			child.stderr?.on("data", append);
@@ -122,10 +127,10 @@ export interface ToolOutput {
 	error?: Error;
 }
 
-/** Runs git or gh with no prompts and a 120 s timeout. Never rejects: a failure is in `error`. */
+/** Runs git or gh with the user's saved credentials, no prompts and a 120 s timeout. Never rejects: a failure is in `error`. */
 export function runTool(file: string, args: string[], cwd: string): Promise<ToolOutput> {
 	return new Promise((resolve) => {
-		const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" };
+		const env = { ...USER_ENV, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" };
 		execFile(file, args, { cwd, env, timeout: 120_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
 			resolve({ stdout: String(stdout), stderr: String(stderr), error: error ?? undefined });
 		});

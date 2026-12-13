@@ -3,7 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	type BashSpawnContext,
+	createBashToolDefinition,
+	createPowerShellToolDefinition,
+	type ExtensionAPI,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	AGENTS_KEY,
@@ -17,15 +23,16 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
+import { emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
 import { openPr, runCommand, runTool } from "./mechanics.ts";
-import { resolveModel, shortModel } from "./models.ts";
+import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
-import { isForbiddenRemote, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForStage } from "./results.ts";
 import { configDirs } from "./roles.ts";
@@ -42,6 +49,10 @@ const MODEL_RULES = [
 const MAX_DEPTH = 3;
 const REPORT_CAP = 48 * 1024;
 const REMOTE_REASON = "pstack never merges PRs or deletes remote branches; the user does that.";
+const ISSUE_REASON =
+	"The issue writer's bash runs only gh repo view, gh label list, gh issue create|view|list, and gh api reads of an issue or its sub_issues link, one command at a time with no pipes or substitutions.";
+const ROLE_HELPER_REASON =
+	"A role subagent's task starts only a read-only helper, in this worktree, on the role's own model: it takes no model, role or worktree. Do the writing yourself.";
 const HELPER_REASON =
 	"You are a read-only helper: you keep only read-only tools, and bash cannot change files. Report what you found; the orchestrator delegates changes.";
 
@@ -81,6 +92,8 @@ function report(run: SubagentRun): string {
 }
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
+
+const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
 
 const isStage = (value: string | undefined): value is ResultStage => value === DUCK_STAGE || (value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value));
 
@@ -245,8 +258,14 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 
 	pi.on("tool_call", async (event) => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
-		if ((event.toolName === "bash" || event.toolName === "powershell") && isForbiddenRemote(String(event.input.command ?? ""))) {
-			return { block: true, reason: REMOTE_REASON };
+		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
+		if (event.toolName === "bash" || event.toolName === "powershell") {
+			const command = String(event.input.command ?? "");
+			const forbidden = isForbiddenRemote(command);
+			if (forbidden) return { block: true, reason: `${REMOTE_REASON} Refused: ${forbidden}.` };
+			// The issue writer is the one role with the user's GitHub credentials.
+			const problem = stage === "issues" ? (event.toolName === "bash" ? issueWriterProblem(command) : "PowerShell") : undefined;
+			if (problem) return { block: true, reason: `${ISSUE_REASON} Refused: ${problem}.` };
 		}
 		if (helperTools) {
 			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
@@ -254,6 +273,28 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		return core?.orchestrator.toolCall(event);
 	});
+
+	if (!subagentId) {
+		// The main session's shells run without GitHub credentials while it orchestrates. Subagents start without them.
+		const spawnHook = (context: BashSpawnContext): BashSpawnContext =>
+			core?.orchestrator.mode ? { ...context, env: withoutCredentials(context.env, emptyGhConfigDir(deps.home)) } : context;
+		const bash = createBashToolDefinition(process.cwd());
+		pi.registerTool({
+			...bash,
+			defaultActive: false,
+			execute: (id, params, signal, onUpdate, ctx) => {
+				const settings = pi.getSettings?.();
+				const live = createBashToolDefinition(ctx.cwd, { shellPath: settings?.shellPath, commandPrefix: settings?.shellCommandPrefix, spawnHook });
+				return live.execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const powershell = createPowerShellToolDefinition(process.cwd());
+		pi.registerTool({
+			...powershell,
+			defaultActive: false,
+			execute: (id, params, signal, onUpdate, ctx) => createPowerShellToolDefinition(ctx.cwd, { spawnHook }).execute(id, params, signal, onUpdate, ctx),
+		});
+	}
 
 	pi.on("session_shutdown", async (event) => {
 		// This runtime's Pi and UI are gone: nothing may use them again.
@@ -345,8 +386,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					return text(await orchestrator().roleTask({ ...params, role: params.role }, signal, ctx));
 				}
 				if (params.story !== undefined) return text("story goes with role. Give the role of the stage to run.");
-				// In orchestrator mode, and in its helpers, a task without role is a read-only helper.
-				const restricted = readonlyHelper || core?.orchestrator.mode === true;
+				// A role run, and every helper below it, runs helpers on the role's own model.
+				const forcedModel = process.env.PSTACK_FORCE_MODEL;
+				const roleRun = isStage(stage);
+				if ((roleRun || forcedModel !== undefined) && (params.model !== undefined || params.worktree)) return text(ROLE_HELPER_REASON);
+				// In orchestrator mode, in its helpers and in role runs, a task without role is a read-only helper.
+				const restricted = readonlyHelper || roleRun || core?.orchestrator.mode === true;
 				if (restricted && params.worktree) {
 					return text("A task without role is a read-only helper here, so it takes no worktree. Run the stage with role, or ask the user to type /orchestrator off.");
 				}
@@ -368,7 +413,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					}
 				}
 
-				const choice = resolveModel(params.model, ctx);
+				const forcedThinking = process.env.PSTACK_FORCE_THINKING;
+				const choice: ReturnType<typeof resolveModel> = forcedModel
+					? { model: forcedModel, thinking: isEffort(forcedThinking) ? forcedThinking : undefined }
+					: resolveModel(forcedModel === undefined ? params.model : undefined, ctx);
 				const background = (params.run_in_background ?? true) && ctx.hasUI && depth === 0;
 				const run = manager.start(id, {
 					label: params.description,

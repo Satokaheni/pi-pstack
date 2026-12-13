@@ -60,7 +60,7 @@ Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagen
 
 ## The orchestrator
 
-By default the main Pi agent is an orchestrator. When you ask for a code change, it sizes the work, plans it with role subagents, splits an epic into stories, orders them in waves, and runs each story through review loops. Each role runs on the model its role file names, so cheap models write the code and a model from another family reviews it. The orchestrator never edits code itself, and nothing in pstack ever merges a pull request. You merge.
+By default the main Pi agent is an orchestrator. When you ask for a code change, it sizes the work, plans it with role subagents, splits an epic into stories, orders them in waves, and runs each story through review loops. Each role runs on the model its role file names, so cheap models write the code and a model from another family reviews it. The orchestrator never edits code itself, and nothing in pstack ever merges a pull request. You merge. See [Merging stays with you](#merging-stays-with-you) for how pstack keeps agents from merging and what it cannot promise.
 
 The flow:
 
@@ -76,7 +76,7 @@ The flow:
 | --- | --- |
 | `/approve` | Approves the reported plan, so the stories start. |
 | `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else. The tab bar shows `AUTO`. |
-| `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. In every mode and session, pstack blocks commands that merge a PR or delete a remote branch. |
+| `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. While it is on, this session's `bash` and `powershell` run without your GitHub credentials. In every mode and session, pstack refuses the commands it recognizes as merging a PR or deleting a remote branch (best effort; see below). |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: accept it as it is, grant n more rounds (default 1), or drop it and block the stories that depend on it. |
 | `/story spec retry [n]\|pass` | The same for a stuck spec loop. |
 | `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
@@ -86,6 +86,15 @@ The flow:
 A story that hits its round limit is stuck. pstack opens a draft PR with the work so far, and the orchestrator tells you the open findings and these commands.
 
 **Runtime proof.** Each story's plan picks how to show that it runs: `local` (the project's existing way to run, as it is), `sandbox` (a target listed in `workflow.json`), or `none` with a reason. No agent builds a harness, such as a fake Slack server, unless the plan proves the existing run path and sandboxes cannot exercise the change and the reviewer accepts it. Unplanned harness code fails review.
+
+### Merging stays with you
+
+pstack keeps agents from merging pull requests and deleting remote branches in two layers:
+
+1. **No credentials.** Every subagent, and the main session's `bash` and `powershell` while orchestrator mode is on, runs without your GitHub credentials: no `GH_TOKEN` or `GITHUB_TOKEN`, `gh` pointed at an empty config folder, git's credential helper cleared, and no ssh for git. pstack pushes story branches and opens PRs itself, with your credentials. The issue writer is the one role that keeps them, and its `bash` runs only `gh repo view`, `gh label list`, `gh issue create|view|list` and `gh api` reads of an issue or its sub-issue link.
+2. **A command guard.** In every session and mode, pstack refuses the commands it recognizes as a merge or a remote branch deletion: `gh pr merge`, GraphQL merge and ref mutations, pushes that delete, prune or write a branch other than a `pstack/` story branch, aliases, shells reading their program from stdin, interpreter one-liners and web calls to the GitHub API that merge, and any tool whose name says it merges or deletes a branch.
+
+Both are best effort. The guard reads command text, and an agent that can write a file can write a script it cannot read. Credentials can still be reachable in ways pstack does not control, such as a token inside a remote URL or a credentials file an agent reads directly. With orchestrator mode off, the main session keeps your credentials, because you drive it. The real backstop is on GitHub: protect your default branch, and require a review before merging.
 
 ### Roles and workflow files
 

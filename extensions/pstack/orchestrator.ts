@@ -390,6 +390,8 @@ export class Orchestrator {
 			worktree: worktree && { branch: worktree.branch, dir: worktree.dir },
 			depth: 0,
 			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: stage, PSTACK_STORY: story ?? "" },
+			// The issue writer creates the issues, so it is the one role with the user's GitHub credentials; its bash is allowlisted.
+			credentials: stage === "issues" ? true : undefined,
 			role: role.name,
 			story,
 			stage,

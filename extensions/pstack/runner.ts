@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import type { ResultStage } from "./workflow.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
@@ -62,6 +63,8 @@ export interface SpawnOptions {
 	depth: number;
 	/** Extra environment for the subagent process. */
 	env?: Record<string, string>;
+	/** Keep the user's GitHub credentials. Only the issue writer gets them; every other subagent runs without. */
+	credentials?: boolean;
 	role?: string;
 	story?: string;
 	stage?: ResultStage;
@@ -101,6 +104,28 @@ export function createWorktree(cwd: string, label: string, id: string, base?: st
 	const dir = path.join(path.dirname(root), `${path.basename(root)}-pstack`, name);
 	git(["worktree", "add", "-b", branch, dir, base ?? "HEAD"], root);
 	return { branch, dir };
+}
+
+/**
+ * A subagent's environment. It has no GitHub credentials unless `credentials` is set. A role run's helpers run on the
+ * role's own model: PSTACK_FORCE_MODEL passes down to every task it and its helpers start.
+ */
+export function childEnv(id: string, options: SpawnOptions, base: NodeJS.ProcessEnv, ghConfigDir: string): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = {
+		...base,
+		// A role run's helpers are not role runs: only `env` sets these.
+		PSTACK_ROLE: undefined,
+		PSTACK_STAGE: undefined,
+		PSTACK_STORY: undefined,
+		PSTACK_READONLY_HELPER: undefined,
+		...(options.role ? { PSTACK_FORCE_MODEL: options.model ?? "", PSTACK_FORCE_THINKING: options.thinking ?? "" } : {}),
+		...options.env,
+		PSTACK_SUBAGENT_ID: id,
+		PSTACK_SUBAGENT_LABEL: options.label,
+		PSTACK_DEPTH: String(options.depth + 1),
+	};
+	for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
+	return options.credentials ? env : withoutCredentials(env, ghConfigDir);
 }
 
 function piInvocation(args: string[]): { command: string; args: string[] } {
@@ -319,18 +344,7 @@ export class SubagentManager {
 			shell: false,
 			windowsHide: true,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: {
-				...process.env,
-				// A role run's helpers are not role runs: only `env` sets these.
-				PSTACK_ROLE: undefined,
-				PSTACK_STAGE: undefined,
-				PSTACK_STORY: undefined,
-				PSTACK_READONLY_HELPER: undefined,
-				...options.env,
-				PSTACK_SUBAGENT_ID: id,
-				PSTACK_SUBAGENT_LABEL: options.label,
-				PSTACK_DEPTH: String(options.depth + 1),
-			},
+			env: childEnv(id, options, process.env, emptyGhConfigDir()),
 		});
 		this.processes.set(id, child);
 

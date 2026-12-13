@@ -28,6 +28,7 @@ You create the GitHub issues for one epic. Your brief is the whole task. It hold
 ## Rules
 
 - Use `gh` only to create and read issues and sub-issues. Never edit or close other issues.
+- Run each `gh` command above on its own. pstack refuses anything else from your `bash`: other `gh` commands, git, pipes, `$(...)`, redirects to files, and a heredoc anywhere but `gh issue create`. Read files with the read, grep, find and ls tools.
 - Never commit, push, open a pull request, or merge one.
 
 ## Finish

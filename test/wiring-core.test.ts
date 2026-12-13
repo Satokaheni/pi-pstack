@@ -143,7 +143,8 @@ test("merges and remote branch deletions are blocked in the main session, in eit
 			["powershell", "git push origin :pstack/s1"],
 		]) {
 			const blocked = (await emit("tool_call", toolCall(name, { command: cmd }), ctx)) as { block: boolean; reason: string };
-			assert.deepEqual(blocked, { block: true, reason: REMOTE }, `${mode}: ${cmd}`);
+			assert.equal(blocked?.block, true, `${mode}: ${cmd}`);
+			assert.ok(blocked.reason.startsWith(REMOTE), blocked.reason);
 		}
 	}
 	assert.equal(await emit("tool_call", toolCall("bash", { command: "git push -u origin pstack/s1" }), ctx), undefined);
@@ -155,10 +156,137 @@ test("merges and remote branch deletions are blocked in subagents too", async ()
 	const { start, emit, ctx, tools } = setup();
 	await start();
 	assert.ok(!tools.has("epic"));
-	const blocked = await emit("tool_call", toolCall("bash", { command: "gh pr close 4 --delete-branch" }), ctx);
-	assert.deepEqual(blocked, { block: true, reason: REMOTE });
+	const blocked = (await emit("tool_call", toolCall("bash", { command: "gh pr close 4 --delete-branch" }), ctx)) as { block: boolean; reason: string };
+	assert.equal(blocked.block, true);
+	assert.match(blocked.reason, /never merges PRs.*gh pr close --delete-branch/);
 	assert.equal(await emit("tool_call", toolCall("bash", { command: "git commit -m x && git push -u origin b" }), ctx), undefined);
 	assert.equal(await emit("tool_call", toolCall("edit", { path: "f" }), ctx), undefined, "a role subagent may edit");
+});
+
+test("a non-shell tool that merges or deletes a branch is refused in every session, in either mode", async () => {
+	const { start, emit, ctx, command } = setup();
+	await start();
+	for (const mode of ["on", "off"]) {
+		await command("orchestrator", mode);
+		const blocked = (await emit("tool_call", toolCall("mcp__github__merge_pull_request", { pullNumber: 3 }), ctx)) as { block: boolean; reason: string };
+		assert.equal(blocked?.block, true, mode);
+		assert.ok(blocked.reason.startsWith(REMOTE));
+	}
+	process.env.PSTACK_SUBAGENT_ID = "a4";
+	process.env.PSTACK_DEPTH = "1";
+	const sub = setup();
+	await sub.start();
+	assert.equal(((await sub.emit("tool_call", toolCall("delete_branch", { branch: "pstack/s1" }), sub.ctx)) as { block: boolean }).block, true);
+});
+
+test("the issue writer's bash runs only its gh commands; its read tools stay", async () => {
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "issues", PSTACK_ROLE: "issue-writer" });
+	const { start, emit, ctx } = setup();
+	await start();
+	for (const cmd of ["git status", "gh pr list", "gh issue list | head", "gh auth token", "gh issue list | sh"]) {
+		const blocked = (await emit("tool_call", toolCall("bash", { command: cmd }), ctx)) as { block: boolean; reason: string };
+		assert.equal(blocked?.block, true, cmd);
+		// The remote guard refuses some of them first.
+		assert.match(blocked.reason, /issue writer|never merges/, cmd);
+	}
+	assert.equal(((await emit("tool_call", toolCall("powershell", { command: "Get-ChildItem" }), ctx)) as { block: boolean }).block, true);
+	assert.equal(await emit("tool_call", toolCall("bash", { command: 'gh issue list --search "Shop"' }), ctx), undefined);
+	assert.equal(await emit("tool_call", toolCall("bash", { command: "gh api repos/{owner}/{repo}/issues/4 --jq .id" }), ctx), undefined);
+	for (const name of ["read", "grep", "find", "ls"]) assert.equal(await emit("tool_call", toolCall(name, { path: "." }), ctx), undefined, name);
+});
+
+test("the issue writer is the one role spawned with the user's GitHub credentials", async () => {
+	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12)), phase: "issues", approved: true };
+	state.stories = { s1: story({}) };
+	state.order = ["s1"];
+	saveEpic(dirs.repo, state);
+	const { start, tool, manager } = setup();
+	await start();
+	assert.match(await tool("task", { role: "issue-writer", description: "issues", prompt: "p" }), /Started/);
+	assert.equal(manager.started[0].credentials, true);
+});
+
+test("other roles and helpers are spawned without credentials", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const { start, tool, manager } = setup();
+	await start();
+	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
+	assert.match(await tool("task", { description: "look", prompt: "p" }), /Started/);
+	assert.deepEqual(manager.started.map((o) => o.credentials), [undefined, undefined]);
+});
+
+test("the main session's bash runs without GitHub credentials while orchestrator mode is on", async () => {
+	const { start, tools, ctx, command } = setup();
+	await start();
+	assert.ok(tools.has("bash") && tools.has("powershell"), "pstack wraps both shells");
+	const run = async () => {
+		const shellCtx = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "s", getSessionFile: () => undefined } };
+		const result = await tools.get("bash").execute("t", { command: 'echo "[$GH_TOKEN]"' }, undefined, undefined, shellCtx);
+		return result.content.map((part: { text: string }) => part.text).join("");
+	};
+	process.env.GH_TOKEN = "user-token";
+	try {
+		assert.match(await run(), /\[\]/);
+		await command("orchestrator", "off");
+		assert.match(await run(), /\[user-token\]/, "with orchestrator mode off the user drives the session, with their credentials");
+	} finally {
+		delete process.env.GH_TOKEN;
+	}
+});
+
+test("subagents keep Pi's own shells: they start without credentials", async () => {
+	process.env.PSTACK_SUBAGENT_ID = "a6";
+	process.env.PSTACK_DEPTH = "1";
+	const { tools } = setup();
+	assert.ok(!tools.has("bash") && !tools.has("powershell"));
+});
+
+// ---- role subagents' helpers (I2) ----
+
+test("a role subagent's task starts only read-only helpers on the role's own model", async () => {
+	Object.assign(process.env, {
+		PSTACK_SUBAGENT_ID: "a7",
+		PSTACK_DEPTH: "1",
+		PSTACK_STAGE: "proof",
+		PSTACK_ROLE: "runtime-prover",
+		PSTACK_STORY: "s1",
+		PSTACK_FORCE_MODEL: "anthropic/claude-haiku-4-5",
+		PSTACK_FORCE_THINKING: "low",
+	});
+	try {
+		const { start, tool, manager } = setup();
+		await start();
+		for (const params of [{ model: "opus xhigh" }, { worktree: true }, { role: "code-writer" }]) {
+			assert.match(await tool("task", { description: "x", prompt: "p", ...params }), /role subagent|read-only helper|main session/, JSON.stringify(params));
+		}
+		assert.equal(manager.started.length, 0);
+		const report = tool("task", { description: "write the fake", prompt: "p", readonly: false });
+		const started = manager.started[0];
+		assert.equal(started.readonly, true);
+		assert.deepEqual(started.env, { PSTACK_READONLY_HELPER: "1" });
+		assert.equal(started.model, "anthropic/claude-haiku-4-5");
+		assert.equal(started.thinking, "low");
+		manager.finish("a1", undefined);
+		await report;
+	} finally {
+		delete process.env.PSTACK_FORCE_MODEL;
+		delete process.env.PSTACK_FORCE_THINKING;
+	}
+});
+
+test("a helper below a role keeps the role's model", async () => {
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a8", PSTACK_DEPTH: "2", PSTACK_READONLY_HELPER: "1", PSTACK_FORCE_MODEL: "anthropic/claude-haiku-4-5" });
+	try {
+		const { start, tool, manager } = setup();
+		await start();
+		assert.match(await tool("task", { description: "x", prompt: "p", model: "opus" }), /model/);
+		const report = tool("task", { description: "x", prompt: "p" });
+		assert.equal(manager.started[0].model, "anthropic/claude-haiku-4-5");
+		manager.finish("a1", undefined);
+		await report;
+	} finally {
+		delete process.env.PSTACK_FORCE_MODEL;
+	}
 });
 
 // ---- read-only helpers ----

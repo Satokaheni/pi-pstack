@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { USER_ENV } from "./credentials.ts";
 import type { PrState, SubagentManager } from "./runner.ts";
 
 export type PrStateFetcher = (url: string) => Promise<PrState | undefined>;
@@ -6,7 +7,7 @@ export type PrStateFetcher = (url: string) => Promise<PrState | undefined>;
 /** Ask GitHub for a PR's state through `gh`. Undefined when gh is missing, signed out or the call fails. */
 export const ghPrState: PrStateFetcher = (url) =>
 	new Promise((resolve) => {
-		execFile("gh", ["pr", "view", url, "--json", "state,isDraft"], { timeout: 20_000, windowsHide: true }, (error, stdout) => {
+		execFile("gh", ["pr", "view", url, "--json", "state,isDraft"], { env: USER_ENV, timeout: 20_000, windowsHide: true }, (error, stdout) => {
 			if (error) return resolve(undefined);
 			try {
 				const { state, isDraft } = JSON.parse(stdout) as { state?: string; isDraft?: boolean };
