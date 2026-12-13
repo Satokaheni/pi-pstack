@@ -1,40 +1,40 @@
 {
-	"roles": {
-		"spec": "spec-planner",
-		"spec-review": "spec-reviewer",
-		"split": "story-splitter",
-		"issues": "issue-writer",
-		"impl": "impl-planner",
-		"impl-review": "impl-reviewer",
-		"tests": "test-writer",
-		"tests-review": "test-reviewer",
-		"code": "code-writer",
-		"code-review": "code-reviewer",
-		"proof": "runtime-prover",
-		"deslop": "deslopper",
-		"thermo": "thermonuclear-reviewer",
-		"interrogate": [
-			"interrogator-a",
-			"interrogator-b"
-		],
-		"curator": "curator"
-	},
-	"maxRounds": {
-		"spec": 3,
-		"impl": 3,
-		"tests": 3,
-		"code": 3,
-		"proof": 3,
-		"thermo": 3,
-		"interrogate": 2
-	},
+	"version": 2,
+	"project": [
+		{ "id": "spec", "kind": "spec", "agent": "spec-planner", "sizes": ["epic"], "rounds": 3 },
+		{ "id": "spec-review", "kind": "review", "agent": "spec-reviewer", "onFail": "spec", "sizes": ["epic"] },
+		{ "id": "split", "kind": "split", "agent": "story-splitter", "sizes": ["epic"] },
+		{ "id": "approval", "kind": "approval", "sizes": ["small", "epic"] },
+		{ "id": "issues", "kind": "issues", "agent": "issue-writer", "sizes": ["epic"] },
+		{ "id": "curator", "kind": "curate", "agent": "curator" }
+	],
+	"story": [
+		{ "id": "impl", "kind": "plan", "agent": "impl-planner", "sizes": ["small", "epic"], "rounds": 3 },
+		{ "id": "impl-review", "kind": "review", "agent": "impl-reviewer", "onFail": "impl", "sizes": ["small", "epic"] },
+		{ "id": "tests", "kind": "write", "purpose": "tests", "agent": "test-writer", "rounds": 3, "sizes": ["small", "epic"] },
+		{ "id": "tests-review", "kind": "review", "agent": "test-reviewer", "onFail": "tests", "rerunTests": true, "sizes": ["small", "epic"] },
+		{ "id": "code", "kind": "write", "agent": "code-writer", "tested": true, "rounds": 3, "sendBackTo": "tests-review" },
+		{ "id": "code-review", "kind": "review", "agent": "code-reviewer", "onFail": "code", "rerunTests": true },
+		{ "id": "proof", "kind": "proof", "agent": "runtime-prover", "onFail": "code", "afterFix": "return", "rounds": 3, "sizes": ["small", "epic"] },
+		{ "id": "deslop", "kind": "write", "purpose": "cleanup", "agent": "deslopper", "tested": true, "onFail": "code", "sizes": ["small", "epic"] },
+		{ "id": "thermo", "kind": "review", "agent": "thermonuclear-reviewer", "onFail": "code", "afterFix": "return", "rounds": 3, "sizes": ["small", "epic"] },
+		{
+			"id": "interrogate",
+			"kind": "review",
+			"agent": ["interrogator-a", "interrogator-b"],
+			"onFail": "code",
+			"afterFix": "return",
+			"rounds": 2,
+			"rerunTests": true,
+			"sizes": ["small", "epic"],
+			"when": "risky"
+		},
+		{ "id": "pr", "kind": "pr" }
+	],
 	"maxParallelStories": 3,
 	"autoMode": false,
 	"testCommand": "detect",
 	"sandboxes": {},
-	"trackIssues": true,
-	"interrogateRisky": true,
-	"curator": true,
 	"lessonsPerBrief": 10,
 	"orchestratorAllowTools": [],
 	"rubberDuck": {

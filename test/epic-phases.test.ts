@@ -12,10 +12,11 @@ import {
 } from "../extensions/pstack/epic.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
 import { DEFAULT_WORKFLOW, type StageKey, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
+import { withoutStep } from "./workflow-helpers.ts";
 
 const NOW = Date.UTC(2026, 11, 12, 9, 30);
 const cfg = DEFAULT_WORKFLOW;
-const noIssues: WorkflowConfig = { ...DEFAULT_WORKFLOW, trackIssues: false };
+const noIssues: WorkflowConfig = withoutStep(DEFAULT_WORKFLOW, "issues");
 
 const passed: NormalizedReview = { verdict: "pass", blockers: [], notes: [], downgraded: [] };
 const failed = (title: string): NormalizedReview => ({

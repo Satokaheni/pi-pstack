@@ -22,9 +22,10 @@ import {
 import type { PlanResult } from "../extensions/pstack/results.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
 import { DEFAULT_WORKFLOW, type StageKey, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
+import { withoutStep } from "./workflow-helpers.ts";
 
 const NOW = Date.UTC(2026, 11, 12, 9, 30);
-const cfg: WorkflowConfig = { ...DEFAULT_WORKFLOW, trackIssues: false };
+const cfg: WorkflowConfig = withoutStep(DEFAULT_WORKFLOW, "issues");
 
 const passed: NormalizedReview = { verdict: "pass", blockers: [], notes: [], downgraded: [] };
 const failed = (title: string): NormalizedReview => ({
@@ -131,7 +132,7 @@ test("happy path reaches pr", () => {
 	assert.equal(done.state.stories.a.prUrl, "https://github.com/o/r/pull/7");
 	assert.equal(done.state.phase, "curate");
 	assert.ok(notices(done.effects).some((t) => t.includes("curator")), JSON.stringify(done.effects));
-	const ended = recordPr(state, { ...cfg, curator: false }, "a", "u", false);
+	const ended = recordPr(state, withoutStep(cfg, "curator"), "a", "u", false);
 	assert.equal(ended.state.phase, "done");
 	assert.ok(notices(ended.effects).some((t) => t.includes("epic is done")), JSON.stringify(ended.effects));
 });
@@ -211,8 +212,8 @@ test("risky story waits for both interrogators", () => {
 	assert.equal(out.state.stories.a.stage, "pr");
 	assert.deepEqual(out.effects.filter((e) => e.type === "open-pr"), [{ type: "open-pr", story: "a", draft: false }]);
 
-	// Without interrogateRisky, a risky story skips the stage.
-	const off = { ...cfg, interrogateRisky: false };
+	// Without the interrogate step, a risky story skips the stage.
+	const off = withoutStep(cfg, "interrogate");
 	const skipped = passUntil(setRisky(running([{ id: "a" }], off), "a", true), "a", "pr", localPlan, off);
 	assert.ok(!skipped.seen.includes("interrogate"));
 });

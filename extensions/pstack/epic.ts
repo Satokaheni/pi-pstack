@@ -16,9 +16,10 @@ import {
 } from "./results.ts";
 import type { NormalizedReview } from "./review.ts";
 import { slugify } from "./runner.ts";
+import type { EpicSize } from "./steps.ts";
 import type { Loop, StageKey, WorkflowConfig } from "./workflow.ts";
 
-export type EpicSize = "tiny" | "small" | "epic";
+export type { EpicSize };
 
 export type EpicPhase = "spec" | "spec-review" | "split" | "awaiting-approval" | "issues" | "running" | "curate" | "done";
 
