@@ -31,11 +31,29 @@ export function computeWaves(stories: StorySpec[]): string[][] {
 	while (remaining.size > 0) {
 		const wave = stories.filter((s) => remaining.get(s.id)?.size === 0).map((s) => s.id);
 		if (wave.length === 0) {
-			throw new GraphError(`Dependency cycle among stories: ${[...remaining.keys()].join(", ")}`);
+			throw new GraphError(`Dependency cycle among stories: ${cycleMembers(stories, remaining.keys()).join(", ")}`);
 		}
 		for (const id of wave) remaining.delete(id);
 		for (const deps of remaining.values()) for (const id of wave) deps.delete(id);
 		waves.push(wave);
 	}
 	return waves;
+}
+
+/** Of the stuck ids, keep only those that can reach themselves through dependsOn. */
+function cycleMembers(stories: StorySpec[], stuck: Iterable<string>): string[] {
+	const deps = new Map(stories.map((s) => [s.id, s.dependsOn]));
+	const reachesSelf = (start: string): boolean => {
+		const seen = new Set<string>();
+		const stack = [...(deps.get(start) ?? [])];
+		while (stack.length > 0) {
+			const id = stack.pop() as string;
+			if (id === start) return true;
+			if (seen.has(id)) continue;
+			seen.add(id);
+			stack.push(...(deps.get(id) ?? []));
+		}
+		return false;
+	};
+	return [...stuck].filter(reachesSelf);
 }
