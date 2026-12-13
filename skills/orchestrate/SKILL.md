@@ -79,7 +79,7 @@ After the split (epic) or after the plan review (small), stop and report:
 - **Cost notes**: how many stories, so how many planner and reviewer runs; Opus planners and GPT 6 Sol reviewers run once per round per story; each risky story adds two high-thinking interrogators; any sandbox proof; any story big enough to split again.
 - End with: "Type `/approve` to start, or tell me what to change."
 
-Never approve on your own. The extension refuses it. In auto mode (`AUTO` in the tab bar) the gate is skipped. Send the report anyway and continue. If the user asks for changes, ask them to type `/replan split` (for the story list) or `/replan spec` (for the spec). That clears the stories and reopens that stage. Then run the Story Splitter or the Spec Planner again with their words in the brief.
+Never approve on your own. The extension refuses it. In auto mode (`AUTO` in the tab bar) the gate is skipped. Send the report anyway and continue. If the user asks for changes to an epic, ask them to type `/replan split` (for the story list) or `/replan spec` (for the spec). That clears the stories and reopens that stage. Then run the Story Splitter or the Spec Planner again with their words in the brief. A small change has no spec or split to go back to: if its plan is wrong, tell the user, who can start a new epic.
 
 ## 4. Risky stories
 
