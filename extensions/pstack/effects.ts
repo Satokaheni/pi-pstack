@@ -9,7 +9,7 @@ import { prBody, type CommandResult, type OpenPrOptions, type ToolOutput } from 
 import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult } from "./results.ts";
-import type { Role } from "./roles.ts";
+import { parseRole, type Role } from "./roles.ts";
 import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
@@ -41,9 +41,36 @@ const TEST_TIMEOUT = 600_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** Role settings the user chooses: a curator edit that changes one waits for the user's own Apply. */
+const ROLE_SETTINGS = ["model", "thinking", "readonly", "kind", "skills"] as const;
+const shown = (value: unknown): string => (Array.isArray(value) ? `[${value.join(", ")}]` : String(value ?? "unset"));
+
+/** The role a curator edit would write, or why it may not be written. */
+function checkEdit(role: string, content: string, target: string, current: Role): { role: Role; changes: string[] } | { error: string } {
+	let proposed: Role | undefined;
+	try {
+		proposed = parseRole(content, target);
+	} catch (error) {
+		return { error: errorText(error) };
+	}
+	if (!proposed) return { error: "it has no frontmatter with a kind, so it is not a role file" };
+	if (proposed.name !== role) return { error: `it renames the role to ${proposed.name}` };
+	const changes = ROLE_SETTINGS.filter((key) => shown(current[key]) !== shown(proposed[key])).map((key) => `${key} ${shown(current[key])} → ${shown(proposed[key])}`);
+	return { role: proposed, changes };
+}
+
+interface PendingEdit {
+	target: string;
+	packaged: string;
+	content: string;
+	changes: string;
+}
+
 export class Effects {
 	/** run-tests and open-pr effects now running, as "story kind": the same one never runs twice at once. */
 	private readonly inFlight = new Set<string>();
+	/** Curator edits that change a role's settings, by role, until the user picks Apply. */
+	private readonly pendingEdits = new Map<string, PendingEdit>();
 
 	constructor(
 		private readonly host: EffectHost,
@@ -233,7 +260,10 @@ export class Effects {
 		return join(this.deps.home, ".pi", "agent", "pstack", "agents");
 	}
 
-	/** Shows each proposed role edit as a diff and writes it to the user copy on a yes (in auto mode, at once). */
+	/**
+	 * Shows each proposed role edit as a diff and writes it to the user copy on a yes (in auto mode, at once). An edit must parse
+	 * as the same role. One that changes the role's settings is never applied here: it waits for the user's Apply in ask_user.
+	 */
 	private async curatorEdits(edits: CuratorResult["edits"]): Promise<string[]> {
 		if (edits.length === 0) return ["The curator proposed no edits."];
 		let roles = new Map<string, Role>();
@@ -252,7 +282,26 @@ export class Effects {
 			const packaged = join(this.pkgDir, "agents", `${edit.role}.md`);
 			const inUse = roles.get(edit.role)?.source ?? (existsSync(packaged) ? packaged : undefined);
 			const current = inUse ? readFileSync(inUse, "utf8") : "";
+			let currentRole: Role | undefined;
+			try {
+				currentRole = roles.get(edit.role) ?? (inUse ? parseRole(current, inUse) : undefined);
+			} catch {
+				// a broken role file in use: the edit is checked against nothing
+			}
+			if (!currentRole) {
+				lines.push(`Curator edit to ${edit.role}: not applied: no role file defines ${edit.role}.`);
+				continue;
+			}
+			const checked = checkEdit(edit.role, edit.content, target, currentRole);
+			if ("error" in checked) {
+				lines.push(`Curator edit to ${edit.role}: not applied: ${checked.error}.`);
+				continue;
+			}
 			const ui = this.host.ui();
+			if (checked.changes.length > 0) {
+				lines.push(this.holdEdit(edit, target, packaged, checked.changes.join(", "), ui !== undefined));
+				continue;
+			}
 			let accepted = this.host.auto();
 			if (!accepted && ui) {
 				await ui.editor(`Curator edit for ${edit.role} (- removed, + added). Close to answer.`, lineDiff(current, edit.content));
@@ -262,12 +311,44 @@ export class Effects {
 				lines.push(`The curator's edit to ${edit.role} was not applied${ui ? " (the user said no)" : " (no UI to confirm it)"}.`);
 				continue;
 			}
-			mkdirSync(this.userAgentsDir(), { recursive: true });
-			if (!existsSync(target) && existsSync(packaged)) copyFileSync(packaged, target);
-			writeFileSync(target, edit.content);
-			lines.push(`Applied the curator's edit to ${target}.`);
+			lines.push(this.writeRole(target, packaged, edit.content));
 		}
 		return lines;
+	}
+
+	/** Saves a settings-changing edit for the user's decision, and says how to ask for it. */
+	private holdEdit(edit: CuratorResult["edits"][number], target: string, packaged: string, changes: string, hasUI: boolean): string {
+		const state = this.host.epic();
+		const saved = state ? join(epicDir(this.host.mainRoot(), state.slug), "curator", `${edit.role}.md`) : undefined;
+		if (saved) {
+			mkdirSync(join(saved, ".."), { recursive: true });
+			writeFileSync(saved, edit.content);
+		}
+		const where = saved ? ` The proposed file is ${saved}.` : "";
+		if (!hasUI) return `Curator edit to ${edit.role} changes ${changes}; not applied: no UI to ask the user.${where}`;
+		this.pendingEdits.set(edit.role, { target, packaged, content: edit.content, changes });
+		return `Curator edit to ${edit.role} changes ${changes}, so pstack did not apply it: model and role settings are the user's choice, in any mode. Ask the user with ask_user, after a rubber duck: the question "Apply the curator's edit to ${edit.role}?" with options exactly Apply, Skip. Apply writes ${target}.${where}`;
+	}
+
+	private writeRole(target: string, packaged: string, content: string): string {
+		mkdirSync(this.userAgentsDir(), { recursive: true });
+		if (!existsSync(target) && existsSync(packaged)) copyFileSync(packaged, target);
+		writeFileSync(target, content);
+		return `Applied the curator's edit to ${target}.`;
+	}
+
+	/** The line under the curator question: what Apply changes. Undefined when no edit to that role waits. */
+	curatorNote(role: string): string | undefined {
+		const pending = this.pendingEdits.get(role);
+		return pending && `This edit changes ${pending.changes}. Apply writes ${pending.target}.`;
+	}
+
+	/** The user picked Apply for a held curator edit. */
+	applyCuratorEdit(role: string): string[] {
+		const pending = this.pendingEdits.get(role);
+		if (!pending) return [`pstack holds no curator edit for ${role}, so nothing was applied.`];
+		this.pendingEdits.delete(role);
+		return [this.writeRole(pending.target, pending.packaged, pending.content)];
 	}
 
 	/** A dropped story: closes its PR (keeping the remote branch) and issue, and removes its worktree and local branch. */

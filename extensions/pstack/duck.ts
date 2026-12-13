@@ -82,6 +82,15 @@ export const PLAN_OPTIONS = ["Approve", "Change", "Re-plan"] as const;
 export const isPlanQuestion = (q: AskQuestion): boolean =>
 	!q.allow_multiple && q.options?.length === PLAN_OPTIONS.length && PLAN_OPTIONS.every((option, i) => q.options?.[i] === option);
 
+/** The curator question's options, exactly and in this order: Apply writes a held curator edit. */
+export const CURATOR_OPTIONS = ["Apply", "Skip"] as const;
+
+/** The role of a curator question ("Apply the curator's edit to <role>?" with options Apply, Skip), or undefined. */
+export function curatorQuestionRole(q: AskQuestion): string | undefined {
+	if (q.allow_multiple || q.options?.length !== CURATOR_OPTIONS.length || !CURATOR_OPTIONS.every((option, i) => q.options?.[i] === option)) return undefined;
+	return /curator's edit to ([A-Za-z0-9][A-Za-z0-9_-]*)/.exec(q.question)?.[1];
+}
+
 /** What the extension adds to a question, and does with its answer. */
 export interface AskHooks {
 	/** An extra line for the question's title. */

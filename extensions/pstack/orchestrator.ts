@@ -586,6 +586,16 @@ export class Orchestrator {
 		}
 	}
 
+	/** The line under a curator question: what its Apply changes. */
+	curatorNote(role: string): string | undefined {
+		return this.effects.curatorNote(role);
+	}
+
+	/** The user picked Apply on a curator question. Lines for the orchestrator. */
+	applyCuratorEdit(role: string): string[] {
+		return this.effects.applyCuratorEdit(role);
+	}
+
 	autoCommand(args: string, ctx: ExtensionContext): void {
 		const wanted = args.trim().toLowerCase();
 		if (wanted !== "on" && wanted !== "off") {

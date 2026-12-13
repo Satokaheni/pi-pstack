@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path, { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -329,4 +329,66 @@ test("a duck subagent submits a duck result", () => {
 	} finally {
 		delete process.env.PSTACK_STAGE;
 	}
+});
+
+// ---- curator edits (I5) ----
+
+const userRole = (name: string) => join(dirs.home, ".pi", "agent", "pstack", "agents", `${name}.md`);
+const packaged = (name: string) => readFileSync(join(pkgDir, "agents", `${name}.md`), "utf8");
+
+/** Runs the curator on an epic at curate, in auto mode, with these edits. Returns the message about them. */
+async function curate(t: ReturnType<typeof session>, edits: { role: string; content: string }[]): Promise<string> {
+	saveSmall({ stage: "done", prUrl: "https://github.com/o/r/pull/9" }, { phase: "curate" });
+	await t.start();
+	await t.command("auto", "on");
+	assert.match(await t.tool("task", { role: "curator", description: "curate", prompt: "p" }), /Started/);
+	const id = t.manager.started.length;
+	const message = t.nextMessage();
+	t.manager.finish(`a${id}`, { edits });
+	return message;
+}
+
+test("a curator edit to the instructions applies in auto mode; one that does not parse, or renames the role, is refused", async () => {
+	const t = session();
+	const sharper = `${packaged("code-writer")}\n- Commit before you report.\n`;
+	const text = await curate(t, [
+		{ role: "code-writer", content: sharper },
+		{ role: "test-writer", content: "# Test Writer\nNo frontmatter here." },
+		{ role: "deslopper", content: packaged("deslopper").replace("model: anthropic/claude-sonnet-5", "model: sonnet") },
+		{ role: "curator", content: packaged("curator").replace("name: curator", "name: other") },
+	]);
+	assert.equal(readFileSync(userRole("code-writer"), "utf8"), sharper);
+	for (const name of ["test-writer", "deslopper", "curator"]) assert.ok(!existsSync(userRole(name)), name);
+	assert.match(text, /test-writer: .*no frontmatter/);
+	assert.match(text, /deslopper: .*provider\/model/);
+	assert.match(text, /curator: .*renames/);
+});
+
+test("a curator edit that changes a role's settings waits for the user's Apply, after a rubber duck, even in auto mode", async () => {
+	const t = session("Apply");
+	const cheaper = packaged("code-reviewer").replace("model: openai/gpt-5.4-mini", "model: anthropic/claude-haiku-4-5").replace("readonly: true", "readonly: false");
+	const text = await curate(t, [{ role: "code-reviewer", content: cheaper }]);
+	assert.ok(!existsSync(userRole("code-reviewer")), "not applied without the user");
+	assert.match(text, /changes model openai\/gpt-5\.4-mini → anthropic\/claude-haiku-4-5, readonly true → false/);
+	assert.match(text, /ask_user/);
+	assert.match(text, /Apply, Skip/);
+	const { id } = await duck(t, AGREE);
+	const question = { question: "Apply the curator's edit to code-reviewer?", recommendation: "Skip: it weakens the review", options: ["Apply", "Skip"] };
+	const answer = await t.tool("ask_user", { questions: [question], duck_run: id });
+	assert.match(t.titles[0], /changes model openai\/gpt-5\.4-mini/);
+	assert.match(answer, /Applied the curator's edit/);
+	assert.equal(readFileSync(userRole("code-reviewer"), "utf8"), cheaper);
+});
+
+test("a settings-changing curator edit with no UI is logged and skipped", async () => {
+	const t = setup(ALL_MODELS, OK, { model: ANTHROPIC, hasUI: false });
+	saveSmall({ stage: "done", prUrl: "https://github.com/o/r/pull/9" }, { phase: "curate" });
+	await t.start();
+	await t.command("auto", "on");
+	const ran = t.tool("task", { role: "curator", description: "curate", prompt: "p" });
+	for (let i = 0; i < 100 && t.manager.started.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+	const opus = packaged("code-writer").replace("model: anthropic/claude-haiku-4-5", "model: anthropic/claude-opus-5");
+	t.manager.finish("a1", { edits: [{ role: "code-writer", content: opus }] });
+	assert.match(await ran, /code-writer .*changes model .*not applied: no UI to ask the user/);
+	assert.ok(!existsSync(userRole("code-writer")));
 });

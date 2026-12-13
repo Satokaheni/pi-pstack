@@ -75,7 +75,7 @@ The flow:
 | Command | What it does |
 | --- | --- |
 | `/approve` | Approves the reported plan, so the stories start. |
-| `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else. The tab bar shows `AUTO`. |
+| `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else: a Curator edit that changes a role's model, thinking, readonly, kind or skills still waits for you. The tab bar shows `AUTO`. |
 | `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. While it is on, this session's `bash` and `powershell` run without your GitHub credentials. In every mode and session, pstack refuses the commands it recognizes as merging a PR or deleting a remote branch (best effort; see below). |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: accept it as it is, grant n more rounds (default 1), or drop it and block the stories that depend on it. |
 | `/story spec retry [n]\|pass` | The same for a stuck spec loop. |

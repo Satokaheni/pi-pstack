@@ -24,7 +24,7 @@ import {
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
 import { emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
-import { DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
+import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
@@ -518,10 +518,20 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 				const shared = requireCore();
 				// Only the plan question (options exactly Approve, Change, Re-plan) approves: picking Approve is the user's own approval, like /approve.
+				// Only the curator question (options exactly Apply, Skip) applies a held curator edit.
+				type Question = Parameters<typeof isPlanQuestion>[0];
+				const curatorRole = (question: Question) => curatorQuestionRole(question);
 				const hooks = {
-					note: (question: Parameters<typeof isPlanQuestion>[0]) => (isPlanQuestion(question) ? shared.orchestrator.planLine() : undefined),
-					onAnswer: (question: Parameters<typeof isPlanQuestion>[0], answer: string) =>
-						answer === "Approve" && isPlanQuestion(question) ? shared.orchestrator.approvedByUser() : [],
+					note: (question: Question) => {
+						if (isPlanQuestion(question)) return shared.orchestrator.planLine();
+						const role = curatorRole(question);
+						return role ? shared.orchestrator.curatorNote(role) : undefined;
+					},
+					onAnswer: (question: Question, answer: string) => {
+						if (answer === "Approve" && isPlanQuestion(question)) return shared.orchestrator.approvedByUser();
+						const role = curatorRole(question);
+						return answer === "Apply" && role ? shared.orchestrator.applyCuratorEdit(role) : [];
+					},
 				};
 				return text(await shared.ducks.ask(params, ctx.hasUI ? ctx.ui : undefined, ctx.model?.provider, hooks));
 			},

@@ -126,7 +126,7 @@ Never pass, retry or drop a story yourself. In auto mode, report it and continue
 
 ## 6. The end of an epic
 
-When every story is done, dropped or blocked, run the `curator` if the extension says the epic is at the curator stage. The extension shows its proposed edits to the user and waits, unless auto mode is on. Then give the final report: each PR with its link and base, the order to merge stacked PRs (base first), stories stuck or dropped, and the lessons added.
+When every story is done, dropped or blocked, run the `curator` if the extension says the epic is at the curator stage. The extension shows its proposed edits to the user and waits, unless auto mode is on. An edit that changes a role's model, thinking, readonly, kind or skills waits in any mode: when the extension says so, run a rubber duck, then ask with `ask_user`, question "Apply the curator's edit to <role>?" and options exactly `Apply`, `Skip`. Picking Apply writes it. Then give the final report: each PR with its link and base, the order to merge stacked PRs (base first), stories stuck or dropped, and the lessons added.
 
 After a Pi restart, run `epic` `status`. A stage that was running when Pi stopped can be spawned again without using a round.
 
