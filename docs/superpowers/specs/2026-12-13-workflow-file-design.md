@@ -1,6 +1,6 @@
 # Workflows from a file (part 1 of adaptive pstack)
 
-Status: draft, 2026-12-13. Builds on the orchestrator design (`2026-12-12-orchestrator-design.md`) and the `orchestrator` branch.
+Status: approved by the user, 2026-12-13. Builds on the orchestrator design (`2026-12-12-orchestrator-design.md`) and the `orchestrator` branch.
 
 ## Intent
 
