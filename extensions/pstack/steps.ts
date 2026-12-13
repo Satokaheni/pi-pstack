@@ -221,6 +221,11 @@ export function workflowProblems(steps: Steps): string[] {
 	for (const [id, sizes] of early) {
 		problems.push(`${id}: proof before cleanup (rule 3): for size ${[...sizes].join(" and ")}, a cleanup step must come after a proof step that runs`);
 	}
+	for (const s of steps.story) {
+		if (s.kind === "write" && s.purpose === "cleanup" && appliesTo(s, "tiny", true)) {
+			problems.push(`${s.id}: proof before cleanup (rule 3): a cleanup step can't run for size tiny, which has no proof; set its sizes to small and epic`);
+		}
+	}
 
 	// Rule 5: approval before code.
 	const approvals = steps.project.filter((s) => s.kind === "approval");

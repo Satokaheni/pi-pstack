@@ -315,7 +315,7 @@ test("rule 3: refuses cleanup before any proof that applies to the size or story
 		],
 	});
 	const proof = (id: string, fields: Partial<Step> = {}): Step => ({ id, kind: "proof", agent: "runtime-prover", onFail: "code", ...fields });
-	const cleanup = (fields: Partial<Step> = {}): Step => ({ id: "tidy", kind: "write", agent: "deslopper", purpose: "cleanup", ...fields });
+	const cleanup = (fields: Partial<Step> = {}): Step => ({ id: "tidy", kind: "write", agent: "deslopper", purpose: "cleanup", sizes: ["small", "epic"], ...fields });
 	assert.deepEqual(workflowProblems(story(proof("proof"), cleanup())), []);
 	refused(story(proof("risky-proof", { when: "risky" }), cleanup(), proof("proof")), "tidy", "cleanup");
 	refused(story(proof("epic-proof", { sizes: ["epic"] }), cleanup(), proof("small-proof", { sizes: ["small"] })), "tidy", "cleanup");
@@ -325,4 +325,10 @@ test("rule 3: refuses cleanup before any proof that applies to the size or story
 test("refuses an empty agent name", () => {
 	refused(changed(patch("story", "code", { agent: "" })), "code", "agent");
 	refused(changed(patch("story", "interrogate", { agent: ["interrogator-a", ""] })), "interrogate", "agent");
+});
+
+test("rule 3: refuses a cleanup step that runs for tiny epics", () => {
+	refused(changed(patch("story", "deslop", { sizes: ["tiny", "small", "epic"] })), "deslop", "tiny");
+	refused(changed(unset("story", "deslop", "sizes")), "deslop", "tiny");
+	assert.ok(workflowProblems(changed(unset("story", "deslop", "sizes"))).some((p) => p.includes("cleanup") && p.includes("tiny")));
 });
