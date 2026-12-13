@@ -62,11 +62,24 @@ Pi thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `m
 
 The main session is an orchestrator by default. It never edits code: the extension removes `edit` and `write` and blocks `bash` commands that write files. For any request that changes code, read `<pstack>/skills/orchestrate/SKILL.md` and follow it. Subagents are never in orchestrator mode.
 
-No agent merges a pull request or deletes a remote branch. Subagents, and this session's shells while orchestrator mode is on, run without GitHub credentials; the extension pushes story branches and opens PRs itself. In every session pstack also refuses the commands it recognizes as a merge or a remote branch deletion, commands that name or reset the credential environment variables, and tools whose names say they merge or delete a branch. No agent runs `git push`: the extension pushes story branches. With orchestrator mode off, the user's own session may push, but not through a push mapping in git config and not to the base branch (`origin/HEAD`, or the usual names). This guard is best effort, so do not look for a way around it: a refused command is the answer. The issue writer is the one role with credentials: it gets only `read`, `grep`, `find`, `ls`, `submit_result` and a `bash` that runs only its `gh` issue commands.
+No agent merges a pull request or deletes a remote branch. Subagents, and this session's shells while orchestrator mode is on, run without GitHub credentials; the extension pushes story branches and opens PRs itself. In every session pstack also refuses the commands it recognizes as a merge or a remote branch deletion, commands that name or reset the credential environment variables, and tools whose names say they merge or delete a branch. No agent runs `git push`: the extension pushes story branches. With orchestrator mode off, the user's own session may push, checked in the repository git runs in: not through a push mapping in git config, not to the base branch (`origin/HEAD`, or the usual names), and not when pstack cannot tell which repository that is. This guard is best effort, so do not look for a way around it: a refused command is the answer. The issue writer is the one role with credentials: it gets only `read`, `grep`, `find`, `ls`, `submit_result` and a `bash` that runs only its `gh` issue commands.
 
 ### Guarantee: GitHub ruleset
 
-The local guard stops accidental and naive merges. It does not stop a deliberately evasive agent, because agents run as the user. The guarantee is a GitHub ruleset on each repository pstack works in: in **Settings → Rules → Rulesets → New branch ruleset**, target the default branch, restrict deletions, require a pull request with 1 approval, block force pushes, and add the user (the Repository admin role on a personal repository) to the bypass list **For pull requests only**. pstack opens PRs under the user's login and GitHub does not let anyone approve their own PR, so no agent can merge one; the user merges from the PR page. The README gives the steps and the equivalent `gh api -X POST repos/{owner}/{repo}/rulesets` call. Never run it, change a ruleset or use a bypass: setting up and using the ruleset is the user's job.
+The local guard stops accidental and naive merges. It does not stop a deliberately evasive agent, because agents run as the user. The guarantee is a GitHub ruleset the user adds, and it has limits:
+- Any token with admin rights on the repository can merge through a bypass, or edit and delete the ruleset. The `gh` and Git Credential Manager logins normally have those rights.
+- A ruleset on the default branch covers only the default branch.
+- Rulesets on private repositories need a paid plan.
+
+The strongest setup without OS isolation, which the README spells out:
+- a fine-grained token replaces the `gh` and Git Credential Manager logins on the machine (Contents, Pull requests and Issues read and write, Metadata read, no Administration, no Workflows);
+- an empty bypass list;
+- a second collaborator account that approves in the browser, whose credentials never touch the machine;
+- "Allow GitHub Actions to create and approve pull requests" kept off.
+
+Two points are unverified: whether a role bypass still applies to a non-admin fine-grained token, and whether a `~ALL` deletion rule blocks the automatic deletion of head branches. OS isolation is the fully local fix, and it is designed separately.
+
+Agents must not merge, bypass a rule, or create, edit or delete a ruleset, and GitHub records every merge and ruleset change. Setting up the ruleset is the user's job: never run the README's `gh api` call.
 
 | Tool | Pi |
 | --- | --- |
