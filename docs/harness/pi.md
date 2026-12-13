@@ -2,7 +2,7 @@
 
 pstack skills use Cursor names. In Pi, read this file once per session, then map each Cursor name in a skill with the tables below. `<pstack>` means the folder that holds `skills/`, `agents/` and `docs/`. The pstack extension names its absolute path in your system prompt. If a Cursor field has no row, drop it and say so. Never pass a field or value the tool schema rejects.
 
-The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user`, `todo`, `epic` in the main session, and, inside subagents, `report_step` and, in role subagents, `submit_result`. Pi has no other subagent, question or todo tool.
+The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user` and `todo`. It also adds `epic` in the main session only, `report_step` in subagents, and `submit_result` in role subagents only. Pi has no other subagent, question or todo tool.
 
 ## Tools
 

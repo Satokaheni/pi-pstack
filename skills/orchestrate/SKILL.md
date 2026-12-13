@@ -24,7 +24,7 @@ Only the user types these commands: `/approve`, `/auto on|off`, `/orchestrator o
 
 Decide the size before anything else, and tell the user which size you chose.
 
-- **tiny**: a typo, a one-line config value, a rename inside one file. Run `epic` `start` with size `tiny`. Story `s1` starts at the code stage: Code Writer ⇄ Code Reviewer, the test run, then the PR. No plan, no proof, no approval. Say "I sized this as tiny", so the user can object.
+- **tiny**: a typo, a one-line config value, a rename inside one file. Run `epic` `start` with size `tiny`. Story `s1` starts at the code stage: Code Writer ⇄ Code Reviewer, the test run, then the PR. No plan, no proof, no approval. There is no Test Writer, so the extension finds the test command itself (see The test command below). Say "I sized this as tiny", so the user can object.
 - **small**: one behavior in one area, such as a bug fix in one module, or a new flag or endpoint with its tests. Run `epic` `start` with size `small`. Story `s1` starts at the Implementation Planner. After the plan review passes, report and wait for approval.
 - **epic**: several behaviors or modules, or anything that needs a spec first, such as a feature across API and UI, or a schema migration with the code that uses it. Run `epic` `start` with size `epic` and follow the full flow.
 
@@ -42,7 +42,7 @@ Default role names are below. If the user's `workflow.json` names other roles fo
 | issues | `issue-writer` | no | The epic name, the spec summary, and every story as id, title, acceptance criteria and dependencies. |
 | impl | `impl-planner` | yes | The story (id, title, acceptance criteria), the spec path, the plans of the stories it depends on, the configured sandbox targets. |
 | impl review | `impl-reviewer` | yes | The story, the spec path, the plan path, the configured sandbox targets. |
-| tests | `test-writer` | yes | The story, the plan path, the test command when `workflow.json` sets one. |
+| tests | `test-writer` | yes | The story, the plan path, the test command when one is known. |
 | tests review | `test-reviewer` | yes | The story, the plan path, the test command, the base branch. |
 | code | `code-writer` | yes | The story, the plan path, the test command. |
 | code review | `code-reviewer` | yes | The story, the plan path, the test command, the base branch. |
@@ -53,6 +53,12 @@ Default role names are below. If the user's `workflow.json` names other roles fo
 | curator | `curator` | no | Nothing extra. The extension adds the lessons file. |
 
 Per story the order is impl, impl review, tests, tests review, code, code review, proof, deslop, thermo, then interrogate for risky stories. The extension runs the tests after every code and deslop round, skips proof when the plan's method is `none`, and pushes and opens the PR with `Closes #<story issue>` after the last review.
+
+### The test command
+
+The extension supplies the test command and runs it. It uses `testCommand` from `workflow.json`, else the command the Test Writer reported. When neither exists, as in a tiny story, it detects one from the repository: `package.json` with a `test` script gives `npm test`, `pyproject.toml` or `pytest.ini` gives `pytest`, `Cargo.toml` gives `cargo test`, `go.mod` gives `go test ./...`. Where a brief in the table lists the test command, give the one the extension uses, as its messages or `epic` `status` name it. If none is known yet, leave it out of the brief. The extension still runs the gate.
+
+If the extension reports "no test command", the story stops at its test run. Tell the user to set `testCommand` in `workflow.json`. Never invent a command or pass one of your own.
 
 ### Writing a brief
 

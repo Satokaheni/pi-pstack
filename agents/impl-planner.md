@@ -36,7 +36,7 @@ The default is no harness. A harness is any new code or config whose purpose is 
 Plan one only when the proof cannot run otherwise and `none` would leave a real risk unchecked. Then the Harness section and the `harness` field need the full case:
 
 - `what` it is and `simulates` what,
-- `evidence` that the existing run path and every configured sandbox cannot exercise the change: the commands you tried and their output, or the specific missing capability,
+- `evidence` that the existing run path and every configured sandbox cannot exercise the change: inspect-only commands and their output (reading config, listing files, `--help`, dry runs), or the specific missing capability. Start no services to gather it.
 - `whyNotNone`: the risk that goes unchecked without it,
 - `size` and `location`.
 

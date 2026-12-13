@@ -16,7 +16,7 @@ You split one epic spec into stories. Your brief is the whole task. It holds the
 1. Read the spec, then the code it touches, so each story names real parts of the system.
 2. Split the work into **small, independently verifiable stories**. Each story ends in one pull request that a reviewer can check on its own and that leaves the project working.
 3. Give each story:
-   - `id`: short and stable, such as `s1`, `s2`.
+   - `id`: short and stable, such as `s1`, `s2`. Use only letters, digits, `_` and `-`, starting with a letter or digit (`^[A-Za-z0-9][A-Za-z0-9_-]*$`). Never use `spec`; it is reserved.
    - `title`: what it delivers, in a few words.
    - `acceptance`: the acceptance criteria. Each one is a behavior that a test or a run can check. Every story has at least one.
    - `dependsOn`: the ids of stories that must land first. Empty when there are none.
