@@ -113,7 +113,7 @@ function passUntil(state: EpicState, id: string, stage: string, plan = localPlan
 
 /** Runs the story to an open PR. */
 function finish(state: EpicState, id: string, url: string, plan = localPlan): EpicState {
-	return recordPr(passUntil(state, id, "pr", plan).state, cfg, id, url, false);
+	return recordPr(passUntil(state, id, "pr", plan).state, cfg, id, url, false).state;
 }
 
 test("happy path reaches pr", () => {
@@ -126,10 +126,13 @@ test("happy path reaches pr", () => {
 	assert.deepEqual(state.stories.a.plan, localPlan);
 
 	const done = recordPr(state, cfg, "a", "https://github.com/o/r/pull/7", false);
-	assert.equal(done.stories.a.stage, "done");
-	assert.equal(done.stories.a.prUrl, "https://github.com/o/r/pull/7");
-	assert.equal(done.phase, "curate");
-	assert.equal(recordPr(state, { ...cfg, curator: false }, "a", "u", false).phase, "done");
+	assert.equal(done.state.stories.a.stage, "done");
+	assert.equal(done.state.stories.a.prUrl, "https://github.com/o/r/pull/7");
+	assert.equal(done.state.phase, "curate");
+	assert.ok(notices(done.effects).some((t) => t.includes("curator")), JSON.stringify(done.effects));
+	const ended = recordPr(state, { ...cfg, curator: false }, "a", "u", false);
+	assert.equal(ended.state.phase, "done");
+	assert.ok(notices(ended.effects).some((t) => t.includes("epic is done")), JSON.stringify(ended.effects));
 });
 
 test("none skips proof", () => {
@@ -223,11 +226,15 @@ test("test-wrong back-edge only once", () => {
 	assert.ok(notices(back.effects).some((t) => t.includes("test-writer")));
 
 	state = passUntil(state, "a", "code").state;
+	// The second time, the tests run as they are, so a fail counts a code round and the loop limit applies.
 	const again = exit(state, "code", "a", { testWrong: "still wrong" });
 	assert.equal(again.state.stories.a.stage, "code");
 	assert.equal(again.state.stories.a.rounds.tests, 1);
-	assert.deepEqual(types(again.effects), ["notify"]);
-	assert.deepEqual(checkSpawn(again.state, cfg, "code", "a", false), { ok: true });
+	assert.deepEqual(types(again.effects), ["notify", "run-tests"]);
+	assert.equal(again.state.stories.a.testsPending, true);
+	const failedRun = recordTests(again.state, cfg, "a", false, "1 failing");
+	assert.equal(failedRun.state.stories.a.rounds.code, 1);
+	assert.equal(failedRun.state.stories.a.testsPending, undefined);
 });
 
 test("limit makes stuck with draft PR", () => {
@@ -250,9 +257,12 @@ test("limit makes stuck with draft PR", () => {
 	assert.ok(!refused.ok && refused.reason.includes("/story a retry"), JSON.stringify(refused));
 	assert.equal(checkSpawn(state, cfg, "impl", "b", false).ok, false);
 
-	const withDraft = recordPr(state, cfg, "a", "https://github.com/o/r/pull/9", true);
+	const withDraft = recordPr(state, cfg, "a", "https://github.com/o/r/pull/9", true).state;
 	assert.equal(withDraft.stories.a.stage, "stuck");
 	assert.equal(withDraft.stories.a.draft, true);
+	// A draft PR for a story that is neither stuck nor at pr is ignored.
+	const ignored = recordPr(state, cfg, "b", "https://github.com/o/r/pull/10", true);
+	assert.deepEqual(ignored, { state, effects: [] });
 
 	// The limit holds in checkSpawn too, auto mode included.
 	const atLimit = passUntil(running([{ id: "c" }]), "c", "code-review").state;
@@ -280,11 +290,22 @@ test("failed test runs count code rounds", () => {
 test("no test command blocks without a round", () => {
 	let state = startEpic("Fix typo in README", "tiny", NOW);
 	state = exit(state, "code", "s1", {}).state;
+	assert.equal(state.stories.s1.testsPending, true);
 	const out = recordTests(state, cfg, "s1", false, "no test command");
-	assert.equal(out.state.stories.s1.stage, "code");
+	assert.equal(out.state.stories.s1.stage, "stuck");
+	assert.equal(out.state.stories.s1.stuckReason, "no test command: set testCommand in workflow.json, then /story s1 retry");
 	assert.equal(out.state.stories.s1.rounds.code, undefined);
+	assert.deepEqual(types(out.effects), ["notify"]);
 	assert.ok(notices(out.effects).some((t) => t.includes("no test command")));
-	assert.deepEqual(checkSpawn(out.state, cfg, "code", "s1", false), { ok: true });
+	assert.equal(checkSpawn(out.state, cfg, "code", "s1", true).ok, false);
+
+	// Retry runs the tests again; it does not respawn the Code Writer.
+	const retried = storyCommand(out.state, { ...cfg, testCommand: "npm test" }, "s1", "retry");
+	assert.equal(retried.state.stories.s1.stage, "code");
+	assert.equal(retried.state.stories.s1.testsPending, true);
+	assert.ok(types(retried.effects).includes("run-tests"));
+	assert.equal(retried.state.stories.s1.extraRounds.code, undefined);
+	assert.equal(recordTests(retried.state, cfg, "s1", true, "ok").state.stories.s1.stage, "code-review");
 
 	// A tiny story goes code, code-review, then the PR: no planners, proof, deslop or thermo.
 	const tiny = passUntil(setRisky(startEpic("Fix typo", "tiny", NOW), "s1", true), "s1", "pr");
@@ -303,29 +324,29 @@ test("invalid plan stays at impl", () => {
 test("one dependency waits for done, several wait for merge", () => {
 	let state = running([{ id: "a" }, { id: "b", dependsOn: ["a"] }, { id: "c" }, { id: "d", dependsOn: ["a", "c"] }]);
 	const none = new Set<string>();
-	assert.deepEqual(readyStories(state, cfg, none, new Set()), ["a", "c"]);
+	assert.deepEqual(readyStories(state, cfg, none, new Set(), false), ["a", "c"]);
 	const early = checkSpawn(state, cfg, "impl", "b", false);
 	assert.ok(!early.ok && early.reason.includes("a"), JSON.stringify(early));
 
 	state = finish(state, "a", "https://github.com/o/r/pull/1");
 	// Order follows the waves: a, c, then b, d.
-	assert.deepEqual(readyStories(state, cfg, none, new Set()), ["c", "b"]);
+	assert.deepEqual(readyStories(state, cfg, none, new Set(), false), ["c", "b"]);
 	state = finish(state, "c", "https://github.com/o/r/pull/3");
-	assert.deepEqual(readyStories(state, cfg, none, new Set()), ["b"]);
+	assert.deepEqual(readyStories(state, cfg, none, new Set(), false), ["b"]);
 	assert.deepEqual(waitingOnMerge(state, new Set(["https://github.com/o/r/pull/1"])), { d: ["https://github.com/o/r/pull/3"] });
-	assert.deepEqual(readyStories(state, cfg, new Set(["https://github.com/o/r/pull/1"]), new Set()), ["b"]);
+	assert.deepEqual(readyStories(state, cfg, new Set(["https://github.com/o/r/pull/1"]), new Set(), false), ["b"]);
 	const merged = new Set(["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/3"]);
-	assert.deepEqual(readyStories(state, cfg, merged, new Set()), ["b", "d"]);
+	assert.deepEqual(readyStories(state, cfg, merged, new Set(), false), ["b", "d"]);
 	assert.deepEqual(waitingOnMerge(state, merged), {});
 });
 
 test("at most maxParallelStories stories run at once", () => {
 	const config = { ...cfg, maxParallelStories: 2 };
 	let state = running([{ id: "a" }, { id: "b" }, { id: "c" }], config);
-	assert.deepEqual(readyStories(state, config, new Set(), new Set()), ["a", "b"]);
+	assert.deepEqual(readyStories(state, config, new Set(), new Set(), false), ["a", "b"]);
 	state = exit(state, "impl", "a", localPlan, config).state;
 	state = exit(state, "impl", "b", localPlan, config).state;
-	assert.deepEqual(readyStories(state, config, new Set(), new Set()), ["a", "b"]);
+	assert.deepEqual(readyStories(state, config, new Set(), new Set(), false), ["a", "b"]);
 	const full = checkSpawn(state, config, "impl", "c", false);
 	assert.ok(!full.ok && full.reason.includes("2"), JSON.stringify(full));
 });
@@ -335,11 +356,12 @@ test("ports block parallel proof", () => {
 	let state = running([{ id: "a" }, { id: "b" }]);
 	state = passUntil(state, "a", "proof", plan).state;
 	state = passUntil(state, "b", "proof", plan).state;
-	assert.deepEqual(readyStories(state, cfg, new Set(), new Set()), ["a", "b"]);
-	assert.deepEqual(readyStories(state, cfg, new Set(), new Set([3000])), []);
+	// Both wait at proof on port 3000: only the first is listed, since listing reserves its ports.
+	assert.deepEqual(readyStories(state, cfg, new Set(), new Set(), false), ["a"]);
+	assert.deepEqual(readyStories(state, cfg, new Set(), new Set([3000]), false), []);
 
 	state = recordSpawn(state, "proof", "a", "pa");
-	assert.deepEqual(readyStories(state, cfg, new Set(), new Set()), []);
+	assert.deepEqual(readyStories(state, cfg, new Set(), new Set(), false), []);
 	const blocked = checkSpawn(state, cfg, "proof", "b", false);
 	assert.ok(!blocked.ok && blocked.reason.includes("3000"), JSON.stringify(blocked));
 
@@ -372,6 +394,10 @@ test("retry grants a round; drop blocks dependents", () => {
 
 	const passedOver = storyCommand(state, cfg, "a", "pass");
 	assert.equal(passedOver.state.stories.a.stage, "proof");
+	assert.equal(passedOver.state.stories.a.rounds.code, 0);
+	// Later stages that count the code loop (code-review after a test fail, deslop) are not refused as at the limit.
+	const onward = passUntil(passedOver.state, "a", "pr");
+	assert.deepEqual(onward.seen, ["proof", "deslop", "thermo"]);
 
 	const dropped = storyCommand(state, cfg, "a", "drop");
 	assert.equal(dropped.state.stories.a.stage, "dropped");
@@ -443,7 +469,7 @@ test("refusals name the role and the next step", () => {
 	const atPr = passUntil(state, "a", "pr").state;
 	const pr = checkSpawn(atPr, cfg, "code", "a", false);
 	assert.ok(!pr.ok && pr.reason.includes("PR"), JSON.stringify(pr));
-	const done = checkSpawn(recordPr(atPr, cfg, "a", "u", false), cfg, "code", "a", false);
+	const done = checkSpawn(recordPr(atPr, cfg, "a", "u", false).state, cfg, "code", "a", false);
 	assert.ok(!done.ok && done.reason.includes("done"), JSON.stringify(done));
 
 	const auto = startEpic("Add login", "epic", NOW);
@@ -499,5 +525,7 @@ test("replan goes back to spec or split from approval", () => {
 	assert.deepEqual(toSplit.stories, {});
 	assert.deepEqual(toSplit.order, []);
 	assert.equal(replan(atApproval, "spec").phase, "spec");
+	const respec = replan({ ...atApproval, rounds: { spec: 2 }, extraRounds: { spec: 1 } }, "spec");
+	assert.deepEqual([respec.rounds, respec.extraRounds], [{}, {}]);
 	assert.throws(() => replan(startEpic("Add a flag", "small", NOW), "spec"), /epic/);
 });
