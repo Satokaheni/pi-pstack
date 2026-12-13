@@ -1,0 +1,355 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { StringEnum } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+	AGENTS_KEY,
+	DASHBOARD_LAYOUTS,
+	type DashboardLayout,
+	defaultLayout,
+	formatCost,
+	formatElapsed,
+	mountDashboard,
+	type TodoItem,
+} from "./dashboard.ts";
+import { resolveModel, shortModel } from "./models.ts";
+import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
+
+const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
+const MODEL_RULES = [
+	path.join(os.homedir(), ".pi", "agent", "pstack-models.md"),
+	path.join(os.homedir(), ".claude", "rules", "pstack-models.md"),
+];
+const MAX_DEPTH = 3;
+const REPORT_CAP = 48 * 1024;
+
+const depth = Number(process.env.PSTACK_DEPTH ?? 0);
+const subagentId = process.env.PSTACK_SUBAGENT_ID;
+const subagentLabel = process.env.PSTACK_SUBAGENT_LABEL;
+
+function loadAgents(): Map<string, string> {
+	const agents = new Map<string, string>();
+	const dir = path.join(PKG_DIR, "agents");
+	for (const file of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+		if (!file.endsWith(".md")) continue;
+		const body = fs.readFileSync(path.join(dir, file), "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
+		agents.set(file.slice(0, -3), body.trim());
+	}
+	return agents;
+}
+
+function modelRules(): { file: string; text: string } | undefined {
+	for (const file of MODEL_RULES) {
+		if (fs.existsSync(file)) return { file, text: fs.readFileSync(file, "utf8").trim() };
+	}
+	return undefined;
+}
+
+function report(run: SubagentRun): string {
+	const elapsed = formatElapsed((run.endedAt ?? Date.now()) - run.startedAt);
+	const lines = [
+		`Subagent ${run.id} "${run.label}" (${run.agent}) is ${run.status} after ${elapsed}, ${run.turns} turns, ${formatCost(run.cost)}, model ${shortModel(run.model, run.thinking) || "default"}.`,
+	];
+	if (run.modelNote) lines.push(run.modelNote);
+	if (run.worktree) lines.push(`Worktree: ${run.worktree} on branch ${run.branch}.`);
+	if (run.prUrl) lines.push(`PR: ${run.prUrl}`);
+	if (run.status === "failed" || run.status === "stopped") {
+		if (run.error) lines.push(`Error: ${run.error}`);
+		if (run.stderr.trim()) lines.push(`stderr (tail):\n${run.stderr.trim().slice(-2000)}`);
+	}
+	const output = run.output || "(no report)";
+	lines.push("", "Report:", output.length > REPORT_CAP ? `${output.slice(0, REPORT_CAP)}\n[report truncated]` : output);
+	return lines.join("\n");
+}
+
+const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
+
+export default function pstack(pi: ExtensionAPI) {
+	const agents = loadAgents();
+	const manager = new SubagentManager(({ provider, model, usage, note }) => {
+		pi.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note });
+	});
+	let todos: TodoItem[] = [];
+	let ui: ExtensionContext["ui"] | undefined;
+	let layout: DashboardLayout = defaultLayout();
+	const dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), manager, () => todos, () => layout);
+	manager.subscribe(() => dashboard.refresh());
+
+	pi.on("session_start", async (_event, ctx) => {
+		ui = ctx.hasUI ? ctx.ui : undefined;
+		for (const entry of ctx.sessionManager.getEntries()) {
+			if (entry.type === "custom" && entry.customType === "pstack-todo") todos = (entry.data as TodoItem[]) ?? [];
+		}
+		dashboard.refresh();
+	});
+
+	pi.on("session_shutdown", async (event) => {
+		if (event.reason === "quit" || event.reason === "reload") manager.stopAll();
+	});
+
+	pi.on("before_agent_start", async (event) => {
+		const rules = modelRules();
+		const lines = [
+			`pstack is installed at ${PKG_DIR}. Its skills use Cursor tool names. Before you follow any pstack skill, read ${ADAPTER} once per session. It maps those names to Pi.`,
+			`The poteto-mode skill is ${path.join(PKG_DIR, "skills", "poteto-mode", "SKILL.md")}.`,
+		];
+		if (rules) lines.push(`pstack model roles, from ${rules.file}:`, rules.text);
+		else lines.push("No pstack model rule exists yet. Each role uses its skill's default until /skill:setup-pstack writes ~/.pi/agent/pstack-models.md.");
+		if (subagentId) {
+			lines.push(
+				"",
+				`You are pstack subagent "${subagentLabel}" (${subagentId}). The agent that delegated this task watches a dashboard of your progress.`,
+				'Call report_step when you start each step of the playbook or plan you follow. Give the step a short name, its number and the total, and the playbook when there is one, such as step "Plan the fix", index 3, total 6, playbook "bug-fix".',
+				"When you open a pull request, call report_step with pr_url. Your final message is your report to that agent.",
+			);
+		}
+		event.systemPromptOptions.sections.pstack = lines.join("\n");
+	});
+
+	if (depth < MAX_DEPTH) {
+		pi.registerTool({
+			name: "task",
+			label: "Task",
+			description:
+				"Delegate work to a pstack subagent: a separate Pi process with its own context window. Runs in the background by default and posts its report as a message when it finishes. The user sees every subagent's current step on the pstack dashboard.",
+			promptSnippet: "Delegate work to a background pstack subagent (pstack's Cursor `Task`).",
+			promptGuidelines: [
+				"Use the task tool wherever a pstack skill says `Task`. Map its fields with the pstack Pi adapter.",
+				"After starting a background task, do not poll it with task_control. Its report arrives as a message when it finishes.",
+			],
+			parameters: Type.Object({
+				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words" }),
+				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else." }),
+				subagent_type: Type.Optional(
+					Type.String({ description: 'Agent persona: "generalPurpose" (default), "poteto-agent" or "comment-sicko"' }),
+				),
+				model: Type.Optional(
+					Type.String({
+						description: 'Cursor slug (claude-opus-5-5-xhigh), role value ("opus high"), Pi pattern (opus:high), or inherit-parent',
+					}),
+				),
+				readonly: Type.Optional(Type.Boolean({ description: "Remove the edit and write tools. The brief should still say not to edit files." })),
+				worktree: Type.Optional(Type.Boolean({ description: "Run in a new git worktree on its own branch (pstack's environment: cloud)" })),
+				base_branch: Type.Optional(Type.String({ description: "Branch or commit the worktree starts from (default HEAD)" })),
+				cwd: Type.Optional(Type.String({ description: "Working directory (default: this session's)" })),
+				run_in_background: Type.Optional(Type.Boolean({ description: "Default true. false waits for the report." })),
+			}),
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
+				const general = ["generalPurpose", "general-purpose", "general"].includes(type);
+				if (!general && !agents.has(type)) {
+					return text(`Unknown subagent_type "${type}". Use generalPurpose or one of: ${[...agents.keys()].join(", ")}.`);
+				}
+
+				const id = manager.reserveId();
+				const cwd = path.resolve(ctx.cwd, params.cwd ?? ".");
+				let worktree: { branch: string; dir: string } | undefined;
+				if (params.worktree) {
+					try {
+						worktree = createWorktree(cwd, params.description, id, params.base_branch);
+					} catch (error) {
+						return text(`Could not create a worktree in ${cwd}: ${(error as Error).message}`);
+					}
+				}
+
+				const choice = resolveModel(params.model, ctx);
+				const background = (params.run_in_background ?? true) && ctx.hasUI && depth === 0;
+				const run = manager.start(id, {
+					label: params.description,
+					agent: general ? "general" : type,
+					prompt: params.prompt,
+					cwd,
+					model: choice.model,
+					thinking: choice.thinking,
+					modelNote: choice.note,
+					readonly: params.readonly ?? false,
+					background,
+					agentPrompt: general ? undefined : agents.get(type),
+					worktree,
+					depth,
+				});
+
+				if (background) {
+					run.done.then((finished) => {
+						pi.sendMessage(
+							{ customType: "pstack-subagent", content: report(finished), display: true, details: { id: finished.id } },
+							{ triggerTurn: true, deliverAs: "followUp" },
+						);
+					});
+					const where = worktree ? ` in worktree ${worktree.dir} on branch ${worktree.branch}` : "";
+					const note = choice.note ? ` ${choice.note}` : "";
+					return text(
+						`Started subagent ${id} "${params.description}" on ${shortModel(choice.model, choice.thinking) || "the default model"}${where}.${note} Its report arrives as a message when it finishes.`,
+					);
+				}
+
+				const onAbort = () => manager.stop(id);
+				signal?.addEventListener("abort", onAbort, { once: true });
+				const finished = await run.done;
+				signal?.removeEventListener("abort", onAbort);
+				return text(report(finished));
+			},
+		});
+
+		pi.registerTool({
+			name: "task_control",
+			label: "Task control",
+			description: "List pstack subagents, stop one, or clear finished ones from the dashboard.",
+			parameters: Type.Object({
+				action: StringEnum(["list", "stop", "clear"] as const),
+				id: Type.Optional(Type.String({ description: "Subagent id (a1, a2, ...) or label, for stop" })),
+			}),
+			async execute(_toolCallId, params) {
+				if (params.action === "clear") {
+					manager.clearFinished();
+					return text("Cleared finished subagents.");
+				}
+				if (params.action === "stop") {
+					const run = params.id ? manager.get(params.id) : undefined;
+					if (!run) return text(`No subagent "${params.id}".`);
+					return text(manager.stop(run.id) ? `Stopping ${run.id} "${run.label}".` : `${run.id} is not running.`);
+				}
+				if (manager.runs.length === 0) return text("No subagents.");
+				return text(
+					manager.runs
+						.map((run) => {
+							const step = run.step ? ` step ${run.step.index ?? "?"}/${run.step.total ?? "?"} ${run.step.text}` : "";
+							return `${run.id} "${run.label}" ${run.status}${step}${run.prUrl ? ` PR ${run.prUrl}` : ""}`;
+						})
+						.join("\n"),
+				);
+			},
+		});
+	}
+
+	if (!subagentId) {
+		pi.registerTool({
+			name: "ask_user",
+			label: "Ask user",
+			description: "Ask the user one or more questions, each with optional choices (pstack's Cursor `AskQuestion`).",
+			promptSnippet: "Ask the user questions with optional choices (pstack's Cursor `AskQuestion`).",
+			parameters: Type.Object({
+				questions: Type.Array(
+					Type.Object({
+						question: Type.String(),
+						options: Type.Optional(Type.Array(Type.String())),
+						allow_multiple: Type.Optional(Type.Boolean()),
+					}),
+				),
+			}),
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				if (!ctx.hasUI) return text("No interactive UI in this mode. Ask the questions in plain text in your reply.");
+				const answers: string[] = [];
+				for (const { question, options, allow_multiple } of params.questions) {
+					let answer: string | undefined;
+					if (!options?.length) {
+						answer = await ctx.ui.input(question);
+					} else if (allow_multiple) {
+						const picked: string[] = [];
+						while (true) {
+							const left = options.filter((option) => !picked.includes(option));
+							const choice = await ctx.ui.select(`${question} (picked: ${picked.join(", ") || "none"})`, [
+								"Done",
+								...left,
+							]);
+							if (!choice || choice === "Done") break;
+							picked.push(choice);
+						}
+						answer = picked.join(", ");
+					} else {
+						answer = await ctx.ui.select(question, [...options, "Other (type an answer)"]);
+						if (answer === "Other (type an answer)") answer = await ctx.ui.input(question);
+					}
+					answers.push(`Q: ${question}\nA: ${answer?.trim() || "(no answer)"}`);
+				}
+				return text(answers.join("\n\n"));
+			},
+		});
+	}
+
+	pi.registerTool({
+		name: "todo",
+		label: "Todo",
+		description:
+			"Replace the todo list for this task. It is shown to the user under the pstack dashboard. Send the whole list each time with one item in_progress.",
+		promptSnippet: "Keep the task's todo list (pstack's 'open a todolist').",
+		parameters: Type.Object({
+			items: Type.Array(
+				Type.Object({
+					content: Type.String(),
+					status: StringEnum(["pending", "in_progress", "completed"] as const),
+				}),
+			),
+		}),
+		async execute(_toolCallId, params) {
+			todos = params.items;
+			pi.appendEntry("pstack-todo", todos);
+			dashboard.refresh();
+			const done = todos.filter((item) => item.status === "completed").length;
+			const current = todos.find((item) => item.status === "in_progress");
+			return text(`Plan: ${done}/${todos.length} done.${current ? ` In progress: ${current.content}.` : ""}`);
+		},
+	});
+
+	if (subagentId) {
+		pi.registerTool({
+			name: "report_step",
+			label: "Report step",
+			description: "Tell the delegating agent's dashboard which step you are on, and the PR URL once you open one.",
+			promptSnippet: "Report your current playbook step or PR URL to the delegating agent's dashboard.",
+			parameters: Type.Object({
+				step: Type.String({ description: 'Short step name, such as "Reproduce" or "Plan the fix"' }),
+				index: Type.Optional(Type.Number({ description: "1-based step number" })),
+				total: Type.Optional(Type.Number({ description: "Number of steps" })),
+				playbook: Type.Optional(Type.String({ description: 'Playbook name, such as "bug-fix"' })),
+				pr_url: Type.Optional(Type.String()),
+			}),
+			async execute() {
+				return text("Recorded.");
+			},
+		});
+	}
+
+	const LAYOUT_NOTES: Record<DashboardLayout, string> = {
+		tabs: `Chat / Agents tabs on the top line (${AGENTS_KEY} or /agents switches)`,
+		side: "side panel, top right (needs 110+ columns)",
+		above: "above the input",
+	};
+
+	pi.registerCommand("dashboard", {
+		description: "Choose the pstack dashboard layout: tabs, side or above. No argument cycles through them.",
+		handler: async (args, ctx) => {
+			const wanted = args.trim().toLowerCase();
+			const pick = DASHBOARD_LAYOUTS.find((option) => option === wanted);
+			if (wanted && !pick) {
+				ctx.ui.notify(`Unknown layout "${wanted}". Use /dashboard tabs, side or above.`, "warning");
+				return;
+			}
+			layout = pick ?? DASHBOARD_LAYOUTS[(DASHBOARD_LAYOUTS.indexOf(layout) + 1) % DASHBOARD_LAYOUTS.length];
+			dashboard.refresh();
+			ctx.ui.notify(`pstack dashboard: ${LAYOUT_NOTES[layout]}.`, "info");
+		},
+	});
+
+	const showAgents = async (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		const result = await dashboard.openAgents(ctx.ui);
+		if (result) await ctx.ui.editor(`${result.report.id} ${result.report.label}`, report(result.report));
+	};
+
+	pi.registerCommand("agents", {
+		description: `Open the pstack Agents tab (also ${AGENTS_KEY}): every subagent's step and report; stop one or clear finished ones`,
+		handler: async (_args, ctx) => showAgents(ctx),
+	});
+
+	pi.registerShortcut(AGENTS_KEY, {
+		description: "Switch to the pstack Agents tab",
+		handler: (ctx) => {
+			void showAgents(ctx);
+		},
+	});
+}

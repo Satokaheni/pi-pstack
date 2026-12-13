@@ -1,0 +1,89 @@
+# pstack in Pi
+
+pstack skills use Cursor names. In Pi, read this file once per session, then map each Cursor name in a skill with the tables below. `<pstack>` means the folder that holds `skills/`, `agents/` and `docs/`. The pstack extension names its absolute path in your system prompt. If a Cursor field has no row, drop it and say so. Never pass a field or value the tool schema rejects.
+
+The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user`, `todo`, and, inside subagents, `report_step`. Pi has no other subagent, question or todo tool.
+
+## Tools
+
+| Cursor | Pi |
+| --- | --- |
+| `Task` | `task`. See Subagent fields. |
+| `AskQuestion` | `ask_user`. In print mode (`pi -p`) it has no UI and says so. Then ask in plain text. |
+| Open a todolist | `todo`. Send the whole list each time with one item `in_progress`. The user sees it under the pstack dashboard. |
+| Run another pstack skill (`/name` or "the **name** skill") | `read` `<pstack>/skills/<name>/SKILL.md` and follow it. When you tell the user to type it, write `/skill:<name>`. |
+| `Grep`, `Glob` | `grep` and `find` when the session has them. Otherwise `bash` with `rg`. |
+| `ReadFile`, `StrReplace`, `Write`, `Shell` | `read`, `edit`, `write`, `bash`. |
+
+## Subagent fields
+
+Each `task` call starts a separate `pi` process with its own context window. It loads the same packages, so it has the pstack skills and this file.
+
+| Cursor | Pi `task` |
+| --- | --- |
+| `description` | `description`. Keep it 3 to 5 words. It is the row label on the dashboard. |
+| `prompt` | `prompt`. The subagent sees nothing else, so paste upstream reports and list file paths. |
+| `subagent_type: generalPurpose` | Omit, or `subagent_type: "generalPurpose"`. |
+| `poteto-agent`, `comment-sicko` | `subagent_type: "poteto-agent"`, `subagent_type: "comment-sicko"`. The persona comes from `<pstack>/agents/`. |
+| `readonly: true` | `readonly: true`. It removes `edit` and `write` but keeps `bash`, so the brief also says "do not edit files", and you check `git status` afterward. |
+| `readonly: false` | Omit. |
+| `environment: "cloud"` | `worktree: true`. The extension makes a git worktree beside the repository on a new `pstack/<label>-<id>` branch and runs the subagent there. The result names the path and branch. |
+| `environment: "local"` | Omit. |
+| `cloud_base_branch: <b>` | `base_branch: "<b>"` with `worktree: true`. |
+| `run_in_background: true` | Omit. Background is the default. The report arrives as a message when the subagent finishes, and it starts a turn if you are idle. Never poll with `task_control`. |
+| `run_in_background: false` | `run_in_background: false`. The call waits for the report. Subagents always run their own `task` calls this way. |
+| `resume`, a message to a running agent | Spawn a new `task` and paste the earlier report into its brief. To stop one, use `task_control` with `action: "stop"`. |
+| `file_attachments` | List the paths in the brief. |
+
+### Progress on the dashboard
+
+The user watches a dashboard. By default it is a Chat / Agents tab bar on the top line of the screen: `alt+a` or `/agents` opens the Agents tab, a full screen with each subagent's step, model, elapsed time, cost, branch and report headline. There the user can open a report (enter), stop a subagent (`s`) or clear finished ones (`c`); `esc` or `alt+a` goes back to Chat. `/dashboard side` shows it instead as a panel at the top right (rows above the input under 110 columns), and `/dashboard above` as rows above the input; `/dashboard` with no argument cycles through them and `PSTACK_DASHBOARD=tabs|side|above` sets the default. A subagent shows **PR ready** once that subagent opens a pull request and finishes. Subagents feed it with `report_step`.
+
+- **When you write a brief** for a playbook step, name the playbook and its numbered steps, so the subagent can report "step 3 of 6".
+- **When you are a subagent** (your system prompt says so), call `report_step` as you start each step of the playbook or plan you follow, with `step`, `index`, `total` and `playbook`. Call it with `pr_url` as soon as `gh pr create` prints the URL. The extension also catches the URL from `gh pr create` output and from your final report.
+
+## Models
+
+| Cursor | Pi `task` `model` |
+| --- | --- |
+| `claude-<family>-<version>-<effort>[-fast]`, such as `claude-opus-5-5-xhigh` | Pass it as is. The extension maps it to `--model claude-opus-5-5 --thinking xhigh` and drops `-fast`. |
+| A role value `<model> <effort>`, such as `opus high` | Pass it as is. A family name resolves to the newest available model of that family. |
+| A `grok-*`, `gpt-*`, or other slug that `pi --list-models` does not show | Pass it as is. The extension runs the subagent on the parent model and the result says so. Repeat that note to the user. |
+| `auto` or `inherit-parent` | Omit `model`, or pass it as is. Both run on the parent model and thinking level. |
+| The `pstack-models.mdc` rule, `~/.cursor/rules/pstack-models.mdc` | `~/.pi/agent/pstack-models.md`. If it is missing, the extension reads `~/.claude/rules/pstack-models.md`. It puts the rule's role lines in your system prompt. If neither file exists, use the skill's default slug. |
+
+When the environment variable `PSTACK_SUBAGENT_MODEL` is set, such as `anthropic/claude-haiku-4-5:off`, every subagent runs on that model whatever `model` says. Use it to cap cost while testing.
+
+Pi thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, clamped to what the model supports.
+
+## setup-pstack
+
+The pstack extension reads `~/.pi/agent/pstack-models.md` into every new session. Follow `setup-pstack` with these changes:
+
+- Detect. Run `pi --list-models`. The detected models are its `model` column. Write a model as `<family-or-id> <effort>`, such as `opus xhigh` or `claude-sonnet-5-5 high`. The effort is the last token, so the budget step works as written.
+- Defaults. Map each default slug with the rows above. `claude-opus-5-5-xhigh` is `opus xhigh`. A `grok-*` default with no detected model is `inherit-parent`.
+- Questions. Use `ask_user`.
+- Write. Write `~/.pi/agent/pstack-models.md` with no frontmatter, then the comment lines, the `# budget` line, and one line per role from step 5. Overwrite the whole file. Never put the role lines in `AGENTS.md`.
+
+## Paths
+
+| Cursor | Pi |
+| --- | --- |
+| `.cursor/skills/`, `~/.cursor/skills/` | `.agents/skills/` or `.pi/skills/`, and `~/.pi/agent/skills/` or `~/.agents/skills/`. |
+| `~/.cursor/plugins/`, `.cursor-plugin/plugin.json` | `<pstack>`, `<pstack>/package.json`. The poteto-mode path is in your system prompt, so a `poteto-agent` never searches for it. |
+| `.cursor/rules/*.mdc`, always-applied rules | `AGENTS.md`, or `CLAUDE.md` when no `AGENTS.md` exists, in the project or `~/.pi/agent/`. Pi never reads `.mdc` files. The model rule is the exception. See Models. |
+| `https://github.com/cursor/plugins/blob/main/pstack/<path>` | `<pstack>/<path>` when that file exists. The package ships the skills, `agents/`, `docs/guide/` and the pstack README as `docs/PSTACK-README.md`. Read the local copy and never fetch it. Give the user the URL when they need a link. |
+| Transcripts in `~/.cursor/projects/<slug>/agent-transcripts/` | `~/.pi/agent/sessions/`, grouped by working directory. Each session is a `.jsonl` file. The newest file in this workspace's folder is the current session. Subagents run with `--no-session` and leave no transcript; their report is the message you received. |
+| `/loop` | Pi has no `/loop`. Keep the hunt in your own turn, or delegate it to a `task` with a stop condition in the brief. |
+
+## Cursor-only features
+
+Pi has no Cursor Automations, Bugbot, Cursor cloud agents, or built-in PR tool. When a step needs one, put one line in your reply, `Skipped in Pi: <step>. <reason>.`, then go on to the next step. Do not stop, ask, or retry. When a later step needs what the skipped step made, such as a URL or a key, leave a placeholder and name it in the line.
+
+| Cursor | Pi |
+| --- | --- |
+| Cursor Automations: routines, `update_state` routine calls, `api2.cursor.sh/automations` webhooks, routine wakes, and `SendToUser` secret requests | Skip with the line. |
+| Bugbot | Bugbot comments on a GitHub PR are ordinary review threads, so triage them with the forge command that the step gives. Skip a step that starts, waits for, or configures Bugbot when the PR has no Bugbot check or comment. |
+| Cursor cloud agents | `environment: "cloud"` maps to a worktree, as in Subagent fields. Skip a step that needs the cloud agent itself, such as its dashboard status or its own machine. |
+| A built-in PR tool | Use the forge command that the step gives, such as `gh pr create`. That is not a skip, so write no line. |
+| PR and CI event subscriptions | Pi has none. A subagent that owns a PR checks `gh pr checks` itself before it reports. |

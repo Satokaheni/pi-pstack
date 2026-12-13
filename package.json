@@ -1,0 +1,25 @@
+{
+  "name": "pi-pstack",
+  "version": "0.15.36-pi.1",
+  "description": "pstack's skills for the Pi agent harness, with subagents, an orchestrator dashboard, ask_user and todo tools.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Satokaheni/pi-pstack.git"
+  },
+  "homepage": "https://github.com/Satokaheni/pi-pstack#readme",
+  "keywords": [
+    "pi-package",
+    "pstack",
+    "subagents"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/pstack/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

@@ -1,0 +1,332 @@
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+export type RunStatus = "running" | "done" | "failed" | "stopped";
+
+export interface StepReport {
+	text: string;
+	index?: number;
+	total?: number;
+	playbook?: string;
+}
+
+export interface SubagentRun {
+	id: string;
+	label: string;
+	agent: string;
+	cwd: string;
+	model?: string;
+	thinking?: string;
+	modelNote?: string;
+	branch?: string;
+	worktree?: string;
+	background: boolean;
+	status: RunStatus;
+	startedAt: number;
+	endedAt?: number;
+	step?: StepReport;
+	activity?: string;
+	prUrl?: string;
+	cost: number;
+	turns: number;
+	output: string;
+	error?: string;
+	stderr: string;
+	done: Promise<SubagentRun>;
+}
+
+export interface SpawnOptions {
+	label: string;
+	agent: string;
+	prompt: string;
+	cwd: string;
+	model?: string;
+	thinking?: string;
+	modelNote?: string;
+	readonly: boolean;
+	background: boolean;
+	agentPrompt?: string;
+	worktree?: { branch: string; dir: string };
+	depth: number;
+}
+
+export interface AssistantUsage {
+	provider: string;
+	model: string;
+	usage: unknown;
+	note: string;
+}
+
+const PR_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g;
+
+function lastPrUrl(text: string): string | undefined {
+	return text.match(PR_URL)?.at(-1);
+}
+
+function slugify(text: string): string {
+	return (
+		text
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, "-")
+			.replace(/^-+|-+$/g, "")
+			.slice(0, 32) || "task"
+	);
+}
+
+function git(args: string[], cwd: string): string {
+	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+export function createWorktree(cwd: string, label: string, id: string, base?: string): { branch: string; dir: string } {
+	const root = git(["rev-parse", "--show-toplevel"], cwd);
+	const name = `${slugify(label)}-${id}`;
+	const branch = `pstack/${name}`;
+	const dir = path.join(path.dirname(root), `${path.basename(root)}-pstack`, name);
+	git(["worktree", "add", "-b", branch, dir, base ?? "HEAD"], root);
+	return { branch, dir };
+}
+
+function piInvocation(args: string[]): { command: string; args: string[] } {
+	const script = process.argv[1];
+	const bunVirtual = script?.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(script ?? "");
+	if (script && !bunVirtual && fs.existsSync(script)) return { command: process.execPath, args: [script, ...args] };
+	if (!/^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))) return { command: process.execPath, args };
+	return { command: "pi", args };
+}
+
+function describeTool(name: string, args: Record<string, unknown>): string {
+	const file = (args.path ?? args.file_path) as string | undefined;
+	switch (name) {
+		case "bash": {
+			const command = String(args.command ?? "").split("\n")[0];
+			return `$ ${command}`;
+		}
+		case "read":
+		case "edit":
+		case "write":
+			return file ? `${name} ${path.basename(file)}` : name;
+		case "grep":
+		case "find":
+			return `${name} ${String(args.pattern ?? "")}`;
+		case "task":
+			return `delegating: ${String(args.description ?? "")}`;
+		default:
+			return name;
+	}
+}
+
+function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((part): part is { type: "text"; text: string } => part?.type === "text")
+		.map((part) => part.text)
+		.join("\n");
+}
+
+export class SubagentManager {
+	readonly runs: SubagentRun[] = [];
+	private readonly processes = new Map<string, ChildProcess>();
+	private readonly stopped = new Set<string>();
+	private readonly listeners = new Set<() => void>();
+	private nextId = 1;
+
+	constructor(private readonly onUsage: (usage: AssistantUsage) => void) {}
+
+	subscribe(listener: () => void): () => void {
+		this.listeners.add(listener);
+		return () => this.listeners.delete(listener);
+	}
+
+	private changed(): void {
+		for (const listener of this.listeners) listener();
+	}
+
+	reserveId(): string {
+		return `a${this.nextId++}`;
+	}
+
+	get(id: string): SubagentRun | undefined {
+		return this.runs.find((run) => run.id === id || run.label === id);
+	}
+
+	running(): SubagentRun[] {
+		return this.runs.filter((run) => run.status === "running");
+	}
+
+	clearFinished(): void {
+		const keep = this.runs.filter((run) => run.status === "running");
+		this.runs.splice(0, this.runs.length, ...keep);
+		this.changed();
+	}
+
+	start(id: string, options: SpawnOptions): SubagentRun {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pstack-"));
+		const promptFile = path.join(tmp, "task.md");
+		fs.writeFileSync(promptFile, options.prompt, { encoding: "utf8", mode: 0o600 });
+
+		const args = ["--mode", "json", "-p", "--no-session"];
+		if (options.model) args.push("--model", options.model);
+		if (options.thinking) args.push("--thinking", options.thinking);
+		if (options.readonly) args.push("--tools", "-edit,-write");
+		if (options.agentPrompt) {
+			const agentFile = path.join(tmp, "agent.md");
+			fs.writeFileSync(agentFile, options.agentPrompt, { encoding: "utf8", mode: 0o600 });
+			args.push("--append-system-prompt", agentFile);
+		}
+		args.push(`@${promptFile}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
+
+		const cwd = options.worktree?.dir ?? options.cwd;
+		let resolveDone!: (run: SubagentRun) => void;
+		const run: SubagentRun = {
+			id,
+			label: options.label,
+			agent: options.agent,
+			cwd,
+			model: options.model,
+			thinking: options.thinking,
+			modelNote: options.modelNote,
+			branch: options.worktree?.branch,
+			worktree: options.worktree?.dir,
+			background: options.background,
+			status: "running",
+			startedAt: Date.now(),
+			cost: 0,
+			turns: 0,
+			output: "",
+			stderr: "",
+			done: new Promise((resolve) => {
+				resolveDone = resolve;
+			}),
+		};
+		this.runs.push(run);
+
+		const invocation = piInvocation(args);
+		const child = spawn(invocation.command, invocation.args, {
+			cwd,
+			shell: false,
+			windowsHide: true,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: {
+				...process.env,
+				PSTACK_SUBAGENT_ID: id,
+				PSTACK_SUBAGENT_LABEL: options.label,
+				PSTACK_DEPTH: String(options.depth + 1),
+			},
+		});
+		this.processes.set(id, child);
+
+		let buffer = "";
+		let lastStopReason: string | undefined;
+		const pendingBash = new Map<string, string>();
+
+		const handle = (line: string) => {
+			if (!line.trim()) return;
+			let event: any;
+			try {
+				event = JSON.parse(line);
+			} catch {
+				return;
+			}
+			switch (event.type) {
+				case "tool_execution_start": {
+					const args = (event.args ?? {}) as Record<string, unknown>;
+					if (event.toolName === "report_step") {
+						const text = String(args.step ?? "").trim();
+						if (text) {
+							run.step = {
+								text,
+								index: typeof args.index === "number" ? args.index : undefined,
+								total: typeof args.total === "number" ? args.total : undefined,
+								playbook: typeof args.playbook === "string" ? args.playbook : run.step?.playbook,
+							};
+						}
+						if (typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) run.prUrl = lastPrUrl(args.pr_url);
+					} else {
+						run.activity = describeTool(event.toolName, args);
+						if (event.toolName === "bash") pendingBash.set(event.toolCallId, String(args.command ?? ""));
+					}
+					this.changed();
+					break;
+				}
+				case "tool_execution_end": {
+					const command = pendingBash.get(event.toolCallId);
+					pendingBash.delete(event.toolCallId);
+					if (command && /\bgh\s+pr\s+create\b/.test(command) && !event.isError) {
+						const url = lastPrUrl(textOf(event.result?.content));
+						if (url) {
+							run.prUrl = url;
+							this.changed();
+						}
+					}
+					break;
+				}
+				case "message_end": {
+					const message = event.message;
+					if (message?.role !== "assistant") break;
+					run.turns++;
+					run.cost += message.usage?.cost?.total ?? 0;
+					lastStopReason = message.stopReason;
+					if (message.errorMessage) run.error = message.errorMessage;
+					const text = textOf(message.content).trim();
+					if (text) run.output = text;
+					if (message.usage && message.provider && message.model) {
+						this.onUsage({ provider: message.provider, model: message.model, usage: message.usage, note: options.label });
+					}
+					this.changed();
+					break;
+				}
+			}
+		};
+
+		child.stdout?.on("data", (chunk: Buffer) => {
+			const lines = chunk.toString().split("\n");
+			lines[0] = buffer + lines[0];
+			buffer = lines.pop() ?? "";
+			for (const line of lines) handle(line);
+		});
+		child.stderr?.on("data", (chunk: Buffer) => {
+			run.stderr = (run.stderr + chunk.toString()).slice(-8000);
+		});
+
+		const finish = (code: number | null, spawnError?: Error) => {
+			if (run.status !== "running") return;
+			if (buffer.trim()) handle(buffer);
+			this.processes.delete(id);
+			run.endedAt = Date.now();
+			if (this.stopped.has(id)) run.status = "stopped";
+			else if (spawnError || code !== 0 || lastStopReason === "error" || lastStopReason === "aborted") {
+				run.status = "failed";
+				run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
+			} else run.status = "done";
+			if (!run.prUrl && run.status === "done") run.prUrl = lastPrUrl(run.output);
+			fs.rm(tmp, { recursive: true, force: true }, () => {});
+			this.changed();
+			resolveDone(run);
+		};
+		child.on("error", (error) => finish(null, error));
+		child.on("close", (code) => finish(code));
+
+		this.changed();
+		return run;
+	}
+
+	stop(id: string): boolean {
+		const child = this.processes.get(id);
+		if (!child?.pid) return false;
+		this.stopped.add(id);
+		if (process.platform === "win32") {
+			spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+		} else {
+			child.kill("SIGTERM");
+			setTimeout(() => child.exitCode === null && child.kill("SIGKILL"), 5000).unref();
+		}
+		return true;
+	}
+
+	stopAll(): void {
+		for (const id of [...this.processes.keys()]) this.stop(id);
+	}
+}
