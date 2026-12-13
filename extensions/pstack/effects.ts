@@ -126,11 +126,39 @@ export class Effects {
 		return out.stdout;
 	}
 
+	/**
+	 * Why the story's worktree is not ready for tests, review, proof or a push: uncommitted changes, or no commit beyond
+	 * the story's start. Nothing the extension writes lives in the worktree, so no path is ignored.
+	 */
+	async worktreeProblem(s: StoryState): Promise<string | undefined> {
+		if (!s.worktree) return undefined;
+		const fail = (out: ToolOutput) => `${out.stderr}${out.stdout}`.trim() || out.error?.message;
+		const status = await this.deps.exec("git", ["status", "--porcelain"], s.worktree);
+		if (status.error) return `git status failed in ${s.worktree}: ${fail(status)}`;
+		const files = status.stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
+		if (files.length > 0) {
+			const more = files.length > 20 ? ` and ${files.length - 20} more` : "";
+			return `uncommitted changes in ${files.slice(0, 20).join(", ")}${more}`;
+		}
+		const from = s.startSha ?? s.base;
+		if (!from) return undefined;
+		const ahead = await this.deps.exec("git", ["rev-list", "--count", `${from}..HEAD`], s.worktree);
+		if (ahead.error) return `git rev-list failed in ${s.worktree}: ${fail(ahead)}`;
+		if (!(Number(ahead.stdout.trim()) > 0)) return `no commits beyond ${s.startSha ? "the story's start" : s.base}`;
+		return undefined;
+	}
+
 	private async openStoryPr(id: string, draft: boolean): Promise<string[]> {
 		const state = this.host.epic() as EpicState;
 		const s = storyOf(state, id);
 		if (!s) return [];
 		if (!s.branch || !s.worktree || !s.base) return [`Story ${id} has no branch, so no PR was opened.`];
+		// Never push a dirty tree, and never open a PR with nothing in it.
+		const problem = await this.worktreeProblem(s);
+		if (problem && draft) return [`Story ${id}: no draft PR: ${problem}.`];
+		if (problem) {
+			return [`Story ${id}: not pushed: ${problem}. The story stays at ${s.stage}. Have the work committed (or the stray files removed) in ${s.worktree}, then ask the user to type /story ${id} retry.`];
+		}
 		let url: string;
 		try {
 			if (s.prUrl && s.draft) {
@@ -158,7 +186,7 @@ export class Effects {
 	}
 
 	/** A new worktree for the story. A single dependency's branch is its base, else the default branch, fetched first. */
-	async makeWorktree(id: string, s: StoryState, runId: string): Promise<{ branch: string; dir: string; base: string; note?: string }> {
+	async makeWorktree(id: string, s: StoryState, runId: string): Promise<{ branch: string; dir: string; base: string; start?: string; note?: string }> {
 		const state = this.host.epic() as EpicState;
 		const root = this.host.mainRoot();
 		let base: string;
@@ -185,7 +213,9 @@ export class Effects {
 			}
 		}
 		const made = this.deps.createWorktree(root, `${id} ${state.name}`, runId, startPoint);
-		return { ...made, base, note };
+		const head = await this.deps.exec("git", ["rev-parse", "HEAD"], made.dir);
+		const start = head.error ? undefined : head.stdout.trim() || undefined;
+		return { ...made, base, start, note };
 	}
 
 	/** Removes a worktree and its local branch that no run used. Returns what failed. */

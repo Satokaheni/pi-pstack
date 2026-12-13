@@ -61,6 +61,8 @@ export interface StoryState extends Track {
 	branch?: string;
 	worktree?: string;
 	base?: string;
+	/** The commit the story's worktree started at: its authors' work is the commits after it. */
+	startSha?: string;
 	issue?: number;
 	prUrl?: string;
 	draft?: boolean;
@@ -70,8 +72,9 @@ export interface StoryState extends Track {
 	/**
 	 * For a stuck story: the loop at its limit and the stage whose fail counted the last round.
 	 * `tests` marks a story stuck because no test command exists: retry runs the tests again.
+	 * `commit` marks an author that left its work uncommitted: retry runs that author again.
 	 */
-	stuckAt?: { loop: Loop; stage: StageKey; tests?: true };
+	stuckAt?: { loop: Loop; stage: StageKey; tests?: true; commit?: true };
 	/** Set when the first role is spawned for the story. */
 	started?: boolean;
 	/** The Code Writer's one send-back to the Test Writer has been used. */
@@ -518,6 +521,36 @@ export function recordExit(
 	if (rule.advance) return { state: draft, effects: rule.advance(draft, { config, story, data, now }) };
 	const id = story as string;
 	return { state: draft, effects: rule.tested ? startTests(draft, id) : passFrom(draft, config, id, stage) };
+}
+
+/** Author stages whose work must be committed before tests, review, proof or a push, and the loop a redo counts against. */
+export const COMMIT_LOOPS: Partial<Record<StageKey, Loop>> = { tests: "tests", code: "code", deslop: "code" };
+
+/**
+ * An author run ended with its work uncommitted, or with no commit beyond the story's start (`detail` says which).
+ * The same author runs again to commit it, which counts a round of its loop. At the limit the story is stuck, with no draft PR.
+ */
+export function recordUncommitted(state: EpicState, config: WorkflowConfig, stage: StageKey, story: string, runId: string, detail: string): Step {
+	const ignored = unknownRun(state, story, runId);
+	if (ignored) return ignored;
+	const loop = COMMIT_LOOPS[stage];
+	if (!loop) throw new Error(`${stage} is not an author stage that commits`);
+	const draft = finishRun(state, story, runId);
+	const stale = staleReason(draft, stage, story);
+	if (stale) return { state: draft, effects: [notify(`Ignored the ${label(stage, story)} result: ${stale}.`)] };
+	const s = draft.stories[story];
+	const round = (s.rounds[loop] ?? 0) + 1;
+	s.rounds[loop] = round;
+	const limit = limitOf(config, s, loop);
+	const what = `${roleName(config, stage)} left ${detail} in story ${story}`;
+	if (round < limit) {
+		return { state: draft, effects: [notify(`${what}. Round ${round} of ${limit}; spawn ${who(config, stage)} again with: commit your work: ${detail}.`)] };
+	}
+	s.stage = "stuck";
+	s.stuckAt = { loop, stage, commit: true };
+	s.stuckReason = `the ${loop} loop used ${round} of ${limit} rounds. ${what}.`;
+	const text = `Story ${story} is stuck: ${s.stuckReason} No draft PR opens from an uncommitted tree. Report it to the user, who can run /story ${story} retry [n], /story ${story} pass or /story ${story} drop.`;
+	return { state: draft, effects: [notify(text)] };
 }
 
 function evidence(f: Finding): string {

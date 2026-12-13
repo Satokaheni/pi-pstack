@@ -9,9 +9,11 @@ import { Effects, type OrchestratorDeps } from "./effects.ts";
 import {
 	approve,
 	checkSpawn,
+	COMMIT_LOOPS,
 	recordExit,
 	recordReview,
 	recordSpawn,
+	recordUncommitted,
 	replan,
 	setRisky,
 	startEpic,
@@ -338,7 +340,7 @@ export class Orchestrator {
 		if (extra) return [...notes, extra].join("\n");
 
 		const id = this.manager.reserveId();
-		let worktree: { branch: string; dir: string; base: string; note?: string } | undefined;
+		let worktree: { branch: string; dir: string; base: string; start?: string; note?: string } | undefined;
 		const s = story === undefined ? undefined : this.epic.stories[story];
 		if (story !== undefined && s?.worktree && s.branch) worktree = { branch: s.branch, dir: s.worktree, base: s.base ?? "" };
 		else if (story !== undefined && s) {
@@ -358,7 +360,10 @@ export class Orchestrator {
 		}
 
 		const state = recordSpawn(this.epic, stage, story, id);
-		if (story !== undefined && worktree) Object.assign(state.stories[story], { worktree: worktree.dir, branch: worktree.branch, base: worktree.base });
+		if (story !== undefined && worktree) {
+			Object.assign(state.stories[story], { worktree: worktree.dir, branch: worktree.branch, base: worktree.base });
+			if (worktree.start) state.stories[story].startSha = worktree.start;
+		}
 		const spawned = story === undefined ? undefined : state.stories[story];
 		const testCommand = spawned ? resolveTestCommand(config, spawned, spawned.worktree) : undefined;
 		if (stage === "proof" && story !== undefined) mkdirSync(join(epicDir(root, state.slug), "proof", story), { recursive: true });
@@ -443,7 +448,14 @@ export class Orchestrator {
 				step = recordExit(this.epic, this.config, stage, story, run.id, undefined, this.deps.now());
 			}
 		} else {
-			step = recordExit(this.epic, this.config, stage, story, run.id, result === undefined ? undefined : { stage, data: result }, this.deps.now());
+			// An author's work must be committed before its tests, review, proof or push.
+			const s = story === undefined ? undefined : this.epic.stories[story];
+			const unchecked = story === undefined || !s || !COMMIT_LOOPS[stage] || result === undefined || !Value.Check(schemaForStage(stage), result);
+			const problem = unchecked ? undefined : await this.effects.worktreeProblem(s);
+			step =
+				problem && story !== undefined
+					? recordUncommitted(this.epic, this.config, stage, story, run.id, problem)
+					: recordExit(this.epic, this.config, stage, story, run.id, result === undefined ? undefined : { stage, data: result }, this.deps.now());
 		}
 		// Recorded: the run no longer counts as live (until now a second interrogator of this role was refused).
 		this.roleRuns.delete(run.id);

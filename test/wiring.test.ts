@@ -252,3 +252,78 @@ test("a test command that would merge is refused, never run, and the story is st
 	assert.equal(saved.rounds.code, undefined);
 	assert.deepEqual(saved.stuckAt, { loop: "code", stage: "code", tests: true });
 });
+
+// ---- uncommitted author work (I3) ----
+
+/** An exec fake: git status and rev-list answer as given, everything else succeeds quietly. */
+const gitState = (status: string, ahead: string) => async (file: string, args: string[]) => {
+	if (args[0] === "status") return { stdout: status, stderr: "" };
+	if (args[0] === "rev-list") return { stdout: ahead, stderr: "" };
+	return { stdout: "", stderr: "" };
+};
+
+test("a Code Writer that left changes uncommitted is sent back with the files, and its tests do not run", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
+	const { start, tool, manager, calls, nextMessage } = setup(ALL_MODELS, undefined, { deps: { exec: gitState(" M src/a.ts\n?? harness/fake.ts\n", "1\n") } });
+	await start();
+	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
+	const message = nextMessage();
+	manager.finish("a1", {});
+	const text = await message;
+	assert.deepEqual(calls.commands, []);
+	assert.match(text, /commit your work: uncommitted changes in src\/a\.ts, harness\/fake\.ts/);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "code");
+	assert.equal(saved.rounds.code, 1);
+});
+
+test("a Test Writer whose branch has no commits beyond its start is sent back", async () => {
+	const state = saveSmall({ stage: "tests", worktree: dirs.wt, branch: "pstack/s1", base: "main", startSha: "abc123", started: true });
+	const seen: string[] = [];
+	const exec = async (file: string, args: string[]) => {
+		seen.push(`${file} ${args.join(" ")}`);
+		return gitState("", "0\n")(file, args);
+	};
+	const { start, tool, manager, nextMessage } = setup(ALL_MODELS, undefined, { deps: { exec } });
+	await start();
+	await tool("task", { role: "test-writer", story: "s1", description: "tests", prompt: "p" });
+	const message = nextMessage();
+	manager.finish("a1", { command: "npm test" });
+	assert.match(await message, /no commits beyond the story's start/);
+	assert.ok(seen.includes("git rev-list --count abc123..HEAD"));
+	assert.equal(readState(state.slug).stories.s1.stage, "tests");
+});
+
+test("the worktree's start commit is recorded when the story's worktree is made", async () => {
+	const state = saveSmall({ stage: "code" });
+	const answers: Record<string, string> = { "rev-parse HEAD": "f00d\n", "rev-parse --abbrev-ref HEAD": "main\n" };
+	const exec = async (_file: string, args: string[]) => ({ stdout: answers[args.join(" ")] ?? "", stderr: "" });
+	const { start, tool } = setup(ALL_MODELS, undefined, { deps: { exec } });
+	await start();
+	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
+	assert.equal(readState(state.slug).stories.s1.startSha, "f00d");
+});
+
+test("a dirty worktree is never pushed: the story stays at pr", async () => {
+	const state = saveSmall({ stage: "pr", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const { start, calls, nextMessage } = setup(ALL_MODELS, undefined, { deps: { exec: gitState("?? proof.log\n", "2\n") } });
+	const message = nextMessage();
+	await start();
+	const text = await message;
+	assert.equal(calls.prs.length, 0);
+	assert.match(text, /not pushed: uncommitted changes in proof\.log/);
+	assert.equal(readState(state.slug).stories.s1.stage, "pr");
+});
+
+test("a stuck story with no commits opens no draft PR", async () => {
+	const state = saveSmall({ stage: "code-review", rounds: { code: 2 }, worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
+	const { start, tool, manager, calls, nextMessage } = setup(ALL_MODELS, { code: 1, output: "1 failing", timedOut: false }, { deps: { exec: gitState("", "0\n") } });
+	await start();
+	await tool("task", { role: "code-reviewer", story: "s1", description: "review", prompt: "p" });
+	const message = nextMessage();
+	manager.finish("a1", { verdict: "fail", findings: [{ title: "broken", severity: "blocker", proven: true, command: "npm test" }] });
+	const text = await message;
+	assert.equal(readState(state.slug).stories.s1.stage, "stuck");
+	assert.equal(calls.prs.length, 0);
+	assert.match(text, /no draft PR: no commits beyond main/);
+});

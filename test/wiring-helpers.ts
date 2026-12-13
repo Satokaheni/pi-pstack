@@ -189,7 +189,8 @@ export function setup(models = ALL_MODELS, testResult: CommandResult = { code: 0
 		},
 		exec: async (file, args, cwd) => {
 			calls.exec.push({ file, args, cwd });
-			return { stdout: "", stderr: "" };
+			// A clean worktree with one commit beyond its base.
+			return { stdout: args[0] === "rev-list" ? "1\n" : "", stderr: "" };
 		},
 		createWorktree: () => ({ branch: "pstack/s1-a1", dir: dirs.wt }),
 		fetchPrState: async () => undefined,

@@ -9,6 +9,7 @@ import {
 	recordReview,
 	recordSpawn,
 	recordTests,
+	recordUncommitted,
 	replan,
 	setRisky,
 	startEpic,
@@ -528,4 +529,66 @@ test("replan goes back to spec or split from approval", () => {
 	const respec = replan({ ...atApproval, rounds: { spec: 2 }, extraRounds: { spec: 1 } }, "spec");
 	assert.deepEqual([respec.rounds, respec.extraRounds], [{}, {}]);
 	assert.throws(() => replan(startEpic("Add a flag", "small", NOW), "spec"), /epic/);
+});
+
+// ---- uncommitted author work (I3) ----
+
+/** Records an author run that left `detail` behind, at the story's current stage. */
+function uncommitted(state: EpicState, id: string, detail = "uncommitted changes in src/a.ts"): Step {
+	const stage = state.stories[id].stage as StageKey;
+	const runId = `r${++runs}`;
+	return recordUncommitted(recordSpawn(state, stage, id, runId), cfg, stage, id, runId, detail);
+}
+
+test("an author that left its work uncommitted runs again, and a round of its loop is used", () => {
+	let state = passUntil(running([{ id: "a" }]), "a", "code").state;
+	const out = uncommitted(state, "a");
+	state = out.state;
+	assert.equal(state.stories.a.stage, "code");
+	assert.deepEqual(state.stories.a.running, []);
+	assert.equal(state.stories.a.rounds.code, 1);
+	assert.ok(!types(out.effects).includes("run-tests"), "no test run on an uncommitted tree");
+	assert.match(notices(out.effects).join("\n"), /commit your work: uncommitted changes in src\/a\.ts/);
+	assert.match(notices(out.effects).join("\n"), /code-writer \(code\)/);
+});
+
+test("the test writer's uncommitted work counts a tests round, the deslopper's a code round at deslop", () => {
+	const tests = uncommitted(passUntil(running([{ id: "a" }]), "a", "tests").state, "a", "no commits beyond main");
+	assert.equal(tests.state.stories.a.stage, "tests");
+	assert.equal(tests.state.stories.a.rounds.tests, 1);
+	const deslop = uncommitted(passUntil(running([{ id: "a" }]), "a", "deslop").state, "a");
+	assert.equal(deslop.state.stories.a.stage, "deslop");
+	assert.equal(deslop.state.stories.a.rounds.code, 1);
+});
+
+test("at the limit the story is stuck with no draft PR, and retry gives the same author another round", () => {
+	let state = passUntil(running([{ id: "a" }]), "a", "deslop").state;
+	state.stories.a.rounds.code = cfg.maxRounds.code - 1;
+	const out = uncommitted(state, "a");
+	state = out.state;
+	assert.equal(state.stories.a.stage, "stuck");
+	assert.deepEqual(state.stories.a.stuckAt, { loop: "code", stage: "deslop", commit: true });
+	assert.ok(!types(out.effects).includes("open-pr"), "never push a dirty tree");
+	assert.match(state.stories.a.stuckReason ?? "", /uncommitted changes in src\/a\.ts/);
+	const retried = storyCommand(state, cfg, "a", "retry");
+	assert.equal(retried.state.stories.a.stage, "deslop");
+	assert.equal(retried.state.stories.a.extraRounds.code, 1);
+	const passedOn = storyCommand(state, cfg, "a", "pass");
+	assert.equal(passedOn.state.stories.a.stage, "deslop");
+	assert.ok(types(passedOn.effects).includes("run-tests"), "passed work still gets its test run");
+	const testsStuck = passUntil(running([{ id: "b" }]), "b", "tests").state;
+	testsStuck.stories.b.rounds.tests = cfg.maxRounds.tests - 1;
+	const stuckTests = uncommitted(testsStuck, "b").state;
+	assert.equal(storyCommand(stuckTests, cfg, "b", "retry").state.stories.b.stage, "tests");
+	assert.equal(storyCommand(stuckTests, cfg, "b", "pass").state.stories.b.stage, "tests-review");
+});
+
+test("an uncommitted result for a story that moved on is ignored", () => {
+	const state = passUntil(running([{ id: "a" }]), "a", "code").state;
+	const runId = `r${++runs}`;
+	const spawned = recordSpawn(state, "code", "a", runId);
+	spawned.stories.a.stage = "dropped";
+	const out = recordUncommitted(spawned, cfg, "code", "a", runId, "uncommitted changes in x");
+	assert.equal(out.state.stories.a.stage, "dropped");
+	assert.equal(out.state.stories.a.rounds.code, undefined);
 });
