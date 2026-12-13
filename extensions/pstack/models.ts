@@ -81,10 +81,16 @@ export function resolveModel(spec: string | undefined, ctx: ModelContext): Model
 
 /**
  * A role's model, with no fallback: the exact `provider/id` from the role file, run with the role's thinking.
- * PSTACK_SUBAGENT_MODEL, when set, replaces it as it replaces every model.
+ * PSTACK_SUBAGENT_MODEL, when set, replaces the model; the role keeps its thinking unless the pin names one.
+ * A pinned model Pi cannot run fails as loudly as a missing role model.
  */
 export function resolveRoleModel(role: Role, ctx: ModelContext): ModelChoice {
-	if (process.env.PSTACK_SUBAGENT_MODEL?.trim()) return resolveModel(undefined, ctx);
+	const pin = process.env.PSTACK_SUBAGENT_MODEL?.trim();
+	if (pin) {
+		const pinned = resolveModel(pin, ctx);
+		if (pinned.note || !pinned.model) throw new Error(`PSTACK_SUBAGENT_MODEL pins ${pin}, which Pi cannot run, so role ${role.name} cannot start. Fix the pin or unset it.`);
+		return { model: pinned.model, thinking: pinned.thinking ?? role.thinking };
+	}
 	const found = ctx.modelRegistry.getAvailable().some((model) => `${model.provider}/${model.id}` === role.model);
 	if (!found) {
 		throw new Error(`Role ${role.name} needs model ${role.model}, which Pi cannot run. Add the provider or change the role file ${role.source}.`);

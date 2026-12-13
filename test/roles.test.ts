@@ -82,3 +82,12 @@ test("rejects non-list skills", () => {
 		(err) => err instanceof RoleError && err.message.includes("bad.md") && err.message.includes("skills"),
 	);
 });
+
+test("one pair of matching quotes around a frontmatter value is dropped", () => {
+	const role = parseRole(`---\nname: "code-writer"\ndescription: 'Writes code'\nmodel: "anthropic/claude-haiku-4-5"\nthinking: off\nreadonly: false\nkind: author\n---\nbody`, "q.md");
+	assert.ok(role);
+	assert.equal(role.name, "code-writer");
+	assert.equal(role.description, "Writes code");
+	assert.equal(role.model, "anthropic/claude-haiku-4-5");
+	assert.equal(parseRole(`---\nname: x\ndescription: "it's \\"fine\\"'\nmodel: a/b\nthinking: off\nreadonly: false\nkind: author\n---\n`, "m.md")?.description, `"it's \\"fine\\"'`);
+});

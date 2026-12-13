@@ -16,7 +16,9 @@ function parseValue(raw: string): FrontmatterValue {
 			.map((item) => item.trim())
 			.filter(Boolean);
 	}
-	return value;
+	// One pair of matching quotes around the value is dropped.
+	const quoted = /^(["'])([\s\S]*)\1$/.exec(value);
+	return quoted ? quoted[2] : value;
 }
 
 export function parseFrontmatter(text: string): Frontmatter {
