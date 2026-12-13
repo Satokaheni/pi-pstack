@@ -592,3 +592,30 @@ test("an uncommitted result for a story that moved on is ignored", () => {
 	assert.equal(out.state.stories.a.stage, "dropped");
 	assert.equal(out.state.stories.a.rounds.code, undefined);
 });
+
+// ---- runtime proof is checked, not trusted (I4) ----
+
+test("a proof that says ok with no steps, or with another method than the plan's, is a failed proof", () => {
+	for (const [data, why] of [
+		[{ ...proofOk, steps: [] }, /ran no steps/],
+		[{ ...proofOk, method: "sandbox" }, /method sandbox, but the plan says local/],
+	] as const) {
+		const at = passUntil(running([{ id: "a" }]), "a", "proof").state;
+		const out = exit(at, "proof", "a", data);
+		assert.equal(out.state.stories.a.stage, "code", JSON.stringify(data));
+		assert.equal(out.state.stories.a.fixFor, "proof");
+		assert.equal(out.state.stories.a.rounds.proof, 1);
+		assert.equal(out.state.stories.a.proof, undefined);
+		assert.match(notices(out.effects).join("\n"), why);
+	}
+});
+
+test("a none plan without a reason does not skip the proof", () => {
+	let state = passUntil(running([{ id: "a" }]), "a", "code-review").state;
+	state.stories.a.plan = { ...localPlan, proofMethod: "none", proofDetail: "  " };
+	state = pass(state, "a").state;
+	assert.equal(state.stories.a.stage, "proof");
+	const out = exit(state, "proof", "a", proofOk);
+	assert.equal(out.state.stories.a.stage, "code");
+	assert.match(notices(out.effects).join("\n"), /the plan says none/);
+});

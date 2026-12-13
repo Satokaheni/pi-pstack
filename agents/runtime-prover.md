@@ -28,7 +28,7 @@ Use the credentials the CLI already has. **Never read, print or pass secrets**: 
 
 ## Pass or fail
 
-`ok` is true only when the stack started and the behavior matched the acceptance criteria. A stack that will not start, or behavior that does not match, is `ok: false`. Say exactly what failed, so the Code Writer can fix it.
+`ok` is true only when the stack started and the behavior matched the acceptance criteria. pstack counts `ok` only with at least one step and the plan's method; anything else is a failed proof. A stack that will not start, or behavior that does not match, is `ok: false`. Say exactly what failed, so the Code Writer can fix it.
 
 ## Rules
 

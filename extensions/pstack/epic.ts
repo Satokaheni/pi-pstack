@@ -185,7 +185,8 @@ const STAGES: Record<StageKey, StageRule> = {
 		gated: true,
 		fail: { loop: "proof", author: "code", fixFor: "proof" },
 		next: "deslop",
-		skip: (_state, s) => !s.plan || s.plan.proofMethod === "none",
+		// A tiny story has no plan. A none plan skips the proof only with its reason.
+		skip: (_state, s) => !s.plan || (s.plan.proofMethod === "none" && s.plan.proofDetail.trim() !== ""),
 		advance: applyProof,
 	},
 	deslop: { gated: true, fail: { loop: "code", author: "code" }, next: "thermo", tested: true, skip: tiny },
@@ -702,14 +703,24 @@ function applyCode(draft: EpicState, ctx: AdvanceContext): Effect[] {
 	return failRound(draft, ctx.config, id, "tests-review", `Story ${id} goes back to the tests: the Code Writer says a test is wrong: ${testWrong}.`);
 }
 
+/** Why an `ok` proof does not count: it ran nothing, or not the plan's method. */
+function proofGap(proof: ProofResult, plan: PlanResult | undefined): string | undefined {
+	if (proof.steps.length === 0) return "it says ok but ran no steps";
+	const planned = plan?.proofMethod ?? "no method";
+	if (proof.method !== planned) return `it ran method ${proof.method}, but the plan says ${planned}`;
+	return undefined;
+}
+
 function applyProof(draft: EpicState, ctx: AdvanceContext): Effect[] {
 	const id = ctx.story as string;
 	const proof = ctx.data as ProofResult;
-	if (proof.ok) {
+	const gap = proof.ok ? proofGap(proof, draft.stories[id].plan) : undefined;
+	if (proof.ok && !gap) {
 		draft.stories[id].proof = proof;
 		return passFrom(draft, ctx.config, id, "proof");
 	}
-	return failRound(draft, ctx.config, id, "proof", `The runtime proof for story ${id} failed: ${proof.behavior}.`);
+	const why = gap ? `it does not count: ${gap}` : `failed: ${proof.behavior}`;
+	return failRound(draft, ctx.config, id, "proof", `The runtime proof for story ${id} ${why}.`);
 }
 
 function applySplit(draft: EpicState, result: StoriesResult): Effect[] {
