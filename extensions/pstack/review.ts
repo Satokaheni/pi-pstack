@@ -1,3 +1,4 @@
+import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { Finding, ReviewResult } from "./results.ts";
 import type { StageKey } from "./workflow.ts";
 
@@ -12,11 +13,15 @@ export interface NormalizedReview {
 	downgraded: string[];
 }
 
-async function isProven(finding: Finding, stage: StageKey, cwd: string, rerun: Rerun): Promise<boolean> {
+/** True when the finding is proven; otherwise false, or why its command was refused. */
+async function isProven(finding: Finding, stage: StageKey, cwd: string, rerun: Rerun): Promise<boolean | string> {
 	if (!finding.proven) return false;
 	if (RERUN_STAGES.has(stage)) {
 		const command = finding.command?.trim();
 		if (!command) return false;
+		// The command is the reviewer's text: the remote guard applies as it does to the reviewer's own bash.
+		const refused = isForbiddenRemote(command);
+		if (refused) return `command refused: ${refused}`;
 		const run = await rerun(command, cwd);
 		if (run.timedOut) return false;
 		return run.code !== 0 || (!!finding.excerpt && run.output.includes(finding.excerpt));
@@ -36,11 +41,14 @@ export async function normalizeReview(
 	for (const finding of result.findings) {
 		if (finding.severity !== "blocker") {
 			notes.push(finding);
-		} else if (await isProven(finding, stage, cwd, rerun)) {
-			blockers.push(finding);
 		} else {
+			const proven = await isProven(finding, stage, cwd, rerun);
+			if (proven === true) {
+				blockers.push(finding);
+				continue;
+			}
 			notes.push(finding);
-			downgraded.push(finding.title);
+			downgraded.push(typeof proven === "string" ? `${finding.title} (${proven})` : finding.title);
 		}
 	}
 	return { verdict: blockers.length > 0 ? "fail" : "pass", blockers, notes, downgraded };

@@ -604,8 +604,11 @@ export function storyTestCommand(story: StoryState, config: WorkflowConfig): str
 	return config.testCommand !== "detect" ? config.testCommand : story.testCommand;
 }
 
-/** Records the extension's test run for a story at code or deslop. A fail counts a Code Writer round. */
-export function recordTests(state: EpicState, config: WorkflowConfig, id: string, passed: boolean, output: string): Step {
+/**
+ * Records the extension's test run for a story at code or deslop. A fail counts a Code Writer round.
+ * `refused` says why the test command was not run (the remote guard): the story is stuck, as with no test command.
+ */
+export function recordTests(state: EpicState, config: WorkflowConfig, id: string, passed: boolean, output: string, refused?: string): Step {
 	const draft = structuredClone(state);
 	const s = storyOf(draft, id);
 	if (!s?.testsPending) {
@@ -616,11 +619,11 @@ export function recordTests(state: EpicState, config: WorkflowConfig, id: string
 	if (!isStageKey(at) || !STAGES[at].tested) {
 		return { state: draft, effects: [notify(`Ignored a test result for story ${id}: it is at ${at} now.`)] };
 	}
-	if (passed) return { state: draft, effects: passFrom(draft, config, id, at) };
-	if (!storyTestCommand(s, config)) {
+	if (passed && !refused) return { state: draft, effects: passFrom(draft, config, id, at) };
+	if (refused || !storyTestCommand(s, config)) {
 		s.stage = "stuck";
 		s.stuckAt = { loop: "code", stage: at, tests: true };
-		s.stuckReason = `no test command: set testCommand in workflow.json, then /story ${id} retry`;
+		s.stuckReason = `${refused ?? "no test command"}: set testCommand in workflow.json, then /story ${id} retry`;
 		const text = `Story ${id} is stuck: ${s.stuckReason}. Its tests could not run, and no round was used. Report it to the user.`;
 		return { state: draft, effects: [notify(text)] };
 	}

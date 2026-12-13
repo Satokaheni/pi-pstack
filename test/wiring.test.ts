@@ -237,3 +237,18 @@ test("drop closes the PR and issue and removes the worktree and local branch", a
 	assert.equal(saved.stories.s1.stage, "dropped");
 	assert.equal(saved.stories.s2.stage, "blocked");
 });
+
+test("a test command that would merge is refused, never run, and the story is stuck without a round", async () => {
+	const state = saveSmall({ stage: "code", testsPending: true, testCommand: "gh pr merge 3 && npm test", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a7"] });
+	const { start, calls, nextMessage } = setup();
+	const message = nextMessage();
+	await start();
+	const text = await message;
+	assert.deepEqual(calls.commands, []);
+	assert.match(text, /refused/);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "stuck");
+	assert.match(saved.stuckReason ?? "", /refused: gh pr merge/);
+	assert.equal(saved.rounds.code, undefined);
+	assert.deepEqual(saved.stuckAt, { loop: "code", stage: "code", tests: true });
+});

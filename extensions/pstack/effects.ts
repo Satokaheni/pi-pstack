@@ -6,6 +6,7 @@ import { lineDiff, proofSummary, resolveTestCommand, reviewSummary } from "./bri
 import { recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
 import { appendLessons } from "./lessons.ts";
 import { prBody, type CommandResult, type OpenPrOptions, type ToolOutput } from "./mechanics.ts";
+import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult } from "./results.ts";
 import type { Role } from "./roles.ts";
@@ -101,7 +102,12 @@ export class Effects {
 		}
 		let step: Step;
 		let lead: string;
-		if (!command || !s.worktree) {
+		// The Test Writer's command, or a detected one, is model-written text: the remote guard applies to it.
+		const refused = command ? isForbiddenRemote(command) : undefined;
+		if (refused) {
+			lead = `Story ${id}: refused to run the test command \`${command}\`: ${refused}.`;
+			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, false, "", `the test command was refused: ${refused}`);
+		} else if (!command || !s.worktree) {
 			lead = s.worktree ? `Story ${id}: no test command could be found in ${s.worktree}.` : `Story ${id} has no worktree, so its tests cannot run.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, false, "no test command");
 		} else {

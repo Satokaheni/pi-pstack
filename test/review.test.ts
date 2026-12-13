@@ -88,3 +88,12 @@ test("notes pass through to notes", async () => {
 	assert.equal(r.notes.length, 1);
 	assert.deepEqual(r.downgraded, []);
 });
+
+test("a finding command that would merge or delete a remote branch is refused, never run, and becomes a note", async () => {
+	const finding = blocker({ title: "branch survives", command: "git push origin --delete pstack/s1-a3 ; test -n x" });
+	const r = await normalizeReview(result(finding), "interrogate", "/tmp", neverRerun);
+	assert.equal(r.verdict, "pass");
+	assert.equal(r.notes.length, 1);
+	assert.equal(r.downgraded.length, 1);
+	assert.match(r.downgraded[0], /branch survives \(command refused: git push --delete\)/);
+});
