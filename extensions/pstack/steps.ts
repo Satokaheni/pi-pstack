@@ -147,6 +147,7 @@ function listProblems(list: Step[], name: "project" | "story"): string[] {
 		if (AGENTLESS_KINDS.has(kind)) {
 			if (step.agent !== undefined) say(`a ${kind} step has no agent`);
 		} else if (agents.length === 0) say(`a ${kind} step needs an agent`);
+		if (agents.some((agent) => agent.trim() === "")) say("an agent name must not be empty");
 		if (Array.isArray(step.agent) && kind !== "review") say("only a review step can name a list of agents");
 
 		if (step.onFail === undefined) {
@@ -172,6 +173,8 @@ function listProblems(list: Step[], name: "project" | "story"): string[] {
 		if (!FAILING_KINDS.has(kind) && step.afterFix !== undefined) say("afterFix is only for review, check and proof steps");
 		if (step.rounds !== undefined && step.rounds < 1) say("rounds must be at least 1");
 		if (step.sizes?.length === 0) say("sizes must not be empty: leave it out to run for every size");
+		if (kind === "pr" && step.sizes !== undefined) say("sizes is not allowed on the pr step: every size opens a PR");
+		if (step.when !== undefined && (name === "project" || kind === "plan" || kind === "pr")) say(`when is not allowed on a ${name === "project" ? "project" : kind} step`);
 	});
 	return problems;
 }
@@ -203,13 +206,21 @@ export function workflowProblems(steps: Steps): string[] {
 		}
 	}
 
-	// Rule 3: proof before cleanup.
-	const proofAt = steps.story.findIndex((s) => s.kind === "proof");
-	steps.story.forEach((s, index) => {
-		if (s.kind === "write" && s.purpose === "cleanup" && (proofAt < 0 || index < proofAt)) {
-			problems.push(`${s.id}: proof before cleanup (rule 3): a cleanup step must come after the proof step`);
+	// Rule 3: proof before cleanup, for every size and for risky stories and the rest.
+	const early = new Map<string, Set<string>>();
+	for (const size of ["small", "epic"] as const) {
+		for (const risky of [false, true]) {
+			let proven = false;
+			for (const s of steps.story) {
+				if (!appliesTo(s, size, risky)) continue;
+				if (s.kind === "proof") proven = true;
+				if (s.kind === "write" && s.purpose === "cleanup" && !proven) early.set(s.id, (early.get(s.id) ?? new Set()).add(size));
+			}
 		}
-	});
+	}
+	for (const [id, sizes] of early) {
+		problems.push(`${id}: proof before cleanup (rule 3): for size ${[...sizes].join(" and ")}, a cleanup step must come after a proof step that runs`);
+	}
 
 	// Rule 5: approval before code.
 	const approvals = steps.project.filter((s) => s.kind === "approval");

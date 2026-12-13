@@ -290,3 +290,39 @@ test("refuses more than one split, issues or curate step", () => {
 test("refuses a curate step that isn't last", () => {
 	refused(changed(move("project", "curator", "issues")), "curator", "last");
 });
+
+test("refuses when on project, plan and pr steps", () => {
+	refused(changed(patch("project", "approval", { when: "risky" })), "approval", "when");
+	refused(changed(patch("project", "spec-review", { when: "risky" })), "spec-review", "when");
+	refused(changed(patch("story", "impl", { when: "risky" })), "impl", "when");
+	refused(changed(patch("story", "pr", { when: "risky" })), "pr", "when");
+	assert.deepEqual(workflowProblems(changed(patch("story", "thermo", { when: "risky" }))), []);
+});
+
+test("refuses sizes on the pr step", () => {
+	refused(changed(patch("story", "pr", { sizes: ["tiny", "small"] })), "pr", "sizes");
+	refused(changed(patch("story", "pr", { sizes: ["tiny", "small", "epic"] })), "pr", "sizes");
+});
+
+test("rule 3: refuses cleanup before any proof that applies to the size or story", () => {
+	const story = (...middle: Step[]): Steps => ({
+		project: SMALL.project,
+		story: [
+			{ id: "plan", kind: "plan", agent: "planner" },
+			{ id: "code", kind: "write", agent: "coder" },
+			...middle,
+			{ id: "pr", kind: "pr" },
+		],
+	});
+	const proof = (id: string, fields: Partial<Step> = {}): Step => ({ id, kind: "proof", agent: "runtime-prover", onFail: "code", ...fields });
+	const cleanup = (fields: Partial<Step> = {}): Step => ({ id: "tidy", kind: "write", agent: "deslopper", purpose: "cleanup", ...fields });
+	assert.deepEqual(workflowProblems(story(proof("proof"), cleanup())), []);
+	refused(story(proof("risky-proof", { when: "risky" }), cleanup(), proof("proof")), "tidy", "cleanup");
+	refused(story(proof("epic-proof", { sizes: ["epic"] }), cleanup(), proof("small-proof", { sizes: ["small"] })), "tidy", "cleanup");
+	refused(story(cleanup({ when: "risky" }), proof("proof")), "tidy", "cleanup");
+});
+
+test("refuses an empty agent name", () => {
+	refused(changed(patch("story", "code", { agent: "" })), "code", "agent");
+	refused(changed(patch("story", "interrogate", { agent: ["interrogator-a", ""] })), "interrogate", "agent");
+});
