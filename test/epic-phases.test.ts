@@ -164,7 +164,10 @@ test("tiny starts pre-approved at code", () => {
 	assert.equal(small.phase, "awaiting-approval");
 	assert.equal(small.approved, false);
 	assert.equal(small.stories.s1.stage, "impl");
-	assert.equal(checkSpawn(small, cfg, "impl", "s1", false).ok, false);
+	// A small epic's approval report is the story and its plan, so the planner and its reviewer run before approval.
+	assert.deepEqual(checkSpawn(small, cfg, "impl", "s1", false), { ok: true });
+	assert.equal(recordSpawn(small, "impl", "s1", "r2").phase, "awaiting-approval");
+	assert.equal(checkSpawn({ ...small, stories: { s1: { ...small.stories.s1, stage: "tests" } } }, cfg, "tests", "s1", false).ok, false);
 	assert.equal(approve(small, cfg).phase, "running");
 });
 

@@ -54,7 +54,7 @@ export const ProofResultSchema = Type.Object({
 export type ProofResult = Static<typeof ProofResultSchema>;
 
 export const StorySpecSchema = Type.Object({
-	id: Type.String(),
+	id: Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }),
 	title: Type.String(),
 	acceptance: Type.Array(Type.String()),
 	dependsOn: Type.Array(Type.String()),

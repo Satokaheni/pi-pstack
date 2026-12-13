@@ -68,7 +68,7 @@ function lastPrUrl(text: string): string | undefined {
 	return text.match(PR_URL)?.at(-1);
 }
 
-function slugify(text: string): string {
+export function slugify(text: string): string {
 	return (
 		text
 			.toLowerCase()
