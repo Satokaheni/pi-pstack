@@ -24,7 +24,9 @@ async function isProven(finding: Finding, stage: StageKey, cwd: string, rerun: R
 		if (refused) return `command refused: ${refused}`;
 		const run = await rerun(command, cwd);
 		if (run.timedOut) return false;
-		return run.code !== 0 || (!!finding.excerpt && run.output.includes(finding.excerpt));
+		// A quoted excerpt must show up. Without one, a failing exit proves it, but not a command that could not start (126, 127, a spawn error or a kill).
+		if (finding.excerpt) return run.output.includes(finding.excerpt);
+		return run.code !== null && run.code !== 0 && run.code !== 126 && run.code !== 127;
 	}
 	return !!finding.location?.trim() && !!finding.change?.trim();
 }

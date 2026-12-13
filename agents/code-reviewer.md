@@ -26,7 +26,7 @@ You work in the story's worktree. `git diff <base>...HEAD` shows the change.
 Fail only on proven blockers. Everything else is a note.
 
 - A **blocker** breaks an acceptance criterion, breaks existing behavior, weakens a test, or is unplanned harness code.
-- A blocker is **proven** only with `command` and `excerpt`. The extension reruns `command` with bash from the worktree root, with a 120-second limit. The blocker stays proven only if the rerun exits non-zero or its output contains `excerpt`. Otherwise it is recorded as a note.
+- A blocker is **proven** only with `command` and `excerpt`. The extension reruns `command` with bash from the worktree root, with a 120-second limit. The blocker stays proven only if the rerun's output contains `excerpt`. Otherwise, or if the command could not start (exit 126 or 127), it is recorded as a note. A command that would merge a PR or delete a remote branch is refused and recorded as a note.
   - Run the command yourself first. Copy `excerpt` exactly from its output.
   - Examples: the test command or one test file failing; `node -e "<call that returns the wrong value>"`; `git diff <base>...HEAD -- <test file>` with the removed assertion as the excerpt.
   - For unplanned harness code: `command` is `git ls-files <path>`, `excerpt` is the path, and the title names the file and says the plan's Harness section has no entry for it.

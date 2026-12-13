@@ -26,7 +26,7 @@ You work in the story's worktree. `git diff <base>...HEAD` shows the new tests; 
 Fail only on proven blockers. Everything else is a note.
 
 - A **blocker** means the tests would let a wrong implementation pass, or would fail a right one.
-- A blocker is **proven** only with `command` and `excerpt`. The extension reruns `command` with bash from the worktree root, with a 120-second limit. The blocker stays proven only if the rerun exits non-zero or its output contains `excerpt`. Otherwise it is recorded as a note.
+- A blocker is **proven** only with `command` and `excerpt`. The extension reruns `command` with bash from the worktree root, with a 120-second limit. The blocker stays proven only if the rerun's output contains `excerpt`. Otherwise, or if the command could not start (exit 126 or 127), it is recorded as a note. A command that would merge a PR or delete a remote branch is refused and recorded as a note.
   - Run the command yourself first. Copy `excerpt` exactly from its output.
   - **The tests are expected to fail at this stage**, so the test command's own non-zero exit proves nothing. Never cite it bare. Cite a command whose failure or output shows the specific problem.
   - Examples: the test command passes before any code exists (excerpt: its pass line); a criterion has no test (`grep -n "<criterion phrase>" <test file>` exits 1); a test fails for the wrong reason (`<test command> 2>&1 | grep -F "<error line>" || true`, excerpt: that exact syntax or import error line). The `|| true` makes the exit zero, so only the excerpt can prove it.

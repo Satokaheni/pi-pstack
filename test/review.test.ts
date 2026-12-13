@@ -97,3 +97,18 @@ test("a finding command that would merge or delete a remote branch is refused, n
 	assert.equal(r.downgraded.length, 1);
 	assert.match(r.downgraded[0], /branch survives \(command refused: git push --delete\)/);
 });
+
+test("a rerun proves a blocker only by failing the way the reviewer quoted, and not by a missing command or a kill", async () => {
+	const cases: [Partial<Finding>, { code: number | null; output: string }, boolean][] = [
+		[{ excerpt: "1 failing" }, { code: 1, output: "1 failing" }, true],
+		[{ excerpt: "1 failing" }, { code: 1, output: "SyntaxError somewhere else" }, false],
+		[{}, { code: 127, output: "bash: npm-run: command not found" }, false],
+		[{}, { code: 126, output: "permission denied" }, false],
+		[{}, { code: null, output: "spawn error" }, false],
+		[{}, { code: 2, output: "2 failing" }, true],
+	];
+	for (const [over, run, proven] of cases) {
+		const r = await normalizeReview(result(blocker({ command: "npm test", ...over })), "code-review", "/tmp", async () => ({ ...run, timedOut: false }));
+		assert.equal(r.verdict, proven ? "fail" : "pass", JSON.stringify([over, run]));
+	}
+});

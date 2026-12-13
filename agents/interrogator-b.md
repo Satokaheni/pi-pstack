@@ -26,7 +26,7 @@ Aim at what made the story risky: races and ordering, missing auth checks, injec
 Fail only on proven blockers. Everything else is a note.
 
 - A **blocker** is a run that shows the change breaking its intent or its acceptance criteria.
-- A blocker is **proven** only with `command` and `excerpt`. The extension reruns `command` with bash from the worktree root, with a 120-second limit. The blocker stays proven only if the rerun exits non-zero or its output contains `excerpt`. Otherwise it is recorded as a note.
+- A blocker is **proven** only with `command` and `excerpt`. The extension reruns `command` with bash from the worktree root, with a 120-second limit. The blocker stays proven only if the rerun's output contains `excerpt`. Otherwise, or if the command could not start (exit 126 or 127), it is recorded as a note. A command that would merge a PR or delete a remote branch is refused and recorded as a note.
   - Run the command yourself first. Copy `excerpt` exactly from its output.
   - Write no files in the worktree. Put repro scripts in the system temp folder and call them by absolute path, so the rerun finds them.
   - The command must be safe to run again: no production, no real payments, no destructive commands.
