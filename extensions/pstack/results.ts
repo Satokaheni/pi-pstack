@@ -1,0 +1,130 @@
+import { Type, type Static, type TSchema } from "typebox";
+import type { StageKey, WorkflowConfig } from "./workflow.ts";
+
+export const FindingSchema = Type.Object({
+	title: Type.String(),
+	severity: Type.Union([Type.Literal("blocker"), Type.Literal("note")]),
+	proven: Type.Boolean(),
+	command: Type.Optional(Type.String()),
+	excerpt: Type.Optional(Type.String()),
+	location: Type.Optional(Type.String()),
+	change: Type.Optional(Type.String()),
+});
+export type Finding = Static<typeof FindingSchema>;
+
+export const ReviewResultSchema = Type.Object({
+	verdict: Type.Union([Type.Literal("pass"), Type.Literal("fail")]),
+	findings: Type.Array(FindingSchema),
+});
+export type ReviewResult = Static<typeof ReviewResultSchema>;
+
+export const HarnessCaseSchema = Type.Object({
+	what: Type.String(),
+	simulates: Type.String(),
+	evidence: Type.String(),
+	whyNotNone: Type.String(),
+	size: Type.String(),
+	location: Type.String(),
+});
+export type HarnessCase = Static<typeof HarnessCaseSchema>;
+
+export const PlanResultSchema = Type.Object({
+	summary: Type.String(),
+	proofMethod: Type.Union([Type.Literal("local"), Type.Literal("sandbox"), Type.Literal("none")]),
+	proofDetail: Type.String(),
+	sandboxTarget: Type.Optional(Type.String()),
+	ports: Type.Array(Type.Number()),
+	harness: Type.Optional(HarnessCaseSchema),
+});
+export type PlanResult = Static<typeof PlanResultSchema>;
+
+export const TestsResultSchema = Type.Object({ command: Type.String() });
+export type TestsResult = Static<typeof TestsResultSchema>;
+
+export const CodeResultSchema = Type.Object({ testWrong: Type.Optional(Type.String()) });
+export type CodeResult = Static<typeof CodeResultSchema>;
+
+export const ProofResultSchema = Type.Object({
+	ok: Type.Boolean(),
+	method: Type.Union([Type.Literal("local"), Type.Literal("sandbox")]),
+	steps: Type.Array(Type.Object({ command: Type.String(), output: Type.String() })),
+	behavior: Type.String(),
+	artifacts: Type.Array(Type.String()),
+});
+export type ProofResult = Static<typeof ProofResultSchema>;
+
+export const StorySpecSchema = Type.Object({
+	id: Type.String(),
+	title: Type.String(),
+	acceptance: Type.Array(Type.String()),
+	dependsOn: Type.Array(Type.String()),
+});
+
+export const StoriesResultSchema = Type.Object({ stories: Type.Array(StorySpecSchema) });
+export type StoriesResult = Static<typeof StoriesResultSchema>;
+
+export const IssuesResultSchema = Type.Object({
+	epic: Type.Integer(),
+	stories: Type.Record(Type.String(), Type.Integer()),
+});
+export type IssuesResult = Static<typeof IssuesResultSchema>;
+
+export const CuratorResultSchema = Type.Object({
+	edits: Type.Array(Type.Object({ role: Type.String(), content: Type.String() })),
+});
+export type CuratorResult = Static<typeof CuratorResultSchema>;
+
+export const DoneResultSchema = Type.Object({ summary: Type.String() });
+export type DoneResult = Static<typeof DoneResultSchema>;
+
+export type StageResult = { stage: StageKey; data: unknown };
+
+export function schemaForStage(stage: StageKey): TSchema {
+	switch (stage) {
+		case "spec":
+		case "deslop":
+			return DoneResultSchema;
+		case "spec-review":
+		case "impl-review":
+		case "tests-review":
+		case "code-review":
+		case "thermo":
+		case "interrogate":
+			return ReviewResultSchema;
+		case "split":
+			return StoriesResultSchema;
+		case "issues":
+			return IssuesResultSchema;
+		case "impl":
+			return PlanResultSchema;
+		case "tests":
+			return TestsResultSchema;
+		case "code":
+			return CodeResultSchema;
+		case "proof":
+			return ProofResultSchema;
+		case "curator":
+			return CuratorResultSchema;
+	}
+}
+
+export function validatePlan(plan: PlanResult, config: WorkflowConfig): string[] {
+	const problems: string[] = [];
+	const detail = plan.proofDetail.trim();
+	if (plan.proofMethod === "none" && !detail) problems.push("proofMethod none needs a reason in proofDetail");
+	if (plan.proofMethod === "local" && !detail) problems.push("proofMethod local needs the command in proofDetail");
+	if (plan.proofMethod === "sandbox") {
+		const target = plan.sandboxTarget?.trim();
+		if (!target) {
+			problems.push("proofMethod sandbox needs a sandboxTarget");
+		} else if (!Object.values(config.sandboxes).some((targets) => targets.includes(target))) {
+			problems.push(`sandboxTarget ${target} is not listed in the configured sandboxes`);
+		}
+	}
+	if (plan.harness) {
+		for (const [field, value] of Object.entries(plan.harness)) {
+			if (!value.trim()) problems.push(`harness case is incomplete: ${field} is empty`);
+		}
+	}
+	return problems;
+}
