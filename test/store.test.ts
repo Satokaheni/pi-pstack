@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, test } from "node:test";
+import { after, before as beforeAll, test } from "node:test";
 import { approve, checkSpawn, recordSpawn, startEpic } from "../extensions/pstack/epic.ts";
 import {
 	ensureExcluded,
@@ -23,7 +23,7 @@ let base: string;
 let repo: string;
 let wt: string;
 
-before(() => {
+beforeAll(() => {
 	base = realpathSync(mkdtempSync(join(tmpdir(), "pstack-store-")));
 	repo = join(base, "repo");
 	wt = join(base, "wt");
@@ -71,9 +71,22 @@ test("save and load active epic", () => {
 	saveEpic(repo, done);
 	mkdirSync(epicDir(repo, "corrupt"), { recursive: true });
 	writeFileSync(join(epicDir(repo, "corrupt"), "state.json"), "{not json");
-	assert.deepEqual(loadActiveEpic(repo), newer);
+	mkdirSync(epicDir(repo, "partial"), { recursive: true });
+	writeFileSync(join(epicDir(repo, "partial"), "state.json"), JSON.stringify({ createdAt: Date.UTC(2027, 0, 1), phase: "running" }));
+	const loaded = loadActiveEpic(repo);
+	assert.deepEqual(loaded.epic, newer);
+	assert.deepEqual(loaded.skipped.sort(), ["corrupt", "partial"]);
 	assert.deepEqual(readdirSync(epicDir(repo, newer.slug)), ["state.json"]);
-	assert.equal(loadActiveEpic(base), undefined);
+	assert.deepEqual(loadActiveEpic(base), { epic: undefined, skipped: [] });
+});
+
+test("saving again overwrites the existing state.json", () => {
+	const first = startEpic("overwrite me", "small", Date.UTC(2026, 6, 1));
+	saveEpic(repo, first);
+	const second = { ...first, approved: true, name: "renamed" };
+	saveEpic(repo, second);
+	assert.deepEqual(loadActiveEpic(repo).epic, second);
+	assert.deepEqual(readdirSync(epicDir(repo, first.slug)), ["state.json"]);
 });
 
 test("recover clears running but keeps stage", () => {
@@ -84,10 +97,10 @@ test("recover clears running but keeps stage", () => {
 	state = recordSpawn(state, "code-review", "s1", "a3");
 	assert.deepEqual(state.stories.s1.running, ["a3"]);
 	state.running = ["e1"];
-	const before = structuredClone(state);
+	const snapshot = structuredClone(state);
 
 	const recovered = recoverAfterRestart(state);
-	assert.deepEqual(state, before, "input is not mutated");
+	assert.deepEqual(state, snapshot, "input is not mutated");
 	assert.deepEqual(recovered.stories.s1.running, []);
 	assert.deepEqual(recovered.running, []);
 	assert.equal(recovered.stories.s1.stage, "code-review");

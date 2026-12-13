@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { EpicState } from "./epic.ts";
 
@@ -47,35 +47,71 @@ export function lessonsFile(mainRoot: string): string {
 	return join(mainRoot, ".pi", "pstack", "lessons-learned.md");
 }
 
+const TRANSIENT = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Runs `fn`, retrying a few times on Windows-style transient file errors (another process has the file open). */
+function withRetry<T>(fn: () => T): T {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return fn();
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (attempt >= 4 || code === undefined || !TRANSIENT.has(code)) throw err;
+			sleepSync(25);
+		}
+	}
+}
+
 /** Writes state.json through a temp file in the same directory, then renames it over the old one. */
 export function saveEpic(mainRoot: string, state: EpicState): void {
 	const dir = epicDir(mainRoot, state.slug);
 	mkdirSync(dir, { recursive: true });
 	const tmp = join(dir, `state.json.${process.pid}.tmp`);
 	writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-	renameSync(tmp, join(dir, "state.json"));
+	try {
+		withRetry(() => renameSync(tmp, join(dir, "state.json")));
+	} catch (err) {
+		rmSync(tmp, { force: true });
+		throw err;
+	}
 }
 
-/** The newest (largest createdAt) epic that is not done. Unreadable or corrupt files are skipped. */
-export function loadActiveEpic(mainRoot: string): EpicState | undefined {
+/**
+ * The newest (largest createdAt) epic that is not done. `skipped` lists slugs whose state.json
+ * could not be read or parsed, or lacks the fields recovery needs.
+ */
+export function loadActiveEpic(mainRoot: string): { epic: EpicState | undefined; skipped: string[] } {
 	const root = join(mainRoot, ".pi", "pstack", "epics");
 	let slugs: string[];
 	try {
 		slugs = readdirSync(root);
 	} catch {
-		return undefined;
+		return { epic: undefined, skipped: [] };
 	}
-	let best: EpicState | undefined;
+	let epic: EpicState | undefined;
+	const skipped: string[] = [];
 	for (const slug of slugs) {
 		try {
-			const state = JSON.parse(readFileSync(join(root, slug, "state.json"), "utf8")) as EpicState;
-			if (typeof state?.createdAt !== "number" || state.phase === "done") continue;
-			if (!best || state.createdAt > best.createdAt) best = state;
+			const state = JSON.parse(withRetry(() => readFileSync(join(root, slug, "state.json"), "utf8"))) as EpicState;
+			if (
+				typeof state?.createdAt !== "number" ||
+				typeof state.stories !== "object" || state.stories === null ||
+				!Array.isArray(state.running)
+			) {
+				skipped.push(slug);
+				continue;
+			}
+			if (state.phase === "done") continue;
+			if (!epic || state.createdAt > epic.createdAt) epic = state;
 		} catch {
-			// unreadable or corrupt: skip
+			skipped.push(slug);
 		}
 	}
-	return best;
+	return { epic, skipped };
 }
 
 /** After a restart no run is alive: clears every running list so the same stage can spawn again. Rounds are untouched. */
