@@ -94,11 +94,56 @@ A story that hits its round limit is stuck. pstack opens a draft PR with the wor
 pstack keeps agents from merging pull requests and deleting remote branches in two layers:
 
 1. **No credentials.** Every subagent, and the main session's `bash` and `powershell` while orchestrator mode is on, runs without your GitHub credentials: no `GH_TOKEN` or `GITHUB_TOKEN`, `gh` pointed at an empty config folder, git's credential helper cleared, and no ssh for git. pstack pushes story branches and opens PRs itself, with your credentials. The issue writer is the one role that keeps them, and its `bash` runs only `gh repo view`, `gh label list`, `gh issue create|view|list` and `gh api` reads of an issue or its sub-issue link.
-2. **A command guard.** In every session and mode, pstack refuses the commands it recognizes as a merge or a remote branch deletion: `gh pr merge`, GraphQL merge and ref mutations, pushes that delete, prune or write a branch other than a `pstack/` story branch, aliases, shells reading their program from stdin, interpreter one-liners and web calls to the GitHub API that merge, and any tool whose name says it merges or deletes a branch. It also refuses commands that name the credential environment variables or reset the environment, `git -c` and `git config` settings beyond display and identity, and `gh` or `git` calls whose command or options sit in a shell variable.
+2. **A command guard.** In every session and mode, pstack refuses the commands it recognizes as a merge or a remote branch deletion: `gh pr merge`, GraphQL merge and ref mutations, pushes that delete, prune or write a branch other than a `pstack/` story branch, aliases, shells reading their program from stdin, interpreter one-liners and web calls to the GitHub API that merge, and any tool whose name says it merges or deletes a branch. It also refuses commands that name the credential environment variables or reset the environment, `git -c` and `git config` settings beyond display and identity, and `gh` or `git` calls whose command or options sit in a shell variable. No agent runs `git push` in any form: pstack pushes story branches itself. With orchestrator mode off your own session may push, but not while the repository's git config maps pushes (`remote.*.push`, `remote.*.mirror`, `push.default`), and not to the base branch, which is `origin/HEAD` when it is set.
 
-pstack's own pushes and PR calls, which do hold your credentials, run no hooks and no fsmonitor, push an explicit refspec with `--no-verify`, and refuse to run at all while the repository's own git config sets a credential helper, an ssh command, a URL rewrite, a push refspec, an include or another command, or while `origin` is not a network URL.
+pstack's own git and gh calls, which do hold your credentials, run with a fresh empty hooks folder each time, no fsmonitor, only the credential helpers your git config had when Pi started, and an explicit push refspec with `--no-verify`. They refuse to run while the repository's own git config sets a hook path, fsmonitor, filter, include or other command, and, for pushes and `gh`, a credential helper, an ssh command, a URL rewrite or a push refspec, or while `origin` is not a network URL. pstack also records your global, XDG and system git config, `~/.ssh/config` and `gh`'s `config.yml` when Pi starts. If any of them changes, it runs no credentialed call until you check the change and restart Pi.
 
-Both layers are best effort. The credential-free environment is a set of environment variables, so code that can undo them can get your credentials back. The guard reads command text, and an agent that can write a file can write a script it cannot read, and that script can undo the environment. Credentials can still be reachable in ways pstack does not control, such as a token inside a remote URL or a credentials file an agent reads directly. With orchestrator mode off, the main session keeps your credentials, because you drive it. The real backstop is on GitHub: protect your default branch, and require a review before merging.
+Both layers are best effort. The credential-free environment is a set of environment variables, so code that can undo them can get your credentials back. The guard reads command text, and an agent that can write a file can write a script it cannot read, and that script can undo the environment. Credentials can still be reachable in ways pstack does not control, such as a token inside a remote URL or a credentials file an agent reads directly. With orchestrator mode off, the main session keeps your credentials, because you drive it.
+
+### Guarantee: GitHub ruleset
+
+The local guard stops accidental and naive merges: an agent that runs `gh pr merge`, pushes to `main`, or deletes a branch because it thought that was the next step. It does not stop a deliberately evasive agent, because agents run as you, on your machine, and anything you can do from a shell they can find a way to do. The guarantee has to come from GitHub.
+
+Add a ruleset to each repository pstack works in:
+
+1. On GitHub, open the repository's **Settings → Rules → Rulesets → New ruleset → New branch ruleset**.
+2. Name it, set **Enforcement status** to **Active**, and under **Target branches** add **Include default branch**.
+3. Turn on **Restrict deletions**, **Require a pull request before merging** with **Required approvals** set to 1, and **Block force pushes**.
+4. Under **Bypass list**, add yourself (on a personal repository, the **Repository admin** role) and set it to **For pull requests only**, so you can still merge from the PR page.
+5. Save.
+
+Why it works: pstack opens every PR under your login, and GitHub does not let you approve your own pull request. So the required approval never arrives, and the branch cannot be force-pushed or deleted, whatever an agent runs with your credentials.
+
+What it does not stop: the bypass is yours, so a call made with your token can still use it, for example `gh pr merge --admin`. pstack's guard refuses every `gh pr merge`, but a deliberately evasive agent could also reach the API another way, and a token that can administer the repository can change the ruleset itself. To close that too, leave the bypass list empty and have a second account approve your PRs.
+
+The same ruleset from the command line, if you prefer (pstack never runs this; you do):
+
+```bash
+gh api -X POST repos/{owner}/{repo}/rulesets --input - <<'EOF'
+{
+  "name": "pstack: pull requests only",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "pull_request", "parameters": {
+      "required_approving_review_count": 1,
+      "dismiss_stale_reviews_on_push": false,
+      "require_code_owner_review": false,
+      "require_last_push_approval": false,
+      "required_review_thread_resolution": false
+    } }
+  ],
+  "bypass_actors": [
+    { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" }
+  ]
+}
+EOF
+```
+
+`actor_id` 5 is the Repository admin role. In an organization, use your team or role instead.
 
 ### Roles and workflow files
 
