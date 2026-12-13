@@ -1,5 +1,5 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EpicState, StoryState } from "./epic.ts";
@@ -12,14 +12,25 @@ export interface CommandResult {
 	timedOut: boolean;
 }
 
-let bashChecked: boolean | undefined;
+let bashPath: string | null | undefined;
 
-function hasBash(): boolean {
-	if (bashChecked === undefined) {
-		const probe = spawnSync(process.platform === "win32" ? "where" : "which", ["bash"], { stdio: "ignore" });
-		bashChecked = probe.status === 0;
+/** The bash to use, or null for the platform shell. On Windows never the WSL launcher under System32. */
+function findBash(): string | null {
+	if (bashPath !== undefined) return bashPath;
+	bashPath = null;
+	if (process.platform === "win32") {
+		const gitBash = "C:\\Program Files\\Git\\bin\\bash.exe";
+		if (existsSync(gitBash)) {
+			bashPath = gitBash;
+		} else {
+			const probe = spawnSync("where", ["bash"], { encoding: "utf8" });
+			const found = probe.status === 0 ? String(probe.stdout).split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+			bashPath = found.find((p) => !/\\windows\\system32\\/i.test(p)) ?? null;
+		}
+	} else {
+		bashPath = spawnSync("which", ["bash"], { stdio: "ignore" }).status === 0 ? "bash" : null;
 	}
-	return bashChecked;
+	return bashPath;
 }
 
 function killTree(pid: number | undefined): void {
@@ -53,10 +64,9 @@ export function runCommand(command: string, cwd: string, timeoutMs: number): Pro
 			if (output.length > MAX_OUTPUT * 2) output = output.slice(-MAX_OUTPUT);
 		};
 		try {
-			const useBash = hasBash();
-			const child = useBash
-				? spawn("bash", ["-c", command], { cwd, detached: process.platform !== "win32", windowsHide: true })
-				: spawn(command, { cwd, shell: true, detached: process.platform !== "win32", windowsHide: true });
+			const bash = findBash();
+			const base = { cwd, detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
+			const child = bash ? spawn(bash, ["-c", command], base) : spawn(command, { ...base, shell: true });
 			child.stdout?.on("data", append);
 			child.stderr?.on("data", append);
 			child.on("error", (error) => {
@@ -67,6 +77,12 @@ export function runCommand(command: string, cwd: string, timeoutMs: number): Pro
 			timer = setTimeout(() => {
 				timedOut = true;
 				killTree(child.pid);
+				// A descendant that escaped the tree can hold the pipes open; do not wait for close forever.
+				setTimeout(() => {
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+					finish(null);
+				}, 2000).unref();
 			}, timeoutMs);
 		} catch (error) {
 			output = error instanceof Error ? error.message : String(error);
@@ -102,7 +118,8 @@ export function prBody(_epic: EpicState, story: StoryState, reviewSummary: strin
 
 function run(file: string, args: string[], cwd: string): Promise<{ stdout: string; stderr: string; error?: Error }> {
 	return new Promise((resolve) => {
-		execFile(file, args, { cwd, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+		const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" };
+		execFile(file, args, { cwd, env, timeout: 120_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
 			resolve({ stdout: String(stdout), stderr: String(stderr), error: error ?? undefined });
 		});
 	});
@@ -129,8 +146,9 @@ export async function openPr(opts: OpenPrOptions): Promise<string> {
 		if (opts.draft) args.push("--draft");
 		const pr = await run("gh", args, opts.cwd);
 		if (pr.error) throw new Error(`gh pr create failed: ${pr.stderr}${pr.stdout}${pr.error.message}`.trim());
-		const url = pr.stdout.trim().split(/\s+/).reverse().find((word) => word.startsWith("http"));
-		return url ?? pr.stdout.trim();
+		const url = pr.stdout.trim().split(/\s+/).reverse().find((word) => word.startsWith("https://"));
+		if (!url) throw new Error(`gh pr create printed no PR URL: ${pr.stdout}${pr.stderr}`.trim());
+		return url;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

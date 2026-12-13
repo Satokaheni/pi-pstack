@@ -36,8 +36,10 @@ test("runCommand reports exit code and output", async () => {
 });
 
 test("runCommand times out", async () => {
+	const start = Date.now();
 	const r = await runCommand(`node -e "setTimeout(()=>{},5000)"`, process.cwd(), 200);
 	assert.equal(r.timedOut, true);
+	assert.ok(Date.now() - start < 4000, "kill should end the command well before it finishes");
 });
 
 test("runCommand resolves when the cwd is bad", async () => {
