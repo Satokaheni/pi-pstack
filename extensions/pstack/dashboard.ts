@@ -1,5 +1,13 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, matchesKey, type TUI, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	hyperlink,
+	matchesKey,
+	type TUI,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import { shortModel } from "./models.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 
@@ -147,15 +155,19 @@ export function reportHeadline(output: string): string {
 		.trim();
 }
 
+/** The PR link as clickable text (OSC 8): Pi opens it on click in fullscreen mode, other terminals on ctrl+click. */
+function prLink(url: string, t: Theme, text = url.replace(/^https:\/\//, "")): string {
+	return hyperlink(t.fg("mdLink", text), url);
+}
+
 function rowProgress(run: SubagentRun, t: Theme): string {
-	const pr = run.prUrl?.replace(/^https:\/\//, "") ?? "";
-	if (run.status === "done" && run.prUrl) return `${t.fg("success", t.bold("PR ready"))}  ${t.fg("mdLink", pr)}`;
+	if (run.status === "done" && run.prUrl) return `${t.fg("success", t.bold("PR ready"))}  ${prLink(run.prUrl, t)}`;
 	if (run.status === "done") return `${t.fg("success", "done")}  ${t.fg("dim", reportHeadline(run.output))}`;
 	if (run.status === "failed") return `${t.fg("error", "failed")}  ${t.fg("dim", run.error ?? "")}`;
 	if (run.status === "stopped") return t.fg("warning", "stopped");
 
 	const parts: string[] = [];
-	if (run.prUrl) parts.push(t.fg("success", "PR opened"));
+	if (run.prUrl) parts.push(hyperlink(t.fg("success", "PR opened"), run.prUrl));
 	if (run.step) {
 		const { index, total, playbook, text } = run.step;
 		if (playbook) parts.push(t.fg("muted", playbook));
@@ -241,10 +253,9 @@ export class SidePanel implements Component {
 		const label = run.status === "running" ? t.bold(run.label) : run.label;
 		const lines = [`${statusIcon(run, t)} ${label}`];
 		const indent = (text: string) => `  ${text}`;
-		const pr = run.prUrl?.replace(/^https:\/\//, "");
 
 		if (run.status === "done" && run.prUrl) {
-			lines.push(indent(t.fg("success", t.bold("PR ready"))), indent(t.fg("mdLink", pr ?? "")));
+			lines.push(indent(t.fg("success", t.bold("PR ready"))), indent(prLink(run.prUrl, t)));
 		} else if (run.status === "done") {
 			lines.push(indent(`${t.fg("success", "done")} ${t.fg("dim", reportHeadline(run.output))}`));
 		} else if (run.status === "failed") {
@@ -254,7 +265,7 @@ export class SidePanel implements Component {
 		} else if (run.step) {
 			const { index, total, playbook, text } = run.step;
 			const head: string[] = [];
-			if (run.prUrl) head.push(t.fg("success", "PR opened"));
+			if (run.prUrl) head.push(hyperlink(t.fg("success", "PR opened"), run.prUrl));
 			if (playbook) head.push(t.fg("muted", playbook));
 			if (index && total) {
 				const filled = Math.min(total, Math.max(0, index));
