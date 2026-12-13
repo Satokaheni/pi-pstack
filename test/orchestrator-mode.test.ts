@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import { test } from "node:test";
-import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, isWriteCommand, ORCHESTRATOR_TOOLS, type PushContext, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, isWriteCommand, ORCHESTRATOR_TOOLS, type PushContext, type PushRepo, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
 
 test("the orchestrator keeps only read-only tools, bash and its own", () => {
 	assert.deepEqual([...ORCHESTRATOR_TOOLS], ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"]);
@@ -80,7 +81,19 @@ test("ordinary remote commands are allowed", () => {
 
 // Round 3: agents never push; the extension pushes story branches. Only the mode-off main session, which the user
 // drives, may push, and not to the base branch.
-const STORY_BRANCH: PushContext = { base: ["main"], current: "pstack/s1" };
+const SESSION = resolve("/w/repo");
+/** A push context whose repositories are `repos`, keyed by absolute directory; every other directory is not a repository. */
+function contextOf(repos: Record<string, PushRepo>, seen: string[] = []): PushContext {
+	return {
+		cwd: SESSION,
+		repo(dir, options) {
+			seen.push([dir, ...options].join(" "));
+			return repos[dir] ?? `${dir} is not a git repository`;
+		},
+	};
+}
+const STORY_BRANCH = contextOf({ [SESSION]: { base: ["main"], current: "pstack/s1" } });
+const one = (repo: PushRepo) => contextOf({ [SESSION]: repo });
 const PUSHES = ["git push -u origin pstack/s1", "git push origin HEAD:refs/heads/pstack/s1-a3", "git push origin pstack/s1-a3", "git push", "git push origin HEAD", "git push origin @", "git push --force-with-lease"];
 
 test("without the mode-off context every git push is refused, nested ones included", () => {
@@ -90,25 +103,67 @@ test("without the mode-off context every git push is refused, nested ones includ
 	assert.equal(isForbiddenRemote("git log --oneline"), undefined);
 });
 
-test("the mode-off main session may push a story branch, and reports that it pushes", () => {
+test("the mode-off main session may push a story branch from its own repository", () => {
 	for (const command of PUSHES) {
-		let pushed = false;
-		assert.equal(isForbiddenRemote(command, { ...STORY_BRANCH, onPush: () => (pushed = true) }), undefined, command);
-		assert.ok(pushed, command);
+		const seen: string[] = [];
+		assert.equal(isForbiddenRemote(command, contextOf({ [SESSION]: { base: ["main"], current: "pstack/s1" } }, seen)), undefined, command);
+		assert.deepEqual(seen, [SESSION], command);
 	}
 	assert.equal(isForbiddenRemote("bash -c 'git push origin pstack/s1'", STORY_BRANCH), undefined, "nested pushes keep the context");
 });
 
 test("on the base branch a bare, HEAD or @ push is refused, and the base comes from origin/HEAD (m3)", () => {
-	const onMain: PushContext = { base: ["main"], current: "main" };
+	const onMain = one({ base: ["main"], current: "main" });
 	for (const command of ["git push", "git push origin", "git push -u origin HEAD", "git push origin @", "git push origin +HEAD", "git push --force-with-lease"]) {
 		assert.match(isForbiddenRemote(command, onMain) ?? "", /base branch/, command);
 	}
-	const onDev: PushContext = { base: ["dev"], current: "dev" };
-	assert.match(isForbiddenRemote("git push", onDev) ?? "", /base branch/);
-	assert.match(isForbiddenRemote("git push origin dev", { base: ["dev"], current: "pstack/s1" }) ?? "", /dev/);
-	assert.match(isForbiddenRemote("git push origin HEAD:dev", { base: ["dev"], current: "pstack/s1" }) ?? "", /dev/);
+	assert.match(isForbiddenRemote("git push", one({ base: ["dev"], current: "dev" })) ?? "", /base branch/);
+	assert.match(isForbiddenRemote("git push origin dev", one({ base: ["dev"], current: "pstack/s1" })) ?? "", /dev/);
+	assert.match(isForbiddenRemote("git push origin HEAD:dev", one({ base: ["dev"], current: "pstack/s1" })) ?? "", /dev/);
 	assert.equal(isForbiddenRemote("git push origin HEAD:refs/heads/pstack/s2", onMain), undefined, "an explicit story destination is fine anywhere");
+});
+
+test("a push is checked in the repository git runs in: cd, -C, --git-dir and --work-tree (I-2)", () => {
+	const other = resolve("/w/other");
+	const ctx = contextOf({ [SESSION]: { base: ["main"], current: "pstack/s1" }, [other]: { base: ["main"], current: "main" } });
+	for (const command of [
+		"cd ../other && git push",
+		`cd ${other.replace(/\\/g, "/")}; git push origin HEAD`,
+		"pushd ../other && git push origin @",
+		"git -C ../other push",
+		"git -C .. -C other push origin HEAD",
+		"cd .. && git -C other push",
+		"Set-Location ../other; git push",
+		"bash -c 'cd ../other && git push'",
+	]) {
+		assert.match(isForbiddenRemote(command, ctx) ?? "", /main, the base branch/, command);
+	}
+	const seen: string[] = [];
+	assert.match(isForbiddenRemote("git --git-dir=../other/.git --work-tree ../other push", contextOf({}, seen)) ?? "", /not a git repository/);
+	assert.deepEqual(seen, [`${SESSION} --git-dir=../other/.git --work-tree ../other`], "git's repository options go to the lookup");
+	assert.equal(isForbiddenRemote("cd ../other && git push origin pstack/s1", ctx), undefined, "a story branch is fine from there");
+	assert.equal(isForbiddenRemote("cd ../other && cd ../repo && git push", ctx), undefined, "back in a story-branch repository");
+	assert.equal(isForbiddenRemote("echo $(cd ../other) && git push", ctx), undefined, "a cd inside a substitution stays there");
+});
+
+test("a push whose repository cannot be read or is not one is refused with the reason (I-2)", () => {
+	const mapped = one({ base: ["main"], current: "pstack/s1", mappings: "local remote.origin.push refs/heads/pstack/s1:refs/heads/main" });
+	assert.match(isForbiddenRemote("git push origin pstack/s1", mapped) ?? "", /remote\.origin\.push/);
+	for (const [command, reason] of [
+		["git push", /not a git repository/],
+		["cd ../nowhere && git push origin pstack/s1", /not a git repository/],
+		["cd $DIR && git push", /cannot tell which repository/],
+		["cd && git push", /cannot tell which repository/],
+		["cd - && git push", /cannot tell which repository/],
+		["popd && git push", /cannot tell which repository/],
+		["git -C $DIR push", /cannot tell which repository/],
+		["GIT_DIR=../other/.git git push", /cannot tell which repository/],
+		["env GIT_WORK_TREE=x git push", /cannot tell which repository/],
+		["(cd ../other && git push)", /cannot tell which repository/],
+	] as const) {
+		const ctx = command === "git push" ? contextOf({}) : STORY_BRANCH;
+		assert.match(isForbiddenRemote(command, ctx) ?? "", reason, command);
+	}
 });
 
 test("every bypass is still refused in the mode-off main session", () => {

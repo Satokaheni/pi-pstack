@@ -186,14 +186,21 @@ function localGit(args: string[], cwd: string): string | undefined {
 	}
 }
 
-/** The push context for the user's own session in `cwd`: origin/HEAD's branch (or the usual base names) and the branch checked out. */
-export function pushContextFor(cwd: string, onPush: () => void): PushContext {
-	const head = localGit(["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], cwd)?.replace(/^origin\//, "");
-	const current = localGit(["symbolic-ref", "--short", "-q", "HEAD"], cwd);
-	return { base: head ? [head] : [...BASE_BRANCHES], current: current || undefined, onPush };
-}
-
-/** The repository's push mappings (remote.*.push, remote.*.mirror, push.default), which decide where a push lands. */
-export function pushMappings(cwd: string): string | undefined {
-	return localGit(["config", "--get-regexp", "^remote\\..*\\.(push|mirror)$|^push\\.default$"], cwd) || undefined;
+/**
+ * The push context for the user's own session in `cwd`. Each push is checked in the repository git runs it in: its
+ * origin/HEAD branch (or the usual base names), the branch checked out, and its push mappings. Local reads only.
+ */
+export function pushContextFor(cwd: string): PushContext {
+	return {
+		cwd,
+		repo(dir, options) {
+			if (!existsSync(dir)) return `${dir} does not exist`;
+			const git = (args: string[]) => localGit([...options, ...args], dir);
+			if (git(["rev-parse", "--git-dir"]) === undefined) return `${dir} is not a git repository`;
+			const head = git(["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])?.replace(/^origin\//, "");
+			const current = git(["symbolic-ref", "--short", "-q", "HEAD"]);
+			const mappings = git(["config", "--show-scope", "--get-regexp", "^remote\\..*\\.(push|mirror)$|^push\\.default$"]);
+			return { base: head ? [head] : [...BASE_BRANCHES], current: current || undefined, mappings: mappings || undefined };
+		},
+	};
 }

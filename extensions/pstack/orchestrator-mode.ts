@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+
 /** The tools a session in orchestrator mode (or a read-only helper) keeps. bash keeps the write guard. */
 export const ORCHESTRATOR_TOOLS = ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"] as const;
 
@@ -497,8 +500,14 @@ function pushDestination(spec: string): string {
 function gitForbidden(args: string[]): string | undefined {
 	// git's own options, before the subcommand: -c and --config-env set config for this run.
 	let at = 0;
+	// Which repository git runs in: its -C folders, and --git-dir and --work-tree as given.
+	const chdirs: string[] = [];
+	const repoOptions: string[] = [];
 	while (at < args.length && args[at].startsWith("-")) {
 		const arg = args[at];
+		if (arg === "-C") chdirs.push(args[at + 1] ?? "");
+		else if (/^--(git-dir|work-tree)=/.test(arg)) repoOptions.push(arg);
+		else if (arg === "--git-dir" || arg === "--work-tree") repoOptions.push(arg, args[at + 1] ?? "");
 		if (arg === "--config-env" || arg.startsWith("--config-env=")) return "git --config-env (config from the environment)";
 		const value = arg === "-c" ? args[at + 1] ?? "" : /^-c(.+)/.exec(arg)?.[1];
 		if (value !== undefined) {
@@ -524,7 +533,6 @@ function gitForbidden(args: string[]): string | undefined {
 	}
 	if (sub !== "push") return undefined;
 	if (!pushContext) return "git push (pstack pushes story branches itself; agents never push)";
-	pushContext.onPush?.();
 	if (rest.some(live)) return "git push with an expansion (pstack cannot read where it pushes)";
 	if (rest.includes("--mirror")) return "git push --mirror";
 	if (rest.includes("--all") || rest.includes("--branches")) return "git push --all";
@@ -534,9 +542,15 @@ function gitForbidden(args: string[]): string | undefined {
 	if (pushOptions.some((o) => /merge/i.test(o))) return "git push with a merge push option";
 	const values = ["-o", "--push-option", "--repo", "--receive-pack", "--exec"];
 	const positional = rest.filter((a, i) => !a.startsWith("-") && !values.includes(rest[i - 1] ?? ""));
-	const bases = new Set([...BASE_BRANCHES, ...pushContext.base]);
-	const current = pushContext.current;
-	const onBase = current !== undefined && pushContext.base.includes(current);
+	const repo = pushRepo(chdirs, repoOptions);
+	if (typeof repo === "string") return `git push: ${repo}`;
+	if (repo.mappings) {
+		const keys = repo.mappings.split(/\r?\n/).join("; ");
+		return `git push where git config decides where a push lands (${keys}). Remove it (git config --<scope> --unset <key>), then push again`;
+	}
+	const bases = new Set([...BASE_BRANCHES, ...repo.base]);
+	const current = repo.current;
+	const onBase = current !== undefined && repo.base.includes(current);
 	const specs = positional.slice(1);
 	// With no refspec, or HEAD or @ alone, the destination is the branch checked out (or whatever config maps it to).
 	if (onBase && (specs.length === 0 || specs.some((spec) => /^\+?(HEAD|@)$/.test(spec)))) return `git push while on ${current}, the base branch`;
@@ -698,12 +712,14 @@ function textForbidden(command: string): string | undefined {
  * so a script file it cannot see is the credential-free environment's job.
  */
 export function isForbiddenRemote(command: string, push?: PushContext): string | undefined {
-	const outer = pushContext;
+	const outer = [pushContext, shellDir, repoCache] as const;
 	pushContext = push;
+	shellDir = push?.cwd;
+	repoCache = new Map();
 	try {
 		return remoteCheck(command);
 	} finally {
-		pushContext = outer;
+		[pushContext, shellDir, repoCache] = outer;
 	}
 }
 
@@ -712,35 +728,110 @@ export function isForbiddenRemote(command: string, push?: PushContext): string |
  * else the extension does all pushing and any agent `git push` is refused.
  */
 export interface PushContext {
+	/** The session's folder, where the command starts. */
+	cwd: string;
+	/**
+	 * The repository git would push from in `dir` (absolute) with git's `--git-dir` and `--work-tree` options as given, or
+	 * why there is none.
+	 */
+	repo(dir: string, options: string[]): PushRepo | string;
+}
+
+export interface PushRepo {
 	/** The base branch: origin/HEAD's target, or the usual names when origin/HEAD is not set. */
 	base: readonly string[];
 	/** The branch checked out, if any. */
 	current?: string;
-	/** Called for each git push found, so the caller can check the repository's push mappings. */
-	onPush?: () => void;
+	/** Config that decides where a push lands (remote.*.push, remote.*.mirror, push.default), one "scope key value" a line. */
+	mappings?: string;
 }
 
 /** The push context of the isForbiddenRemote call in progress, for the nested checks it makes. */
 let pushContext: PushContext | undefined;
+/** The folder the shell is in at this point of the command, or why pstack cannot tell. */
+let shellDir: string | { unknown: string } | undefined;
+/** The repositories looked up during this isForbiddenRemote call: each lookup runs git. */
+let repoCache = new Map<string, PushRepo | string>();
 
-function remoteCheck(command: string): string | undefined {
-	const raw = textForbidden(command);
-	if (raw) return raw;
-	const { text, expanded } = heredocs(command);
-	// The shell runs $(...) in a heredoc body whose delimiter is not quoted.
-	for (const body of expanded.flatMap(substitutions)) {
-		const found = remoteCheck(body);
-		if (found) return found;
-	}
-	for (const segment of splitPipeline(text)) {
-		const found = segmentForbidden(segment.text, segment.piped, text);
-		if (found) return found;
-	}
-	for (const body of substitutions(text)) {
-		const found = remoteCheck(body);
-		if (found) return found;
+const CHANGE_DIR = new Set(["cd", "pushd", "chdir", "set-location", "sl", "push-location"]);
+const LEAVE_DIR = new Set(["popd", "pop-location", "eval", "source", "."]);
+
+/** A path as the shell would read it, from `base`: ~ is the home folder, and on Windows /c/... is C:/... */
+function resolveDir(base: string, target: string): string {
+	let dir = target.replace(/^~(?=$|[\\/])/, homedir());
+	if (process.platform === "win32") dir = dir.replace(/^\/([A-Za-z])(?=$|\/)/, "$1:");
+	return resolve(base, dir);
+}
+
+/** The folder a cd, pushd or Set-Location names, "-" for the previous one, or undefined for the home folder. */
+function cdTarget(args: string[]): string | undefined {
+	for (let i = 0; i < args.length; i++) {
+		if (/^-(literal)?path$/i.test(args[i])) return args[i + 1];
+		if (args[i] === "-") return "-";
+		if (!args[i].startsWith("-")) return args[i];
 	}
 	return undefined;
+}
+
+/** Follows the shell's folder through one segment of a command: cd and its kin, and GIT_DIR or GIT_WORK_TREE. */
+function trackDir(segment: { text: string; piped: boolean }): void {
+	const here = shellDir;
+	if (typeof here !== "string") return;
+	if (/\bGIT_(DIR|WORK_TREE)\s*=/i.test(segment.text)) {
+		shellDir = { unknown: "GIT_DIR or GIT_WORK_TREE is set" };
+		return;
+	}
+	const found = commandWords(parseSegment(segment.text).words);
+	const name = found?.cmd.toLowerCase();
+	if (!found || name === undefined) return;
+	if (LEAVE_DIR.has(name)) shellDir = { unknown: `${name} can change the folder` };
+	if (!CHANGE_DIR.has(name)) return;
+	const target = cdTarget(found.args);
+	if (/^\s*[({]/.test(segment.text) || segment.piped) shellDir = { unknown: `${name} in a subshell or pipeline` };
+	else if (target === undefined || target === "-" || live(target)) shellDir = { unknown: `${name} ${target ?? ""}`.trim() };
+	else shellDir = resolveDir(here, restore(target));
+}
+
+/** The repository a git push runs in, after the shell's folder and git's -C, --git-dir and --work-tree, or why not. */
+function pushRepo(chdirs: string[], options: string[]): PushRepo | string {
+	const context = pushContext as PushContext;
+	if (typeof shellDir !== "string") return `pstack cannot tell which repository it pushes from (${shellDir?.unknown ?? "no folder"})`;
+	if ([...chdirs, ...options].some(live)) return "pstack cannot tell which repository it pushes from (-C, --git-dir or --work-tree holds an expansion)";
+	let dir = shellDir;
+	for (const chdir of chdirs) dir = resolveDir(dir, restore(chdir));
+	const key = [dir, ...options].join("\0");
+	if (!repoCache.has(key)) repoCache.set(key, context.repo(dir, options.map(restore)));
+	return repoCache.get(key) as PushRepo | string;
+}
+
+function remoteCheck(command: string): string | undefined {
+	// A nested shell or a substitution starts in the folder it was called from, and its cd stays inside it.
+	const start = shellDir;
+	try {
+		const raw = textForbidden(command);
+		if (raw) return raw;
+		const { text, expanded } = heredocs(command);
+		// The shell runs $(...) in a heredoc body whose delimiter is not quoted.
+		for (const body of expanded.flatMap(substitutions)) {
+			shellDir = start;
+			const found = remoteCheck(body);
+			if (found) return found;
+		}
+		shellDir = start;
+		for (const segment of splitPipeline(text)) {
+			trackDir(segment);
+			const found = segmentForbidden(segment.text, segment.piped, text);
+			if (found) return found;
+		}
+		for (const body of substitutions(text)) {
+			shellDir = start;
+			const found = remoteCheck(body);
+			if (found) return found;
+		}
+		return undefined;
+	} finally {
+		shellDir = start;
+	}
 }
 
 /** A tool, MCP tools included, whose name says it merges or deletes or moves a branch ref. */

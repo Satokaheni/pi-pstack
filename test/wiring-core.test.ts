@@ -195,6 +195,18 @@ test("with orchestrator mode off the user's session pushes, but not through a pu
 	assert.match((await bash("git push"))?.reason ?? "", /dev, the base branch/);
 	assert.match((await bash("git push origin pstack/s1:dev"))?.reason ?? "", /dev/);
 	assert.equal(await bash("git status"), undefined);
+	// Another repository on its base branch, reached with -C or cd (I-2), and a folder that is no repository.
+	gitIn(["symbolic-ref", "HEAD", "refs/heads/pstack/s1"]);
+	const other = join(dirs.wt, "other");
+	execFileSync("git", ["init", "-q", "-b", "main", other], { stdio: "ignore" });
+	const slash = other.replace(/\\/g, "/");
+	assert.equal(await bash("git push origin pstack/s1"), undefined);
+	assert.match((await bash(`git -C ${slash} push`))?.reason ?? "", /main, the base branch/);
+	assert.match((await bash(`cd ${slash} && git push origin HEAD`))?.reason ?? "", /main, the base branch/);
+	assert.match((await bash(`git --git-dir=${slash}/.git push origin @`))?.reason ?? "", /main, the base branch/);
+	execFileSync("git", ["config", "remote.origin.push", "HEAD:refs/heads/main"], { cwd: other, stdio: "ignore" });
+	assert.match((await bash(`cd ${slash} && git push origin pstack/s1`))?.reason ?? "", /remote\.origin\.push/);
+	assert.match((await bash(`cd ${dirs.home.replace(/\\/g, "/")} && git push origin pstack/s1`))?.reason ?? "", /not a git repository/);
 });
 
 // ---- merging and remote branch deletion, in every session ----
