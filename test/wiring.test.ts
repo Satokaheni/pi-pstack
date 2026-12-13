@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
+import type { EpicState } from "../extensions/pstack/epic.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
 import { ALL_MODELS, dirs, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
@@ -334,4 +335,47 @@ test("a stuck story with no commits opens no draft PR", async () => {
 	assert.equal(readState(state.slug).stories.s1.stage, "stuck");
 	assert.equal(calls.prs.length, 0);
 	assert.match(text, /no draft PR: no commits beyond main/);
+});
+
+// ---- a stacked base that is gone (M9) ----
+
+/** Saves s1 done (its branch merged and deleted on the remote, say) and s2 stacked on it, at pr. */
+function stacked(): EpicState {
+	const state = saveSmall({ stage: "done", branch: "pstack/s1", base: "main", prUrl: "https://github.com/o/r/pull/8" });
+	state.stories.s2 = story({ spec: { id: "s2", title: "Header", acceptance: [], dependsOn: ["s1"] }, stage: "pr", worktree: dirs.wt, branch: "pstack/s2", base: "pstack/s1", started: true });
+	state.order = ["s1", "s2"];
+	saveEpic(dirs.repo, state);
+	return state;
+}
+
+/** An exec fake whose remote has (or lacks) the stacked base. ls-remote --exit-code exits 2 when the branch is gone. */
+const remote = (hasBase: boolean, seen: string[]) => async (_file: string, args: string[]) => {
+	seen.push(args.join(" "));
+	if (args[0] === "rev-list") return { stdout: "1\n", stderr: "" };
+	if (args[0] === "ls-remote") return hasBase ? { stdout: "abc\trefs/heads/pstack/s1\n", stderr: "" } : { stdout: "", stderr: "", error: Object.assign(new Error("exit 2"), { code: 2 }) };
+	if (args[0] === "symbolic-ref") return { stdout: "origin/main\n", stderr: "" };
+	return { stdout: "", stderr: "" };
+};
+
+test("a stacked story whose base branch is gone from the remote opens its PR against the default branch", async () => {
+	const state = stacked();
+	const seen: string[] = [];
+	const { start, calls, nextMessage } = setup(ALL_MODELS, undefined, { deps: { exec: remote(false, seen) } });
+	const message = nextMessage();
+	await start();
+	const text = await message;
+	assert.ok(seen.includes("ls-remote --exit-code --heads origin pstack/s1"), seen.join("\n"));
+	assert.equal(calls.prs.length, 1);
+	assert.equal(calls.prs[0].base, "main");
+	assert.match(text, /pstack\/s1 is gone from the remote/);
+	assert.equal(readState(state.slug).stories.s2.base, "main");
+});
+
+test("a stacked story whose base branch is still there keeps it", async () => {
+	stacked();
+	const { start, calls, nextMessage } = setup(ALL_MODELS, undefined, { deps: { exec: remote(true, []) } });
+	const message = nextMessage();
+	await start();
+	await message;
+	assert.equal(calls.prs[0].base, "pstack/s1");
 });

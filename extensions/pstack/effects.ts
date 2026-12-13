@@ -187,7 +187,12 @@ export class Effects {
 			return [`Story ${id}: not pushed: ${problem}. The story stays at ${s.stage}. Have the work committed (or the stray files removed) in ${s.worktree}, then ask the user to type /story ${id} retry.`];
 		}
 		let url: string;
+		const notes: string[] = [];
 		try {
+			if (!s.prUrl) {
+				const moved = await this.goneBase(id, s);
+				if (moved) notes.push(moved);
+			}
 			if (s.prUrl && s.draft) {
 				// The story already has a draft PR: push the new commits, and mark it ready when the story passed.
 				await this.tool("git", ["push", "-u", "origin", s.branch], s.worktree);
@@ -195,11 +200,11 @@ export class Effects {
 				url = s.prUrl;
 			} else {
 				const body = prBody(state, s, reviewSummary(s), proofSummary(s, join(epicDir(this.host.mainRoot(), state.slug), "proof", id)));
-				url = await this.deps.openPr({ cwd: s.worktree, branch: s.branch, base: s.base, title: s.spec.title, body, draft });
+				url = await this.deps.openPr({ cwd: s.worktree, branch: s.branch, base: s.base as string, title: s.spec.title, body, draft });
 			}
 		} catch (error) {
 			const retry = draft ? "" : ` Fix the cause (gh auth status, the origin remote), then ask the user to type /story ${id} retry.`;
-			return [`Story ${id}: the ${draft ? "draft " : ""}PR could not be opened: ${errorText(error)} The story stays at ${s.stage}.${retry}`];
+			return [...notes, `Story ${id}: the ${draft ? "draft " : ""}PR could not be opened: ${errorText(error)} The story stays at ${s.stage}.${retry}`];
 		}
 		let step: Step;
 		try {
@@ -209,7 +214,28 @@ export class Effects {
 			return [`Story ${id}: opened ${url}, but did not record it: ${errorText(error)}`];
 		}
 		const lead = `Story ${id}: ${draft ? "draft PR" : "PR"} ${url} (base ${s.base}).`;
-		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+		return [...notes, lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+	}
+
+	/**
+	 * A stacked story's base is its dependency's branch. If the user merged that PR and deleted the branch, the remote no
+	 * longer has it, and gh pr create would fail on every retry: the story moves to the default branch. `s` is updated too.
+	 */
+	private async goneBase(id: string, s: StoryState): Promise<string | undefined> {
+		const state = this.host.epic() as EpicState;
+		if (!s.base || !s.worktree || !s.spec.dependsOn.some((dep) => storyOf(state, dep)?.branch === s.base)) return undefined;
+		const found = await this.deps.exec("git", ["ls-remote", "--exit-code", "--heads", "origin", s.base], s.worktree);
+		// Exit 2 is "no such ref". Any other failure (no network, say) leaves the base alone; gh reports it.
+		if ((found.error as { code?: unknown } | undefined)?.code !== 2) return undefined;
+		const remote = await this.deps.exec("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], this.host.mainRoot());
+		const fallback = remote.error ? "" : remote.stdout.trim().replace(/^origin\//, "");
+		if (!fallback) return undefined;
+		const gone = s.base;
+		const next = structuredClone(state);
+		next.stories[id].base = fallback;
+		s.base = fallback;
+		this.host.commit(next);
+		return `Story ${id}: its base ${gone} is gone from the remote (its PR was merged and the branch deleted, say), so its PR targets ${fallback}. It may list ${gone}'s commits until GitHub sees them in ${fallback}.`;
 	}
 
 	/** A new worktree for the story. A single dependency's branch is its base, else the default branch, fetched first. */
