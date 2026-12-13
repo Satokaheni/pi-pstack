@@ -41,7 +41,7 @@ const WorkflowSchema = Type.Object({
 		thermo: Type.String(),
 		interrogate: Type.Array(Type.String()),
 		curator: Type.String(),
-	}),
+	}, { additionalProperties: false }),
 	maxRounds: Type.Object({
 		spec: Rounds,
 		impl: Rounds,
@@ -50,7 +50,7 @@ const WorkflowSchema = Type.Object({
 		proof: Rounds,
 		thermo: Rounds,
 		interrogate: Rounds,
-	}),
+	}, { additionalProperties: false }),
 	maxParallelStories: Type.Integer({ minimum: 1 }),
 	autoMode: Type.Boolean(),
 	testCommand: Type.String(),
@@ -59,7 +59,7 @@ const WorkflowSchema = Type.Object({
 	interrogateRisky: Type.Boolean(),
 	curator: Type.Boolean(),
 	lessonsPerBrief: Type.Integer({ minimum: 0 }),
-});
+}, { additionalProperties: false });
 
 export type WorkflowConfig = Static<typeof WorkflowSchema>;
 
@@ -115,7 +115,8 @@ export function parseWorkflow(json: string, source: string): WorkflowConfig {
 	const merged = deepMerge(DEFAULT_WORKFLOW, parsed);
 	if (!Value.Check(WorkflowSchema, merged)) {
 		const first = Value.Errors(WorkflowSchema, merged)[0];
-		const where = first?.instancePath || "/";
+		const extra = (first?.params as { additionalProperties?: string[] } | undefined)?.additionalProperties;
+		const where = `${first?.instancePath || "/"}${extra ? ` (unknown key ${extra.join(", ")})` : ""}`;
 		throw new Error(`${source}: invalid workflow config at ${where}: ${first?.message ?? "does not match schema"}`);
 	}
 	return merged;

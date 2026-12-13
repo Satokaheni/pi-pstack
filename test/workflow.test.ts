@@ -44,3 +44,18 @@ test("loadWorkflow takes the first dir with a file, else defaults", () => {
 	assert.equal(first.autoMode, true);
 	assert.equal(first.maxParallelStories, 3);
 });
+
+test("unknown keys are rejected and named", () => {
+	assert.throws(
+		() => parseWorkflow('{"maxRound":{"code":5}}', "typo.json"),
+		(err: Error) => err.message.includes("typo.json") && err.message.includes("maxRound"),
+	);
+	assert.throws(
+		() => parseWorkflow('{"maxRounds":{"cod":5}}', "typo.json"),
+		(err: Error) => err.message.includes("/maxRounds") && err.message.includes("cod"),
+	);
+	assert.throws(
+		() => parseWorkflow('{"roles":{"codee":"x"}}', "typo.json"),
+		(err: Error) => err.message.includes("/roles") && err.message.includes("codee"),
+	);
+});
