@@ -108,6 +108,71 @@ test("epicView builds the line, details and stuck flag from the epic state", () 
 	assert.equal(epicView({ state: { ...state, phase: "awaiting-approval" }, config: DEFAULT_WORKFLOW, auto: false, mergedPrs: merged }, false).line, "checkout-flow · awaiting approval");
 });
 
+test("tags show without an epic, and none show when both are off", () => {
+	const bar = (view: EpicView) => strip(tabBar(fakeManager([]), theme, "chat", 120, view));
+	const none = { stories: [] };
+	assert.match(bar({ ...none, auto: false, orchestrator: true }), /ORCH/);
+	assert.doesNotMatch(bar({ ...none, auto: false, orchestrator: true }), /AUTO/);
+	assert.match(bar({ ...none, auto: true, orchestrator: false }), /AUTO/);
+	assert.doesNotMatch(bar({ ...none, auto: true, orchestrator: false }), /ORCH/);
+	const off = bar({ ...none, auto: false, orchestrator: false });
+	assert.ok(!off.includes("AUTO") && !off.includes("ORCH"));
+	assert.deepEqual(epicView(undefined, true, true), { stories: [], auto: true, orchestrator: true });
+});
+
+test("a narrow bar cuts the epic line before the tags", () => {
+	const bar = tabBar(fakeManager([]), theme, "chat", 34, epic);
+	assert.equal(visibleWidth(bar), 34);
+	assert.ok(strip(bar).includes("AUTO") && strip(bar).includes("ORCH"));
+});
+
+test("narrow widths and CJK titles fit exactly; newlines in titles collapse", () => {
+	const wide: EpicView = { ...epic, stories: [{ id: "a", title: "购物车 总计\n合计\t页面", detail: "wave 2\n· code review", stuck: false }] };
+	const runs = [run("r1", "a"), run("r2", "zzz")];
+	for (const width of [30, 31, 100]) {
+		const lines = new AgentsView(theme, fakeManager(runs), () => [], () => 40, () => {}, () => {}, () => wide).render(width);
+		for (const line of lines) assert.equal(visibleWidth(line), width);
+		assert.ok(lines.every((l) => !l.includes("\n") && !l.includes("\t")));
+	}
+	const text = new AgentsView(theme, fakeManager(runs), () => [], () => 40, () => {}, () => {}, () => wide).render(100).map(strip);
+	assert.ok(text.some((l) => l.includes("a 购物车 总计 合计 页面")));
+});
+
+test("a run whose story is not in the epic goes under Other; no epic means no headings", () => {
+	const runs = [run("r1", "a"), run("r2", "gone")];
+	const text = new AgentsView(theme, fakeManager(runs), () => [], () => 40, () => {}, () => {}, () => epic).render(100).map(strip);
+	const other = text.findIndex((l) => l.includes("Other"));
+	assert.ok(other > 0 && text.findIndex((l) => l.includes("label r2")) > other);
+	let view: EpicView | undefined = epic;
+	const live = new AgentsView(theme, fakeManager(runs), () => [], () => 40, () => {}, () => {}, () => view);
+	assert.ok(live.render(100).map(strip).some((l) => l.includes("Cart totals")));
+	view = undefined;
+	const gone = live.render(100).map(strip);
+	assert.ok(!gone.some((l) => l.includes("Cart totals") || l.includes("Other")));
+	assert.ok(gone.some((l) => l.includes("label r2")));
+});
+
+test("epic() is read once per render", () => {
+	let calls = 0;
+	const view = new AgentsView(theme, fakeManager([run("r1", "a")]), () => [], () => 40, () => {}, () => {}, () => (calls++, epic));
+	calls = 0;
+	view.render(100);
+	assert.equal(calls, 1);
+});
+
+test("an orchestrator change refreshes the dashboard", async () => {
+	const { Orchestrator } = await import("../extensions/pstack/orchestrator.ts");
+	const orch = new Orchestrator({ live: undefined, call: () => undefined, bind() {}, unbind() {} } as never, fakeManager([]), {} as never, ".", () => "");
+	let refreshed = 0;
+	orch.onChange = () => refreshed++;
+	orch.setMode(false);
+	assert.equal(refreshed, 1);
+	orch.onChange = () => {
+		throw new Error("boom");
+	};
+	orch.setMode(true);
+});
+
 // ---- the redraw timer ----
 
 const realSet = globalThis.setInterval;
@@ -141,6 +206,28 @@ test("the redraw timer is cleared when nothing is mounted", () => {
 	const dash = mountDashboard(() => {}, fakeManager(runs), () => [], () => "tabs");
 	dash.refresh();
 	assert.equal(live.size, 0);
+});
+
+test("a factory called after refresh still gets its timer", () => {
+	const live = spyTimers();
+	let factory: ((tui: any, theme: any) => unknown) | undefined;
+	const dash = mountDashboard((f) => (factory = f as never), fakeManager([run("r1", undefined, { status: "running" })]), () => [], () => "tabs");
+	dash.refresh();
+	factory?.(fakeTui, theme);
+	assert.equal(live.size, 1);
+	dash.dispose();
+});
+
+test("the timer stops when the slot is unmounted", () => {
+	const live = spyTimers();
+	let factory: ((tui: any, theme: any) => any) | undefined;
+	const dash = mountDashboard((f) => (factory = f as never), fakeManager([run("r1", undefined, { status: "running" })]), () => [], () => "tabs");
+	dash.refresh();
+	const slot = factory?.(fakeTui, theme);
+	assert.equal(live.size, 1);
+	slot.dispose();
+	assert.equal(live.size, 0);
+	dash.dispose();
 });
 
 test("dispose clears the timer and unsubscribes", () => {

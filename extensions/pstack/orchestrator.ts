@@ -84,6 +84,8 @@ export class Orchestrator {
 	epic: EpicState | undefined;
 	/** Orchestrator mode: on by default in the main session. */
 	mode = true;
+	/** Called after the epic, auto mode or orchestrator mode changes, so the dashboard redraws. Set by the live session. */
+	onChange: (() => void) | undefined;
 	private mainRoot: string | undefined;
 	private config: WorkflowConfig = structuredClone(DEFAULT_WORKFLOW);
 	private autoOverride: boolean | undefined;
@@ -136,6 +138,14 @@ export class Orchestrator {
 		return this.mainRoot;
 	}
 
+	private changed(): void {
+		try {
+			this.onChange?.();
+		} catch {
+			// A dashboard redraw must not break the orchestrator.
+		}
+	}
+
 	/** Saves the epic. In auto mode an epic awaiting approval is approved first. Returns notes for the orchestrator. */
 	private commit(state: EpicState): string[] {
 		const notes: string[] = [];
@@ -145,6 +155,7 @@ export class Orchestrator {
 		}
 		this.epic = state;
 		saveEpic(this.mainRoot as string, state);
+		this.changed();
 		return notes;
 	}
 
@@ -209,6 +220,7 @@ export class Orchestrator {
 		}
 		if (!epic) {
 			this.epic = undefined;
+			this.changed();
 			return;
 		}
 		const notes = this.commit(recoverAfterRestart(epic));
@@ -233,6 +245,7 @@ export class Orchestrator {
 
 	setMode(on: boolean): void {
 		this.mode = on;
+		this.changed();
 		const pi = this.link.live;
 		if (!pi) return;
 		this.link.call("a tool change", () => {
@@ -548,6 +561,7 @@ export class Orchestrator {
 		}
 		this.root(ctx.cwd);
 		this.autoOverride = wanted === "on";
+		this.changed();
 		ctx.ui.notify(`pstack auto mode ${wanted}: ${wanted === "on" ? "approval and curator confirmation are skipped. Loop limits still stop stories, and nothing merges." : "the plan waits for /approve."}`, "info");
 		if (this.epic && this.autoOverride && this.epic.phase === "awaiting-approval") {
 			const notes = this.commit(this.epic);

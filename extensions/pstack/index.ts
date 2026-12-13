@@ -101,7 +101,8 @@ const prNumber = (url: string): string => {
 };
 
 /** What the dashboard shows of the epic: `checkout-flow · wave 2/3`, and per story `wave 2 · code review 2/3`. */
-export function epicView(board: Omit<Board, "roleRuns">, orchestrator: boolean): EpicView {
+export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false): EpicView {
+	if (!board) return { stories: [], auto, orchestrator };
 	const { state, config, mergedPrs } = board;
 	const stories = state.order.map((id) => state.stories[id]).filter(Boolean);
 	const waves = Math.max(0, ...stories.map((s) => s.wave));
@@ -111,7 +112,7 @@ export function epicView(board: Omit<Board, "roleRuns">, orchestrator: boolean):
 	const waiting = waitingOnMerge(state, mergedPrs);
 	return {
 		line,
-		auto: board.auto,
+		auto,
 		orchestrator,
 		stories: state.order.filter((id) => state.stories[id]).map((id) => {
 			const s = state.stories[id];
@@ -173,8 +174,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	let dashboard: ReturnType<typeof mountDashboard> | undefined;
 	const mount = (m: SubagentManager) => {
 		const epic = (): EpicView | undefined => {
-			const snapshot = core?.orchestrator.snapshot();
-			return snapshot ? epicView(snapshot, core?.orchestrator.mode === true) : undefined;
+			if (!core) return undefined;
+			return epicView(core.orchestrator.snapshot(), core.orchestrator.mode, core.orchestrator.auto());
 		};
 		dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout, epic);
 	};
@@ -207,9 +208,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			core.link.bind(pi);
 			manager = core.manager;
 			if (!dashboard) mount(manager);
+			const live = core;
+			live.orchestrator.onChange = () => dashboard?.refresh();
 			dashboard?.refresh();
 			if (found) found.orchestrator.adopt(ctx);
-			else await core.orchestrator.sessionStart(ctx);
+			else await live.orchestrator.sessionStart(ctx);
+			dashboard?.refresh();
 			return;
 		}
 		if (helperTools) {
@@ -243,6 +247,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		dashboard = undefined;
 		ui = undefined;
 		if (core) {
+			core.orchestrator.onChange = undefined;
 			core.link.unbind(pi);
 			core.orchestrator.detach();
 			core = undefined;

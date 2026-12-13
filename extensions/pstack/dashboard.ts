@@ -34,13 +34,16 @@ export const AGENTS_KEY = "alt+a";
 
 /** What the dashboard shows of the orchestrator's epic: built by index.ts, so this file knows nothing of epic state. */
 export interface EpicView {
-	/** `checkout-flow · wave 2/3`. */
-	line: string;
+	/** `checkout-flow · wave 2/3`. Absent while there is no epic. */
+	line?: string;
 	/** One entry per story, in epic order. `detail` is `wave 2 · code review 2/3` or `waiting on merge #12, #14`. */
 	stories: { id: string; title: string; detail: string; stuck: boolean }[];
 	auto: boolean;
 	orchestrator: boolean;
 }
+
+/** One line of text: newlines and tabs from model-written titles must not break a row. */
+const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 export function defaultLayout(): DashboardLayout {
 	const wanted = process.env.PSTACK_DASHBOARD?.trim().toLowerCase();
@@ -315,7 +318,10 @@ function fitLine(text: string, width: number): string {
 export function tabBar(manager: SubagentManager, t: Theme, active: "chat" | "agents", width: number, epic?: EpicView): string {
 	const tab = (name: string, on: boolean) => (on ? t.inverse(t.bold(` ${name} `)) : t.fg("muted", ` ${name} `));
 	const summary = t.fg("dim", agentsTitle(manager, t, "").replace(/^ · /, ""));
-	const tags = epic ? [t.fg("text", epic.line), epic.auto ? t.fg("warning", t.bold("AUTO")) : "", epic.orchestrator ? t.fg("accent", t.bold("ORCH")) : ""] : [];
+	// The tags come first so a narrow bar cuts the epic line, not them.
+	const tags = epic
+		? [epic.auto ? t.fg("warning", t.bold("AUTO")) : "", epic.orchestrator ? t.fg("accent", t.bold("ORCH")) : "", epic.line ? t.fg("text", oneLine(epic.line)) : ""]
+		: [];
 	const left = [tab("Chat", active === "chat"), tab("Agents", active === "agents"), ...tags.filter(Boolean), summary].join(" ");
 	const hint = t.fg("dim", `${AGENTS_KEY} switch`);
 	const gap = width - visibleWidth(left) - visibleWidth(hint) - 1;
@@ -339,19 +345,18 @@ export class AgentsView implements Component {
 		private readonly requestRender: () => void,
 		private readonly epic: () => EpicView | undefined = () => undefined,
 	) {
-		const runs = this.ordered();
+		const runs = this.ordered(this.epic());
 		const running = runs.findIndex((run) => run.status === "running");
 		this.selected = running >= 0 ? running : Math.max(0, runs.length - 1);
 	}
 
 	/** The runs in the order the tab lists them: grouped by story in epic order, then the runs of no story. */
-	private groups(): { heading?: { title: string; detail: string; stuck: boolean }; runs: SubagentRun[] }[] {
+	private groups(view: EpicView | undefined): { heading?: { title: string; detail: string; stuck: boolean }; runs: SubagentRun[] }[] {
 		const runs = this.manager.runs;
-		const view = this.epic();
-		if (!view) return [{ runs: [...runs] }];
+		if (!view || view.stories.length === 0) return [{ runs: [...runs] }];
 		const known = new Set(view.stories.map((story) => story.id));
 		const groups: ReturnType<AgentsView["groups"]> = view.stories.map((story) => ({
-			heading: { title: `${story.id} ${story.title}`, detail: story.detail, stuck: story.stuck },
+			heading: { title: oneLine(`${story.id} ${story.title}`), detail: oneLine(story.detail), stuck: story.stuck },
 			runs: runs.filter((run) => run.story === story.id),
 		}));
 		const other = runs.filter((run) => run.story === undefined || !known.has(run.story));
@@ -359,8 +364,8 @@ export class AgentsView implements Component {
 		return groups;
 	}
 
-	private ordered(): SubagentRun[] {
-		return this.groups().flatMap((group) => group.runs);
+	private ordered(view: EpicView | undefined): SubagentRun[] {
+		return this.groups(view).flatMap((group) => group.runs);
 	}
 
 	invalidate(): void {}
@@ -368,14 +373,15 @@ export class AgentsView implements Component {
 	render(width: number): string[] {
 		const t = this.theme;
 		const height = Math.max(4, this.height());
-		const runs = this.ordered();
+		const epic = this.epic();
+		const runs = this.ordered(epic);
 		this.selected = Math.min(this.selected, Math.max(0, runs.length - 1));
 
 		const body: string[] = [];
 		let selectedTop = 0;
 		let selectedBottom = 0;
 		let index = 0;
-		for (const group of this.groups()) {
+		for (const group of this.groups(epic)) {
 			if (group.heading) {
 				if (body.length > 0) body.push("");
 				const { title, detail, stuck } = group.heading;
@@ -406,7 +412,7 @@ export class AgentsView implements Component {
 
 		const keys = ["↑↓ select", "enter report", "s stop", "c clear finished", `esc/${AGENTS_KEY} chat`];
 		return [
-			tabBar(this.manager, t, "agents", width, this.epic()),
+			tabBar(this.manager, t, "agents", width, epic),
 			t.fg("borderMuted", "─".repeat(width)),
 			...shown.map((line) => fitLine(line, width)),
 			fitLine(t.fg("dim", ` ${keys.join(" · ")}`), width),
@@ -414,7 +420,7 @@ export class AgentsView implements Component {
 	}
 
 	handleInput(data: string): void {
-		const runs = this.ordered();
+		const runs = this.ordered(this.epic());
 		const run = runs[this.selected];
 		if (matchesKey(data, "escape") || matchesKey(data, "tab") || matchesKey(data, AGENTS_KEY) || data === "q") {
 			this.close(undefined);
@@ -473,6 +479,10 @@ export function mountDashboard(
 		timer = undefined;
 	};
 
+	const ensureTimer = () => {
+		if (!disposed && !timer && manager.running().length > 0) timer = setInterval(tick, 200);
+	};
+
 	const tick = () => {
 		// Nothing mounted (the widget was replaced or never shown): there is nothing to redraw.
 		if (!current) {
@@ -528,16 +538,19 @@ export function mountDashboard(
 					dispose: () => {
 						sideOverlay.hide();
 						barOverlay.hide();
-						if (current?.slot === slot) current = undefined;
+						if (current?.slot === slot) {
+							current = undefined;
+							stopTimer();
+						}
 					},
 				};
 				current = { slot, tui };
+				// Pi calls this factory inside setWidget today; a host that calls it later still gets its redraw timer.
+				ensureTimer();
 				return slot;
 			});
 		}
-		if (manager.running().length > 0 && !timer) {
-			timer = setInterval(tick, 200);
-		}
+		ensureTimer();
 		tick();
 	};
 
