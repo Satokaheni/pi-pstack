@@ -1,0 +1,96 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { approve, checkSpawn, recordSpawn, startEpic } from "../extensions/pstack/epic.ts";
+import {
+	ensureExcluded,
+	epicDir,
+	lessonsFile,
+	loadActiveEpic,
+	mainCheckoutRoot,
+	recoverAfterRestart,
+	saveEpic,
+} from "../extensions/pstack/store.ts";
+import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
+
+const git = (cwd: string, ...args: string[]): string =>
+	execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+let base: string;
+let repo: string;
+let wt: string;
+
+before(() => {
+	base = realpathSync(mkdtempSync(join(tmpdir(), "pstack-store-")));
+	repo = join(base, "repo");
+	wt = join(base, "wt");
+	mkdirSync(repo);
+	git(repo, "init", "-q");
+	git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+	git(repo, "worktree", "add", "-q", "-b", "story", wt);
+});
+
+after(() => {
+	try {
+		git(repo, "worktree", "remove", "--force", wt);
+	} catch {}
+	rmSync(base, { recursive: true, force: true });
+});
+
+const same = (a: string | undefined, b: string): void =>
+	assert.equal(a && realpathSync(a).toLowerCase(), realpathSync(b).toLowerCase());
+
+test("main root from a worktree", () => {
+	same(mainCheckoutRoot(wt), repo);
+	same(mainCheckoutRoot(repo), repo);
+	assert.equal(mainCheckoutRoot(base), undefined);
+});
+
+test("exclude added once", () => {
+	ensureExcluded(repo);
+	ensureExcluded(repo);
+	const file = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info", "exclude");
+	const lines = readFileSync(file, "utf8").split(/\r?\n/).filter((l) => l === ".pi/pstack/");
+	assert.equal(lines.length, 1);
+});
+
+test("paths live under the main checkout", () => {
+	assert.equal(epicDir("/r", "e1").replaceAll("\\", "/"), "/r/.pi/pstack/epics/e1");
+	assert.equal(lessonsFile("/r").replaceAll("\\", "/"), "/r/.pi/pstack/lessons-learned.md");
+});
+
+test("save and load active epic", () => {
+	const old = startEpic("old one", "small", Date.UTC(2026, 0, 1));
+	const newer = startEpic("newer one", "small", Date.UTC(2026, 5, 1));
+	const done = { ...startEpic("finished", "small", Date.UTC(2026, 10, 1)), phase: "done" as const };
+	saveEpic(repo, old);
+	saveEpic(repo, newer);
+	saveEpic(repo, done);
+	mkdirSync(epicDir(repo, "corrupt"), { recursive: true });
+	writeFileSync(join(epicDir(repo, "corrupt"), "state.json"), "{not json");
+	assert.deepEqual(loadActiveEpic(repo), newer);
+	assert.deepEqual(readdirSync(epicDir(repo, newer.slug)), ["state.json"]);
+	assert.equal(loadActiveEpic(base), undefined);
+});
+
+test("recover clears running but keeps stage", () => {
+	// Built through the public API, then the story is moved to code-review directly.
+	let state = approve(startEpic("recover me", "tiny", Date.UTC(2026, 11, 12)), DEFAULT_WORKFLOW);
+	state.stories.s1.stage = "code-review";
+	state.stories.s1.rounds = { code: 1 };
+	state = recordSpawn(state, "code-review", "s1", "a3");
+	assert.deepEqual(state.stories.s1.running, ["a3"]);
+	state.running = ["e1"];
+	const before = structuredClone(state);
+
+	const recovered = recoverAfterRestart(state);
+	assert.deepEqual(state, before, "input is not mutated");
+	assert.deepEqual(recovered.stories.s1.running, []);
+	assert.deepEqual(recovered.running, []);
+	assert.equal(recovered.stories.s1.stage, "code-review");
+	assert.deepEqual(recovered.stories.s1.rounds, { code: 1 });
+	assert.deepEqual(checkSpawn(recovered, DEFAULT_WORKFLOW, "code-review", "s1", false), { ok: true });
+});
