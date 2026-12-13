@@ -144,6 +144,16 @@ test("the user is told when workflow.json changes auto mode or the orchestrator'
 	assert.match(note, /orchestratorAllowTools \[\] → \[edit\]/);
 });
 
+test("before each shell command the shared empty gh config folder is emptied again", async () => {
+	const { start, emit, ctx } = setup();
+	await start();
+	const ghDir = join(dirs.home, ".pi", "agent", "pstack", "no-gh-config");
+	mkdirSync(ghDir, { recursive: true });
+	writeFileSync(join(ghDir, "hosts.yml"), "github.com:\n  user: me\n");
+	assert.equal(await emit("tool_call", toolCall("bash", { command: "ls" }), ctx), undefined);
+	assert.deepEqual(readdirSync(ghDir), []);
+});
+
 // ---- merging and remote branch deletion, in every session ----
 
 test("merges and remote branch deletions are blocked in the main session, in either mode", async () => {

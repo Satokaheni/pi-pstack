@@ -172,7 +172,7 @@ test("draft PR is marked ready instead of opening another", async () => {
 	await message;
 	assert.equal(calls.prs.length, 0);
 	assert.ok(calls.exec.some((c) => c.file === "gh" && c.args.join(" ") === `pr ready ${url}`));
-	assert.ok(calls.exec.some((c) => c.file === "git" && c.args.join(" ") === "push -u origin pstack/s1"));
+	assert.ok(calls.exec.some((c) => c.file === "git" && c.args.join(" ") === "push --no-verify -u origin refs/heads/pstack/s1:refs/heads/pstack/s1"));
 	assert.equal(readState(state.slug).stories.s1.stage, "done");
 });
 

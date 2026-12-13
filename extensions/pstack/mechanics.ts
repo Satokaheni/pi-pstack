@@ -2,7 +2,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
+import { emptyGhConfigDir, trustedEnv, trustedGitArgs, trustedRepoProblem, USER_ENV, withoutCredentials } from "./credentials.ts";
 import type { EpicState, StoryState } from "./epic.ts";
 
 const MAX_OUTPUT = 64 * 1024;
@@ -128,10 +128,15 @@ export interface ToolOutput {
 }
 
 /** Runs git or gh with the user's saved credentials, no prompts and a 120 s timeout. Never rejects: a failure is in `error`. */
-export function runTool(file: string, args: string[], cwd: string): Promise<ToolOutput> {
+export async function runTool(file: string, args: string[], cwd: string): Promise<ToolOutput> {
+	// git and gh run with the user's credentials: first make sure the repository cannot hand them a command or a target.
+	const git = file === "git";
+	if (git || file === "gh") {
+		const problem = await trustedRepoProblem(file, args, cwd);
+		if (problem) return { stdout: "", stderr: "", error: new Error(problem) };
+	}
 	return new Promise((resolve) => {
-		const env = { ...USER_ENV, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" };
-		execFile(file, args, { cwd, env, timeout: 120_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+		execFile(file, git ? trustedGitArgs(args) : args, { cwd, env: trustedEnv(), timeout: 120_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
 			resolve({ stdout: String(stdout), stderr: String(stderr), error: error ?? undefined });
 		});
 	});
@@ -148,7 +153,8 @@ export interface OpenPrOptions {
 
 /** Pushes the branch and opens a PR with gh. Returns the PR URL. Never merges. */
 export async function openPr(opts: OpenPrOptions): Promise<string> {
-	const push = await runTool("git", ["push", "-u", "origin", opts.branch], opts.cwd);
+	// An explicit refspec: no remote.origin.push mapping applies, and --no-verify runs no pre-push hook.
+	const push = await runTool("git", ["push", "--no-verify", "-u", "origin", `refs/heads/${opts.branch}:refs/heads/${opts.branch}`], opts.cwd);
 	if (push.error) throw new Error(`git push failed: ${push.stderr}${push.stdout}${push.error.message}`.trim());
 	const dir = mkdtempSync(join(tmpdir(), "pstack-pr-"));
 	try {

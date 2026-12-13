@@ -268,6 +268,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			// The issue writer is the one role with the user's GitHub credentials.
 			const problem = stage === "issues" ? (event.toolName === "bash" ? issueWriterProblem(command) : "PowerShell") : undefined;
 			if (problem) return { block: true, reason: `${ISSUE_REASON} Refused: ${problem}.` };
+			// The shared empty gh config folder must still be empty: an earlier command could have written a hosts.yml into it.
+			emptyGhConfigDir(deps.home);
 		}
 		if (helperTools) {
 			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;

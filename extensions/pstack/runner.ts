@@ -2,7 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
+import { assertTrustedRepo, emptyGhConfigDir, trustedEnv, trustedGitArgs, withoutCredentials } from "./credentials.ts";
 import type { ResultStage } from "./workflow.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
@@ -93,8 +93,10 @@ export function slugify(text: string): string {
 	);
 }
 
+/** The extension's own git: no hooks, no fsmonitor, and not in a repo whose local config could run a command. */
 function git(args: string[], cwd: string): string {
-	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	assertTrustedRepo(cwd);
+	return execFileSync("git", trustedGitArgs(args), { cwd, env: trustedEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 export function createWorktree(cwd: string, label: string, id: string, base?: string): { branch: string; dir: string } {

@@ -195,7 +195,7 @@ export class Effects {
 			}
 			if (s.prUrl && s.draft) {
 				// The story already has a draft PR: push the new commits, and mark it ready when the story passed.
-				await this.tool("git", ["push", "-u", "origin", s.branch], s.worktree);
+				await this.tool("git", ["push", "--no-verify", "-u", "origin", `refs/heads/${s.branch}:refs/heads/${s.branch}`], s.worktree);
 				if (!draft) await this.tool("gh", ["pr", "ready", s.prUrl], s.worktree);
 				url = s.prUrl;
 			} else {

@@ -38,6 +38,8 @@ After the script finishes:
 
 To get only the pstack package: `pi install git:github.com/Satokaheni/pi-pstack`
 
+After you update pstack, restart Pi. `/reload` keeps the running session's pstack code, so a fix (a safety fix included) applies only after a restart.
+
 ## The dashboard
 
 When a subagent starts, a tab bar appears on the top line of Pi:
@@ -92,9 +94,11 @@ A story that hits its round limit is stuck. pstack opens a draft PR with the wor
 pstack keeps agents from merging pull requests and deleting remote branches in two layers:
 
 1. **No credentials.** Every subagent, and the main session's `bash` and `powershell` while orchestrator mode is on, runs without your GitHub credentials: no `GH_TOKEN` or `GITHUB_TOKEN`, `gh` pointed at an empty config folder, git's credential helper cleared, and no ssh for git. pstack pushes story branches and opens PRs itself, with your credentials. The issue writer is the one role that keeps them, and its `bash` runs only `gh repo view`, `gh label list`, `gh issue create|view|list` and `gh api` reads of an issue or its sub-issue link.
-2. **A command guard.** In every session and mode, pstack refuses the commands it recognizes as a merge or a remote branch deletion: `gh pr merge`, GraphQL merge and ref mutations, pushes that delete, prune or write a branch other than a `pstack/` story branch, aliases, shells reading their program from stdin, interpreter one-liners and web calls to the GitHub API that merge, and any tool whose name says it merges or deletes a branch.
+2. **A command guard.** In every session and mode, pstack refuses the commands it recognizes as a merge or a remote branch deletion: `gh pr merge`, GraphQL merge and ref mutations, pushes that delete, prune or write a branch other than a `pstack/` story branch, aliases, shells reading their program from stdin, interpreter one-liners and web calls to the GitHub API that merge, and any tool whose name says it merges or deletes a branch. It also refuses commands that name the credential environment variables or reset the environment, `git -c` and `git config` settings beyond display and identity, and `gh` or `git` calls whose command or options sit in a shell variable.
 
-Both are best effort. The guard reads command text, and an agent that can write a file can write a script it cannot read. Credentials can still be reachable in ways pstack does not control, such as a token inside a remote URL or a credentials file an agent reads directly. With orchestrator mode off, the main session keeps your credentials, because you drive it. The real backstop is on GitHub: protect your default branch, and require a review before merging.
+pstack's own pushes and PR calls, which do hold your credentials, run no hooks and no fsmonitor, push an explicit refspec with `--no-verify`, and refuse to run at all while the repository's own git config sets a credential helper, an ssh command, a URL rewrite, a push refspec, an include or another command, or while `origin` is not a network URL.
+
+Both layers are best effort. The credential-free environment is a set of environment variables, so code that can undo them can get your credentials back. The guard reads command text, and an agent that can write a file can write a script it cannot read, and that script can undo the environment. Credentials can still be reachable in ways pstack does not control, such as a token inside a remote URL or a credentials file an agent reads directly. With orchestrator mode off, the main session keeps your credentials, because you drive it. The real backstop is on GitHub: protect your default branch, and require a review before merging.
 
 ### Roles and workflow files
 

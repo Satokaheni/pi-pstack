@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -77,4 +77,12 @@ test("subagents start without credentials; only a credentialed spawn keeps them"
 	const issues = childEnv("a3", { label: "l", agent: "issue-writer", prompt: "", cwd: ".", readonly: true, background: false, depth: 0, role: "issue-writer", credentials: true }, base, "/empty");
 	assert.equal(issues.GH_TOKEN, "t");
 	assert.equal(issues.GH_CONFIG_DIR, undefined);
+});
+
+test("the shared empty gh config folder is emptied again when anything was written into it", () => {
+	const home = join(dir, "home");
+	const ghDir = emptyGhConfigDir(home);
+	writeFileSync(join(ghDir, "hosts.yml"), "github.com:\n  user: me\n");
+	assert.equal(emptyGhConfigDir(home), ghDir);
+	assert.deepEqual(readdirSync(ghDir), []);
 });
