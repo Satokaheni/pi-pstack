@@ -37,7 +37,7 @@ import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForStage } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
-import { mainCheckoutRoot } from "./store.ts";
+import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, type Loop, loadWorkflow, type ResultStage } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -227,6 +227,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		if (!subagentId) {
 			const root = mainCheckoutRoot(ctx.cwd);
+			// Before anything writes .pi/pstack/ (pstack.log first), keep it out of git status.
+			if (root) ensureExcluded(root);
 			const key = root ?? path.resolve(ctx.cwd);
 			const found = cores().get(key);
 			// A core made by an older pstack (before a /reload) has no rubber ducks yet.

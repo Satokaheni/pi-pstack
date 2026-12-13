@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
@@ -77,6 +77,14 @@ test("second epic refused", async () => {
 	const status = await tool("epic", { action: "status" });
 	assert.match(status, /2026-12-12-checkout-flow/);
 	assert.match(readFileSync(join(dirs.repo, ".git", "info", "exclude"), "utf8"), /\.pi\/pstack\//);
+});
+
+test("the main checkout excludes .pi/pstack/ as soon as the session starts, before pstack.log is written", async () => {
+	const exclude = join(dirs.repo, ".git", "info", "exclude");
+	if (existsSync(exclude)) writeFileSync(exclude, "");
+	const { start } = setup();
+	await start();
+	assert.match(readFileSync(exclude, "utf8"), /\.pi\/pstack\//);
 });
 
 test("submit_result only in staged subagents", () => {
