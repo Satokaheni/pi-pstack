@@ -46,7 +46,7 @@ When a subagent starts, a tab bar appears on the top line of Pi:
  Chat   Agents  2 running · 1 PR ready · $0.08                       alt+a switch
 ```
 
-Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagent's playbook step, progress bar, model, elapsed time, cost, branch and report headline. A subagent shows **PR ready** with its link once it opens a pull request and finishes. The link is clickable: click it in Pi's default fullscreen mode, or ctrl+click it in regular mode.
+Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagent's playbook step, progress bar, model, elapsed time, cost, branch and report headline. A subagent shows **PR ready** with its link once it opens a pull request and finishes. pstack checks the PR with `gh` every minute, so it switches to **PR closed** or **PR merged** when that happens on GitHub. The link is clickable: click it in Pi's default fullscreen mode, or ctrl+click it in regular mode.
 
 | Key | Agents tab |
 | --- | --- |

@@ -136,7 +136,7 @@ function runFacts(run: SubagentRun): string[] {
 
 function agentsTitle(manager: SubagentManager, t: Theme, name = "pstack agents"): string {
 	const running = manager.running().length;
-	const ready = manager.runs.filter((run) => run.prUrl && run.status === "done").length;
+	const ready = manager.runs.filter((run) => run.status === "done" && hasOpenPr(run)).length;
 	const cost = manager.runs.reduce((sum, run) => sum + run.cost, 0);
 	const facts = [
 		running ? `${running} running` : "idle",
@@ -160,14 +160,28 @@ function prLink(url: string, t: Theme, text = url.replace(/^https:\/\//, "")): s
 	return hyperlink(t.fg("mdLink", text), url);
 }
 
-function rowProgress(run: SubagentRun, t: Theme): string {
-	if (run.status === "done" && run.prUrl) return `${t.fg("success", t.bold("PR ready"))}  ${prLink(run.prUrl, t)}`;
+/** A PR counts as open until GitHub says it was closed or merged (or when gh cannot tell). */
+function hasOpenPr(run: SubagentRun): boolean {
+	return Boolean(run.prUrl) && run.prState !== "closed" && run.prState !== "merged";
+}
+
+/** PR ready / PR opened while open, PR closed or PR merged once GitHub says so. */
+function prLabel(run: SubagentRun, t: Theme): string {
+	if (run.prState === "closed") return t.fg("warning", t.bold("PR closed"));
+	if (run.prState === "merged") return t.fg("accent", t.bold("PR merged"));
+	const label = run.status === "running" ? t.fg("success", "PR opened") : t.fg("success", t.bold("PR ready"));
+	return run.prState === "draft" ? `${label}${t.fg("dim", " · draft")}` : label;
+}
+
+/** One line of progress. `withPr` false leaves the PR of an unfinished run to a line of its own. */
+function rowProgress(run: SubagentRun, t: Theme, withPr = true): string {
+	if (run.status === "done" && run.prUrl) return `${prLabel(run, t)}  ${prLink(run.prUrl, t)}`;
 	if (run.status === "done") return `${t.fg("success", "done")}  ${t.fg("dim", reportHeadline(run.output))}`;
 	if (run.status === "failed") return `${t.fg("error", "failed")}  ${t.fg("dim", run.error ?? "")}`;
 	if (run.status === "stopped") return t.fg("warning", "stopped");
 
 	const parts: string[] = [];
-	if (run.prUrl) parts.push(hyperlink(t.fg("success", "PR opened"), run.prUrl));
+	if (run.prUrl && withPr) parts.push(hyperlink(prLabel(run, t), run.prUrl));
 	if (run.step) {
 		const { index, total, playbook, text } = run.step;
 		if (playbook) parts.push(t.fg("muted", playbook));
@@ -255,7 +269,7 @@ export class SidePanel implements Component {
 		const indent = (text: string) => `  ${text}`;
 
 		if (run.status === "done" && run.prUrl) {
-			lines.push(indent(t.fg("success", t.bold("PR ready"))), indent(prLink(run.prUrl, t)));
+			lines.push(indent(prLabel(run, t)), indent(prLink(run.prUrl, t)));
 		} else if (run.status === "done") {
 			lines.push(indent(`${t.fg("success", "done")} ${t.fg("dim", reportHeadline(run.output))}`));
 		} else if (run.status === "failed") {
@@ -265,7 +279,6 @@ export class SidePanel implements Component {
 		} else if (run.step) {
 			const { index, total, playbook, text } = run.step;
 			const head: string[] = [];
-			if (run.prUrl) head.push(hyperlink(t.fg("success", "PR opened"), run.prUrl));
 			if (playbook) head.push(t.fg("muted", playbook));
 			if (index && total) {
 				const filled = Math.min(total, Math.max(0, index));
@@ -277,6 +290,8 @@ export class SidePanel implements Component {
 		} else {
 			lines.push(indent(t.fg("dim", run.activity ?? "starting…")));
 		}
+		// A PR opened before the run finished gets its label and link on lines of their own.
+		if (run.status !== "done" && run.prUrl) lines.push(indent(prLabel(run, t)), indent(prLink(run.prUrl, t)));
 		lines.push(indent(t.fg("dim", runFacts(run).join(" · "))));
 		return lines;
 	}
@@ -384,7 +399,8 @@ export class AgentsView implements Component {
 		const gap = width - visibleWidth(head) - visibleWidth(facts) - 1;
 		const lines = [gap >= 2 ? `${head}${" ".repeat(gap)}${facts}` : head];
 		const indent = (text: string) => `    ${text}`;
-		lines.push(indent(rowProgress(run, t)));
+		lines.push(indent(rowProgress(run, t, false)));
+		if (run.status !== "done" && run.prUrl) lines.push(indent(`${prLabel(run, t)}  ${prLink(run.prUrl, t)}`));
 		// A plain "done" row already shows the headline; a PR row shows the link there instead.
 		if (run.status === "done" && run.prUrl && run.output.trim()) {
 			for (const line of wrapTextWithAnsi(t.fg("dim", reportHeadline(run.output)), width - 5).slice(0, 2)) lines.push(indent(line));

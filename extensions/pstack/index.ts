@@ -16,6 +16,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { resolveModel, shortModel } from "./models.ts";
+import { watchPrStates } from "./pr-state.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -78,6 +79,8 @@ export default function pstack(pi: ExtensionAPI) {
 	let layout: DashboardLayout = defaultLayout();
 	const dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), manager, () => todos, () => layout);
 	manager.subscribe(() => dashboard.refresh());
+	// Subagents report their PR; only the session that shows the dashboard asks GitHub how it stands.
+	if (!subagentId) watchPrStates(manager);
 
 	pi.on("session_start", async (_event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;

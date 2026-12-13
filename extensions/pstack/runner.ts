@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
+/** A pull request's state on GitHub, as `gh pr view` last reported it. */
+export type PrState = "open" | "draft" | "closed" | "merged";
 
 export interface StepReport {
 	text: string;
@@ -29,6 +31,7 @@ export interface SubagentRun {
 	step?: StepReport;
 	activity?: string;
 	prUrl?: string;
+	prState?: PrState;
 	cost: number;
 	turns: number;
 	output: string;
@@ -154,6 +157,18 @@ export class SubagentManager {
 
 	running(): SubagentRun[] {
 		return this.runs.filter((run) => run.status === "running");
+	}
+
+	/** Record a PR's state on every run that links to it. */
+	setPrState(url: string, state: PrState): void {
+		let changed = false;
+		for (const run of this.runs) {
+			if (run.prUrl === url && run.prState !== state) {
+				run.prState = state;
+				changed = true;
+			}
+		}
+		if (changed) this.changed();
 	}
 
 	clearFinished(): void {
