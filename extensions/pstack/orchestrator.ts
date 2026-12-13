@@ -128,11 +128,37 @@ export class Orchestrator {
 		return configDirs(this.mainRoot, this.deps.home, this.pkgDir);
 	}
 
-	/** Reads workflow.json and the role files again, so edits apply without a restart. Throws on a bad file. */
+	/**
+	 * Reads workflow.json and the role files again, so edits apply without a restart. Throws on a bad file.
+	 * A writer subagent can edit these files too, so a change to the approval gate, the orchestrator's tools or a role's
+	 * model is shown to the user.
+	 */
 	private settings(): { config: WorkflowConfig; roles: Map<string, Role> } {
 		const dirs = this.dirs();
 		this.config = loadWorkflow(dirs);
-		return { config: this.config, roles: loadRoles(dirs) };
+		const roles = loadRoles(dirs);
+		this.noticeSettingChanges(roles);
+		return { config: this.config, roles };
+	}
+
+	/** The settings last read, to tell the user what changed. */
+	private lastSettings: Map<string, string> | undefined;
+
+	private noticeSettingChanges(roles: Map<string, Role>): void {
+		const now = new Map<string, string>([
+			["autoMode", String(this.config.autoMode)],
+			["orchestratorAllowTools", `[${this.config.orchestratorAllowTools.join(", ")}]`],
+		]);
+		for (const [name, role] of roles) now.set(`role ${name}`, `${role.model}${role.thinking ? `:${role.thinking}` : ""}${role.readonly ? " readonly" : ""}`);
+		const before = this.lastSettings;
+		this.lastSettings = now;
+		if (!before) return;
+		const changed = [...new Set([...before.keys(), ...now.keys()])]
+			.filter((key) => before.get(key) !== now.get(key))
+			.map((key) => `${key} ${before.get(key) ?? "unset"} → ${now.get(key) ?? "unset"}`);
+		if (changed.length === 0) return;
+		const text = `pstack: workflow.json changed or a role file changed since pstack last read them: ${changed.join("; ")}. A subagent may have written it; check .pi/pstack/ if you did not.`;
+		this.ui?.notify(text, "warning");
 	}
 
 	private root(cwd: string): string | undefined {

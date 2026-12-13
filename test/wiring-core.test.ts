@@ -129,6 +129,21 @@ test("orchestrator mode keeps only allowed tools, plus workflow.json orchestrato
 	assert.equal(await emit("tool_call", toolCall("mcp__fs__write_file", {}), ctx), undefined);
 });
 
+test("the user is told when workflow.json changes auto mode or the orchestrator's extra tools mid-session", async () => {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	const workflow = join(dirs.repo, ".pi", "pstack", "workflow.json");
+	writeFileSync(workflow, JSON.stringify({ autoMode: false }));
+	const { start, tool, calls } = setup();
+	await start();
+	await tool("epic", { action: "status" });
+	assert.ok(!calls.notes.some((n) => /workflow\.json changed/.test(n)), calls.notes.join("\n"));
+	writeFileSync(workflow, JSON.stringify({ autoMode: true, orchestratorAllowTools: ["edit"] }));
+	await tool("epic", { action: "start", name: "Checkout flow", size: "small" });
+	const note = calls.notes.find((n) => /workflow\.json changed/.test(n)) ?? "";
+	assert.match(note, /autoMode false → true/);
+	assert.match(note, /orchestratorAllowTools \[\] → \[edit\]/);
+});
+
 // ---- merging and remote branch deletion, in every session ----
 
 test("merges and remote branch deletions are blocked in the main session, in either mode", async () => {
