@@ -1,20 +1,26 @@
 export const ORCHESTRATOR_REMOVED_TOOLS = ["edit", "write"] as const;
 
 const SIMPLE_WRITERS = new Set(["tee", "rm", "rmdir", "mv", "cp", "mkdir", "touch", "chmod", "chown", "ln", "npx", "bunx"]);
-const GIT_WRITES = new Set(["add", "commit", "checkout", "switch", "reset", "restore", "apply", "stash", "merge", "rebase", "push", "cherry-pick", "am"]);
+const GIT_WRITES = new Set(["add", "commit", "checkout", "switch", "reset", "restore", "apply", "stash", "merge", "rebase", "push", "cherry-pick", "am", "rm", "clean", "pull", "mv", "revert", "worktree"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
-const PACKAGE_WRITES = new Set(["install", "add", "remove", "i", "uninstall"]);
+const PACKAGE_WRITES = new Set(["install", "add", "remove", "i", "uninstall", "ci", "update", "exec"]);
 const SCRIPT_RUNNERS = new Set(["python", "python3", "py", "node"]);
 const WRAPPERS = new Set(["sudo", "env", "command", "nohup", "time", "exec"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"]);
 const SHELL_BODY_FLAGS = new Set(["-c", "-command", "/c", "/k"]);
 const XARGS_VALUE_OPTIONS = new Set(["-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"]);
 const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
-const NON_FILE_TARGETS = new Set(["/dev/null", "NUL", "nul", "&1", "&2"]);
+const COMPOUND_KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "(", "{"]);
+const NON_FILE_TARGETS = new Set(["/dev/stdout", "/dev/stderr", "/dev/null", "NUL", "nul", "&1", "&2"]);
 
 interface Segment {
 	words: string[];
 	redirectsToFile: boolean;
+}
+
+/** A single & that backgrounds a job, not part of >&, <&, &> or &&. */
+function isBackgroundAmp(command: string, i: number, current: string): boolean {
+	return command[i + 1] !== ">" && !current.endsWith(">") && !current.endsWith("<");
 }
 
 /** Splits on && || ; | (and newlines) outside quotes. Keeps quotes in the text. */
@@ -35,7 +41,7 @@ function splitSegments(command: string): string[] {
 		} else if (c === "'" || c === '"') {
 			quote = c;
 			current += c;
-		} else if (c === ";" || c === "\n" || (c === "&" && command[i + 1] === "&") || (c === "|" && current.endsWith(">") === false)) {
+		} else if (c === ";" || c === "\n" || (c === "&" && (command[i + 1] === "&" || isBackgroundAmp(command, i, current))) || (c === "|" && current.endsWith(">") === false)) {
 			if (c === "&" || (c === "|" && command[i + 1] === "|")) i++;
 			segments.push(current);
 			current = "";
@@ -164,7 +170,13 @@ function firstPositional(args: string[], valueOptions: string[] = []): string | 
 function segmentWrites(segment: Segment): boolean {
 	if (segment.redirectsToFile) return true;
 	const words = [...segment.words];
-	while (words.length > 0 && (/^[A-Za-z_]\w*=/.test(words[0]) || WRAPPERS.has(baseName(words[0])))) words.shift();
+	for (;;) {
+		if (words.length > 0) words[0] = words[0].replace(/^[({]+(?=.)/, "");
+		const first = words[0];
+		if (first === undefined) break;
+		if (/^[A-Za-z_]\w*=/.test(first) || WRAPPERS.has(baseName(first)) || COMPOUND_KEYWORDS.has(first)) words.shift();
+		else break;
+	}
 	if (words.length === 0) return false;
 	const cmd = baseName(words[0]);
 	const args = words.slice(1);
