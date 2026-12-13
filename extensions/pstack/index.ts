@@ -17,7 +17,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
-import { DUCK_ROLE, Ducks } from "./duck.ts";
+import { DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
@@ -169,7 +169,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		return core;
 	};
 	const orchestrator = (): Orchestrator => requireCore().orchestrator;
-	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step"]) : undefined;
+	// A read-only role run (the rubber duck) keeps its submit_result.
+	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step", ...(isStage(stage) ? ["submit_result"] : [])]) : undefined;
 	let todos: TodoItem[] = [];
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
@@ -183,6 +184,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	};
 	if (manager) mount(manager);
 
+	const makeDucks = (m: SubagentManager, link: PiLink): Ducks => new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home });
+
 	const newCore = (key: string, root: string | undefined): Core => {
 		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
 		const m =
@@ -195,7 +198,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			link,
 			manager: m,
 			orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report),
-			ducks: new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home }),
+			ducks: makeDucks(m, link),
 			stopWatch: () => {},
 		};
 		// Subagents report their PR; only the main session asks GitHub how it stands.
@@ -213,6 +216,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const root = mainCheckoutRoot(ctx.cwd);
 			const key = root ?? path.resolve(ctx.cwd);
 			const found = cores().get(key);
+			// A core made by an older pstack (before a /reload) has no rubber ducks yet.
+			if (found) found.ducks ??= makeDucks(found.manager, found.link);
 			core = found ?? newCore(key, root);
 			core.link.bind(pi);
 			manager = core.manager;
@@ -446,6 +451,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			description:
 				"Ask the user one or more questions, each with optional choices and your recommendation (pstack's Cursor `AskQuestion`). Needs duck_run: a finished rubber duck run that started after your previous ask_user. The user sees each recommendation and the duck's second opinion.",
 			promptSnippet: "Ask the user questions with optional choices and your recommendation, after a rubber duck run (pstack's Cursor `AskQuestion`).",
+			// Parallel asks would race for one duck run: Pi runs a message's tool calls one by one when this tool is among them.
+			executionMode: "sequential",
 			promptGuidelines: [
 				'Ask the user only through ask_user. First spawn task with role "rubber-duck" on the decision, options, your recommendation and the facts; then pass its id as duck_run.',
 			],
@@ -462,10 +469,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			}),
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 				const shared = requireCore();
-				// Picking Approve is the user's own approval, like typing /approve.
-				const onAnswer = (question: { options?: string[]; allow_multiple?: boolean }, answer: string) =>
-					answer === "Approve" && !question.allow_multiple && question.options?.includes("Approve") ? shared.orchestrator.approvedByUser() : [];
-				return text(await shared.ducks.ask(params, ctx.hasUI ? ctx.ui : undefined, onAnswer));
+				// Only the plan question (options exactly Approve, Change, Re-plan) approves: picking Approve is the user's own approval, like /approve.
+				const hooks = {
+					note: (question: Parameters<typeof isPlanQuestion>[0]) => (isPlanQuestion(question) ? shared.orchestrator.planLine() : undefined),
+					onAnswer: (question: Parameters<typeof isPlanQuestion>[0], answer: string) =>
+						answer === "Approve" && isPlanQuestion(question) ? shared.orchestrator.approvedByUser() : [],
+				};
+				return text(await shared.ducks.ask(params, ctx.hasUI ? ctx.ui : undefined, ctx.model?.provider, hooks));
 			},
 		});
 	}

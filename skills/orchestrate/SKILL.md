@@ -122,7 +122,7 @@ When a loop hits its round limit, the extension marks the story `stuck`, opens a
 
 After the report, run the rubber duck on it and ask through `ask_user` which way to resolve it, with your recommendation; options `pass`, `retry` and `drop`. The extension does not act on that answer: tell the user to type the matching `/story` command.
 
-Never pass, retry or drop a story yourself. In auto mode, report it and continue with the other stories. Ask (duck first) only when nothing else can run and the stuck story still holds up the epic.
+Never pass, retry or drop a story yourself. In auto mode, report it and continue with the other stories; in auto mode, ask (duck first) only when nothing else can run and the stuck story still holds up the epic.
 
 ## 6. The end of an epic
 

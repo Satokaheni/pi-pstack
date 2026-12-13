@@ -76,13 +76,29 @@ export interface AskParams {
 	duck_run?: string;
 }
 
+/** The plan approval question's options, exactly and in this order. Only this question can approve a plan. */
+export const PLAN_OPTIONS = ["Approve", "Change", "Re-plan"] as const;
+
+export const isPlanQuestion = (q: AskQuestion): boolean =>
+	!q.allow_multiple && q.options?.length === PLAN_OPTIONS.length && PLAN_OPTIONS.every((option, i) => q.options?.[i] === option);
+
+/** What the extension adds to a question, and does with its answer. */
+export interface AskHooks {
+	/** An extra line for the question's title. */
+	note?: (question: AskQuestion) => string | undefined;
+	/** Lines for the result, for an answer the extension acts on. */
+	onAnswer?: (question: AskQuestion, answer: string) => string[];
+}
+
 interface DuckRun {
 	/** Counts duck spawns, so "started after the previous ask" needs no clock. */
 	seq: number;
 	model: string;
-	/** PSTACK_SUBAGENT_MODEL put the duck on the orchestrator's own family. */
+	/** PSTACK_SUBAGENT_MODEL was set at spawn, so the family check does not apply. */
 	pinned: boolean;
 	finished: boolean;
+	/** It backed an ask_user already. */
+	used: boolean;
 	result?: DuckResult;
 }
 
@@ -97,7 +113,7 @@ export interface DuckDeps {
 /** The duck runs and the last ask of the main session. It lives on the shared core, so both survive a session replacement. */
 export class Ducks {
 	private seq = 0;
-	/** The duck count when the last successful ask_user began: a duck counts only if it started after that. */
+	/** The duck count when the last ask_user claimed its duck: a duck counts only if it started after that. */
 	private askedAt = 0;
 	private readonly runs = new Map<string, DuckRun>();
 
@@ -144,14 +160,16 @@ export class Ducks {
 			background,
 			agentPrompt: rolePrompt(role, this.deps.pkgDir, ""),
 			depth: 0,
-			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: DUCK_STAGE, PSTACK_STORY: "" },
+			// It runs in the main checkout: as a read-only helper, its bash cannot write either.
+			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: DUCK_STAGE, PSTACK_STORY: "", PSTACK_READONLY_HELPER: "1" },
 			role: role.name,
 			stage: DUCK_STAGE,
 		});
-		this.runs.set(id, { seq: ++this.seq, model, pinned: isPinned() && providerOf(model) === provider, finished: false });
+		const pinned = isPinned();
+		this.runs.set(id, { seq: ++this.seq, model, pinned, finished: false, used: false });
 		const done = run.done.then((finished) => {
 			this.finished(finished);
-			return `${report(finished)}\n\n## pstack\n${this.outcome(id)}`;
+			return `${report(finished)}\n\n## pstack\n${this.outcome(id, provider)}`;
 		});
 		if (background) {
 			void done.then((content) =>
@@ -159,7 +177,10 @@ export class Ducks {
 					pi.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id } }, { triggerTurn: true, deliverAs: "followUp" }),
 				),
 			);
-			return `Started rubber duck ${id} as ${role.name} on ${shortModel(model, choice.thinking)}, another family than your ${provider} model. Its second opinion arrives as a message when it finishes; then call ask_user with duck_run "${id}".`;
+			const family = pinned
+				? `pinned by PSTACK_SUBAGENT_MODEL, so it may share your ${provider} model's family`
+				: `another family than your ${provider} model`;
+			return `Started rubber duck ${id} as ${role.name} on ${shortModel(model, choice.thinking)}, ${family}. Its second opinion arrives as a message when it finishes; then call ask_user with duck_run "${id}".`;
 		}
 		const onAbort = () => manager.stop(id);
 		signal?.addEventListener("abort", onAbort, { once: true });
@@ -176,41 +197,50 @@ export class Ducks {
 	}
 
 	/** What the orchestrator reads when a duck ends. */
-	private outcome(id: string): string {
+	private outcome(id: string, provider: string): string {
 		const duck = this.runs.get(id);
 		if (!duck?.result) return `Rubber duck ${id} gave no valid submit_result, so it cannot back an ask_user. Spawn it again.`;
-		return `${formatSecondOpinion(duck.model, duck.result, duck.pinned)}\nThe user sees this second opinion under each question. Call ask_user with duck_run "${id}" and your recommendation for each question.`;
+		return `${formatSecondOpinion(duck.model, duck.result, duck.pinned && providerOf(duck.model) === provider)}\nThe user sees this second opinion under each question. Call ask_user with duck_run "${id}" and your recommendation for each question.`;
 	}
 
-	/** The finished duck behind an ask, or why it cannot back one. */
-	private backing(id: string | undefined): { duck: DuckRun & { result: DuckResult } } | { error: string } {
+	/** The finished duck behind an ask, or why it cannot back one. `provider` is the session's provider now, when known. */
+	private backing(id: string | undefined, provider: string | undefined): { duck: DuckRun & { result: DuckResult } } | { error: string } {
 		if (!id?.trim()) return { error: `ask_user refused: every question to the user needs a rubber duck's second opinion first. ${HOW}` };
 		const duck = this.runs.get(id.trim());
 		if (!duck) return { error: `ask_user refused: ${id} is not a rubber duck run of this session. ${HOW}` };
 		if (!duck.finished) return { error: `ask_user refused: rubber duck ${id} is still running. Wait for its report, then call ask_user again with duck_run "${id}".` };
 		if (!duck.result) return { error: `ask_user refused: rubber duck ${id} ended without a valid submit_result. ${HOW}` };
+		if (duck.used) return { error: `ask_user refused: rubber duck ${id} already backed an ask_user. One duck backs one ask. ${HOW}` };
 		if (duck.seq <= this.askedAt) return { error: `ask_user refused: rubber duck ${id} started before the previous ask_user, so it did not review this decision. ${HOW}` };
+		const newer = [...this.runs.entries()].filter(([, other]) => other.seq > duck.seq && other.finished && other.result && !other.used).at(-1);
+		if (newer) return { error: `ask_user refused: rubber duck ${newer[0]} is newer than ${id} and supersedes it. Call ask_user with duck_run "${newer[0]}".` };
+		if (provider && !duck.pinned && providerOf(duck.model) === provider) {
+			return { error: `ask_user refused: this session now runs on ${provider}, the same family as rubber duck ${id} (${duck.model}). Spawn the rubber duck again, so it comes from the other family.` };
+		}
 		return { duck: { ...duck, result: duck.result } };
 	}
 
 	/**
 	 * Asks the user, each question with its recommendation and the duck's second opinion. Without a UI it returns the questions
-	 * for a plain-text reply. `onAnswer` adds lines to the result for an answer the extension acts on.
+	 * for a plain-text reply. `provider` is the session's provider now, when known.
 	 */
-	async ask(params: AskParams, ui: ExtensionContext["ui"] | undefined, onAnswer: (question: AskQuestion, answer: string) => string[] = () => []): Promise<string> {
+	async ask(params: AskParams, ui: ExtensionContext["ui"] | undefined, provider: string | undefined, hooks: AskHooks = {}): Promise<string> {
 		if (params.questions.length === 0) return "ask_user needs at least one question.";
-		const backing = this.backing(params.duck_run);
+		const backing = this.backing(params.duck_run, provider);
 		if ("error" in backing) return backing.error;
 		const bare = params.questions.find((q) => !q.recommendation?.trim());
 		if (bare) {
 			return `ask_user refused: the question "${bare.question}" has no recommendation. Give each question the answer you recommend and why, then call ask_user again with the same duck_run.`;
 		}
-		const mark = this.seq;
-		const opinion = formatSecondOpinion(backing.duck.model, backing.duck.result, backing.duck.pinned);
-		const shown = (q: AskQuestion) => [q.question, `Recommended: ${q.recommendation.trim()}`, opinion].join("\n");
+		// Claimed before the first await: another ask cannot use this duck, and only a duck spawned from now on backs the next ask.
+		const { duck } = backing;
+		const claimed = this.runs.get(params.duck_run?.trim() ?? "");
+		if (claimed) claimed.used = true;
+		this.askedAt = this.seq;
+		const opinion = formatSecondOpinion(duck.model, duck.result, duck.pinned && providerOf(duck.model) === provider);
+		const shown = (q: AskQuestion) => [q.question, `Recommended: ${q.recommendation.trim()}`, opinion, hooks.note?.(q)].filter(Boolean).join("\n");
 		if (!ui) {
 			const questions = params.questions.map((q) => (q.options?.length ? `${shown(q)}\nOptions: ${q.options.join(" / ")}` : shown(q)));
-			this.askedAt = Math.max(this.askedAt, mark);
 			return ["No interactive UI in this mode. Ask these questions in plain text in your reply, each with its recommendation and the second opinion as written here:", ...questions].join("\n\n");
 		}
 		const answers: string[] = [];
@@ -234,9 +264,8 @@ export class Ducks {
 				if (answer === "Other (type an answer)") answer = await ui.input(shown(q));
 			}
 			answers.push(`Q: ${q.question}\nA: ${answer?.trim() || "(no answer)"}`);
-			if (answer?.trim()) extra.push(...onAnswer(q, answer.trim()));
+			if (answer?.trim() && hooks.onAnswer) extra.push(...hooks.onAnswer(q, answer.trim()));
 		}
-		this.askedAt = Math.max(this.askedAt, mark);
 		return [...answers, ...extra].join("\n\n");
 	}
 }

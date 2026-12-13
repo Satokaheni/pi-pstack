@@ -553,6 +553,13 @@ export class Orchestrator {
 		void this.followUp(Promise.resolve(notes), `The user approved the plan with /approve; the epic is at ${this.epic?.phase}.`);
 	}
 
+	/** The extension's line under the plan question: what Approve starts. None when no plan awaits approval. */
+	planLine(): string | undefined {
+		const state = this.epic;
+		if (state?.phase !== "awaiting-approval") return undefined;
+		return `Approve starts epic "${state.slug}" (${Object.keys(state.stories).length} stories).`;
+	}
+
 	/** The user picked Approve in ask_user: approves a plan awaiting approval. Lines for the orchestrator; none when nothing awaits it. */
 	approvedByUser(): string[] {
 		if (this.epic?.phase !== "awaiting-approval") return [];

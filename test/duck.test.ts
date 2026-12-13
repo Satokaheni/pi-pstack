@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import path, { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { cores } from "../extensions/pstack/core.ts";
 import { duckRoleFor, formatSecondOpinion } from "../extensions/pstack/duck.ts";
 import { loadRoles } from "../extensions/pstack/roles.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
@@ -18,15 +19,16 @@ const DISAGREE = { verdict: "disagree", concerns: ["the migration has no rollbac
 const AGREE = { verdict: "agree", concerns: [], missedOptions: [] };
 const question = { question: "Which rollout?", recommendation: "A, because it is reversible", options: ["A", "B"] };
 
-/** A main session on an Anthropic model whose UI records every select title and answers with `pick`. */
-function session(pick = "A", options: SetupOptions = {}) {
+/** A main session on an Anthropic model whose UI records every select title and answers with `pick` (a list is used up in order). */
+function session(pick: string | string[] = "A", options: SetupOptions = {}) {
 	const titles: string[] = [];
+	const picks = Array.isArray(pick) ? [...pick] : undefined;
 	const t = setup(ALL_MODELS, OK, {
 		model: ANTHROPIC,
 		ui: {
 			select: async (title: string) => {
 				titles.push(title);
-				return pick;
+				return picks ? picks.shift() : pick;
 			},
 		},
 		...options,
@@ -35,13 +37,13 @@ function session(pick = "A", options: SetupOptions = {}) {
 }
 
 /** Spawns the rubber duck in the background and finishes it with `result`. Returns its id and the message that reported it. */
-async function duck(t: ReturnType<typeof session>, result: unknown = DISAGREE): Promise<{ id: string; message: string }> {
+async function duck(t: ReturnType<typeof session>, result: unknown = DISAGREE): Promise<{ id: string; message: string; started: string }> {
 	const started = await t.tool("task", { role: "rubber-duck", description: "duck the rollout", prompt: "Decision: which rollout. Recommendation: A." });
 	const id = /rubber duck (a\d+)/.exec(started)?.[1];
 	assert.ok(id, started);
 	const message = t.nextMessage();
 	t.manager.finish(id, result);
-	return { id, message: await message };
+	return { id, message: await message, started };
 }
 
 test("duckRoleFor picks the other family", () => {
@@ -108,7 +110,7 @@ test("the rubber duck runs read-only in the main checkout, on the other family, 
 	assert.equal(options.readonly, true);
 	assert.equal(options.cwd, dirs.repo);
 	assert.equal(options.worktree, undefined);
-	assert.deepEqual(options.env, { PSTACK_ROLE: "rubber-duck-openai", PSTACK_STAGE: "duck", PSTACK_STORY: "" });
+	assert.deepEqual(options.env, { PSTACK_ROLE: "rubber-duck-openai", PSTACK_STAGE: "duck", PSTACK_STORY: "", PSTACK_READONLY_HELPER: "1" });
 	assert.match(options.agentPrompt ?? "", /# Rubber Duck/);
 	assert.ok(!existsSync(join(dirs.repo, ".pi", "pstack", "epics")), "no epic was touched");
 
@@ -135,11 +137,13 @@ test("the duck spawn is refused when the session's provider is unknown", async (
 test("ask_user refused with a duck run older than the previous ask", async () => {
 	const t = session();
 	await t.start();
+	const older = await duck(t);
 	const { id } = await duck(t);
 	assert.match(await t.tool("ask_user", { questions: [question], duck_run: id }), /A: A/);
-	const again = await t.tool("ask_user", { questions: [question], duck_run: id });
-	assert.match(again, /refused/);
-	assert.match(again, /before the previous ask_user/);
+	const stale = await t.tool("ask_user", { questions: [question], duck_run: older.id });
+	assert.match(stale, /refused/);
+	assert.match(stale, /before the previous ask_user/);
+	assert.match(await t.tool("ask_user", { questions: [question], duck_run: id }), /already backed an ask_user/);
 	assert.equal(t.titles.length, 1);
 	const fresh = await duck(t);
 	assert.match(await t.tool("ask_user", { questions: [question], duck_run: fresh.id }), /A: A/);
@@ -182,7 +186,7 @@ test("without a UI, ask_user still needs the duck and returns the second opinion
 	assert.match(text, /No interactive UI/);
 	assert.match(text, /Recommended: A, because it is reversible/);
 	assert.match(text, /Second opinion \(gpt-6-sol\): disagrees/);
-	assert.match(await t.tool("ask_user", { questions: [question], duck_run: "a1" }), /before the previous ask_user/);
+	assert.match(await t.tool("ask_user", { questions: [question], duck_run: "a1" }), /already backed an ask_user/);
 });
 
 test("a pinned model may share the family, and the second opinion says so", async () => {
@@ -190,8 +194,10 @@ test("a pinned model may share the family, and the second opinion says so", asyn
 	try {
 		const t = session();
 		await t.start();
-		const { id } = await duck(t, AGREE);
+		const { id, started } = await duck(t, AGREE);
 		assert.equal(t.manager.started[0].model, "anthropic/claude-haiku-4-5");
+		assert.doesNotMatch(started, /another family/);
+		assert.match(started, /pinned by PSTACK_SUBAGENT_MODEL/);
 		await t.tool("ask_user", { questions: [question], duck_run: id });
 		assert.match(t.titles[0], /Second opinion \(claude-haiku-4-5\) \(same family: model pinned\): agrees\./);
 	} finally {
@@ -216,19 +222,102 @@ test("a duck run and the last ask survive a session replacement", async () => {
 
 	const third = session("A", { manager: new FakeManager() });
 	await third.start();
-	assert.match(await third.tool("ask_user", { questions: [question], duck_run: "a1" }), /before the previous ask_user/);
+	assert.match(await third.tool("ask_user", { questions: [question], duck_run: "a1" }), /already backed an ask_user/);
 });
 
-test("picking Approve in ask_user approves the plan awaiting approval", async () => {
+const PLAN = ["Approve", "Change", "Re-plan"];
+
+test("picking Approve on the plan question approves the plan, and the question says what it starts", async () => {
 	const state = saveSmall({ stage: "tests" }, { phase: "awaiting-approval", approved: false });
 	const t = session("Approve");
 	await t.start();
 	const { id } = await duck(t, AGREE);
-	const plan = { question: "Start the plan?", recommendation: "Approve: the plan review passed", options: ["Approve", "Change", "Re-plan"] };
+	const plan = { question: "Start the plan?", recommendation: "Approve: the plan review passed", options: PLAN };
 	const text = await t.tool("ask_user", { questions: [plan], duck_run: id });
+	assert.equal(t.titles[0].split("\n").at(-1), `Approve starts epic "${state.slug}" (1 stories).`);
 	assert.match(text, /approved/);
 	assert.equal(readState(state.slug).approved, true);
 	assert.equal(readState(state.slug).phase, "running");
+});
+
+test("Approve elsewhere, in a multi-select, or Change approves nothing", async () => {
+	const state = saveSmall({ stage: "tests" }, { phase: "awaiting-approval", approved: false });
+	const cases: [string[], Record<string, unknown>][] = [
+		[["Approve"], { options: ["Approve", "Wait"] }],
+		[["Approve"], { options: ["Approve", "Re-plan", "Change"] }],
+		[["Approve", "Done"], { options: PLAN, allow_multiple: true }],
+		[["Change"], { options: PLAN }],
+	];
+	const t = session(cases.flatMap(([picks]) => picks));
+	await t.start();
+	for (const [, shape] of cases) {
+		const { id } = await duck(t, AGREE);
+		const seen = t.titles.length;
+		const text = await t.tool("ask_user", { questions: [{ question: "Go?", recommendation: "Approve", ...shape }], duck_run: id });
+		assert.doesNotMatch(text, /approved/, JSON.stringify(shape));
+		const plan = shape.options === PLAN && !shape.allow_multiple;
+		assert.equal(/Approve starts/.test(t.titles[seen]), plan, JSON.stringify(shape));
+		assert.equal(readState(state.slug).approved, false, JSON.stringify(shape));
+	}
+});
+
+test("parallel ask_user calls cannot share one duck, and ask_user runs sequentially", async () => {
+	const t = session();
+	await t.start();
+	assert.equal(t.tools.get("ask_user").executionMode, "sequential");
+	const { id } = await duck(t, AGREE);
+	const results = await Promise.all([t.tool("ask_user", { questions: [question], duck_run: id }), t.tool("ask_user", { questions: [question], duck_run: id })]);
+	assert.equal(results.filter((r) => /A: A/.test(r)).length, 1, results.join(" | "));
+	assert.match(results.find((r) => !/A: A/.test(r)) ?? "", /already backed an ask_user/);
+	assert.equal(t.titles.length, 1);
+});
+
+test("a newer finished duck supersedes an older unused one", async () => {
+	const t = session();
+	await t.start();
+	const older = await duck(t);
+	const newer = await duck(t, AGREE);
+	const text = await t.tool("ask_user", { questions: [question], duck_run: older.id });
+	assert.match(text, new RegExp(`duck_run "${newer.id}"`));
+	assert.equal(t.titles.length, 0);
+	assert.match(await t.tool("ask_user", { questions: [question], duck_run: newer.id }), /A: A/);
+});
+
+test("ask_user refuses a duck of the session's family after a model switch", async () => {
+	const t = session();
+	await t.start();
+	const { id } = await duck(t);
+	t.ctx.model = { provider: "openai", id: "gpt-6-sol" };
+	const text = await t.tool("ask_user", { questions: [question], duck_run: id });
+	assert.match(text, /same family/);
+	assert.match(text, /openai/);
+	assert.equal(t.titles.length, 0);
+});
+
+test("the duck subagent is a read-only helper that keeps submit_result", async () => {
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a1", PSTACK_STAGE: "duck", PSTACK_READONLY_HELPER: "1", PSTACK_DEPTH: "1" });
+	try {
+		const t = setup();
+		await t.start();
+		assert.ok(t.active().includes("submit_result"));
+		assert.ok(!t.active().includes("edit") && !t.active().includes("write"));
+		const call = (toolName: string, input: Record<string, unknown>) => t.emit("tool_call", { type: "tool_call", toolName, toolCallId: "c", input }, t.ctx);
+		assert.equal(await call("submit_result", AGREE), undefined);
+		assert.deepEqual(((await call("bash", { command: "echo x > f" })) as { block: boolean }).block, true);
+	} finally {
+		for (const name of ["PSTACK_SUBAGENT_ID", "PSTACK_STAGE", "PSTACK_READONLY_HELPER", "PSTACK_DEPTH"]) delete process.env[name];
+	}
+});
+
+test("a core from an older pstack gets its rubber ducks on adoption", async () => {
+	const first = session();
+	await first.start();
+	const core = [...cores().values()].at(-1) as { ducks?: unknown };
+	delete core.ducks;
+	await first.emit("session_shutdown", { reason: "new" }, first.ctx);
+	const second = session("A", { manager: new FakeManager() });
+	await second.start();
+	assert.match(await second.tool("task", { role: "rubber-duck", description: "duck", prompt: "p" }), /Started rubber duck/);
 });
 
 test("a duck subagent submits a duck result", () => {
