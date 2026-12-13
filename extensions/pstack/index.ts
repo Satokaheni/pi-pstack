@@ -10,15 +10,19 @@ import {
 	DASHBOARD_LAYOUTS,
 	type DashboardLayout,
 	defaultLayout,
+	type EpicView,
 	formatCost,
 	formatElapsed,
 	mountDashboard,
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
+import { limitOf } from "./epic.ts";
+import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
 import { openPr, runCommand, runTool } from "./mechanics.ts";
 import { resolveModel, shortModel } from "./models.ts";
+import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { isForbiddenRemote, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
@@ -26,7 +30,7 @@ import { schemaForStage } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 import { mainCheckoutRoot } from "./store.ts";
-import { DEFAULT_WORKFLOW, loadWorkflow, type StageKey } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, type Loop, loadWorkflow, type StageKey } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
@@ -79,6 +83,50 @@ const text = (value: string) => ({ content: [{ type: "text" as const, text: valu
 
 const isStage = (value: string | undefined): value is StageKey => value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value);
 
+const STAGE_LOOPS: Partial<Record<string, Loop>> = {
+	impl: "impl",
+	"impl-review": "impl",
+	tests: "tests",
+	"tests-review": "tests",
+	code: "code",
+	"code-review": "code",
+	proof: "proof",
+	thermo: "thermo",
+	interrogate: "interrogate",
+};
+
+const prNumber = (url: string): string => {
+	const match = /\/pull\/(\d+)/.exec(url);
+	return match ? `#${match[1]}` : url;
+};
+
+/** What the dashboard shows of the epic: `checkout-flow · wave 2/3`, and per story `wave 2 · code review 2/3`. */
+export function epicView(board: Omit<Board, "roleRuns">, orchestrator: boolean): EpicView {
+	const { state, config, mergedPrs } = board;
+	const stories = state.order.map((id) => state.stories[id]).filter(Boolean);
+	const waves = Math.max(0, ...stories.map((s) => s.wave));
+	const open = stories.filter((s) => !["done", "dropped", "blocked"].includes(s.stage));
+	const wave = open.length > 0 ? Math.min(...open.map((s) => s.wave)) : waves;
+	const line = `${state.slug.replace(/^\d{4}-\d{2}-\d{2}-/, "")} · ${state.phase === "running" && waves > 0 ? `wave ${wave}/${waves}` : state.phase.replace(/-/g, " ")}`;
+	const waiting = waitingOnMerge(state, mergedPrs);
+	return {
+		line,
+		auto: board.auto,
+		orchestrator,
+		stories: state.order.filter((id) => state.stories[id]).map((id) => {
+			const s = state.stories[id];
+			const stuck = s.stage === "stuck";
+			const unmerged = waiting[id];
+			if (unmerged) return { id, title: s.spec.title, detail: `waiting on merge ${unmerged.map((u) => (u.startsWith("story ") ? u : prNumber(u))).join(", ")}`, stuck };
+			const loop = STAGE_LOOPS[stuck ? s.stuckAt?.stage ?? s.stage : s.stage];
+			const stage = (stuck ? s.stuckAt?.stage : s.stage) ?? s.stage;
+			const rounds = loop === undefined ? "" : ` ${Math.min(limitOf(config, s, loop), (s.rounds[loop] ?? 0) + (stuck ? 0 : 1))}/${limitOf(config, s, loop)}`;
+			const label = stuck ? `stuck at ${stage.replace(/-/g, " ")}` : s.stage.replace(/-/g, " ");
+			return { id, title: s.spec.title, detail: `wave ${s.wave} · ${label}${rounds}`, stuck };
+		}),
+	};
+}
+
 export interface PstackDeps extends OrchestratorDeps {
 	manager: SubagentManager;
 }
@@ -123,11 +171,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
 	let dashboard: ReturnType<typeof mountDashboard> | undefined;
-	let unsubscribe: (() => void) | undefined;
 	const mount = (m: SubagentManager) => {
-		const mounted = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout);
-		dashboard = mounted;
-		unsubscribe = m.subscribe(() => mounted.refresh());
+		const epic = (): EpicView | undefined => {
+			const snapshot = core?.orchestrator.snapshot();
+			return snapshot ? epicView(snapshot, core?.orchestrator.mode === true) : undefined;
+		};
+		dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout, epic);
 	};
 	if (manager) mount(manager);
 
@@ -190,8 +239,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 
 	pi.on("session_shutdown", async (event) => {
 		// This runtime's Pi and UI are gone: nothing may use them again.
-		unsubscribe?.();
-		unsubscribe = undefined;
+		dashboard?.dispose();
 		dashboard = undefined;
 		ui = undefined;
 		if (core) {

@@ -454,6 +454,11 @@ export class Orchestrator {
 		return { state: this.epic as EpicState, config: this.config, auto: this.auto(), mergedPrs: this.mergedPrs, roleRuns: this.roleRuns };
 	}
 
+	/** A read-only look at the epic for the dashboard. Undefined without an active epic. */
+	snapshot(): Omit<Board, "roleRuns"> | undefined {
+		return this.epic ? this.board() : undefined;
+	}
+
 	/** What the orchestrator can spawn now, what waits, and why. */
 	next(): string {
 		return this.epic ? nextSteps(this.board()) : "";

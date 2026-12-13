@@ -32,6 +32,16 @@ export const DASHBOARD_LAYOUTS: readonly DashboardLayout[] = ["tabs", "side", "a
 /** The key that switches between the Chat and Agents tabs. Pi binds nothing to it. */
 export const AGENTS_KEY = "alt+a";
 
+/** What the dashboard shows of the orchestrator's epic: built by index.ts, so this file knows nothing of epic state. */
+export interface EpicView {
+	/** `checkout-flow · wave 2/3`. */
+	line: string;
+	/** One entry per story, in epic order. `detail` is `wave 2 · code review 2/3` or `waiting on merge #12, #14`. */
+	stories: { id: string; title: string; detail: string; stuck: boolean }[];
+	auto: boolean;
+	orchestrator: boolean;
+}
+
 export function defaultLayout(): DashboardLayout {
 	const wanted = process.env.PSTACK_DASHBOARD?.trim().toLowerCase();
 	return DASHBOARD_LAYOUTS.find((layout) => layout === wanted) ?? "tabs";
@@ -302,10 +312,11 @@ function fitLine(text: string, width: number): string {
 }
 
 /** The one-line Chat / Agents tab bar. */
-export function tabBar(manager: SubagentManager, t: Theme, active: "chat" | "agents", width: number): string {
+export function tabBar(manager: SubagentManager, t: Theme, active: "chat" | "agents", width: number, epic?: EpicView): string {
 	const tab = (name: string, on: boolean) => (on ? t.inverse(t.bold(` ${name} `)) : t.fg("muted", ` ${name} `));
 	const summary = t.fg("dim", agentsTitle(manager, t, "").replace(/^ · /, ""));
-	const left = `${tab("Chat", active === "chat")} ${tab("Agents", active === "agents")} ${summary}`;
+	const tags = epic ? [t.fg("text", epic.line), epic.auto ? t.fg("warning", t.bold("AUTO")) : "", epic.orchestrator ? t.fg("accent", t.bold("ORCH")) : ""] : [];
+	const left = [tab("Chat", active === "chat"), tab("Agents", active === "agents"), ...tags.filter(Boolean), summary].join(" ");
 	const hint = t.fg("dim", `${AGENTS_KEY} switch`);
 	const gap = width - visibleWidth(left) - visibleWidth(hint) - 1;
 	return fitLine(gap >= 1 ? `${left}${" ".repeat(gap)}${hint}` : left, width);
@@ -326,9 +337,30 @@ export class AgentsView implements Component {
 		private readonly height: () => number,
 		private readonly close: (result: AgentsViewResult) => void,
 		private readonly requestRender: () => void,
+		private readonly epic: () => EpicView | undefined = () => undefined,
 	) {
-		const running = manager.runs.findIndex((run) => run.status === "running");
-		this.selected = running >= 0 ? running : Math.max(0, manager.runs.length - 1);
+		const runs = this.ordered();
+		const running = runs.findIndex((run) => run.status === "running");
+		this.selected = running >= 0 ? running : Math.max(0, runs.length - 1);
+	}
+
+	/** The runs in the order the tab lists them: grouped by story in epic order, then the runs of no story. */
+	private groups(): { heading?: { title: string; detail: string; stuck: boolean }; runs: SubagentRun[] }[] {
+		const runs = this.manager.runs;
+		const view = this.epic();
+		if (!view) return [{ runs: [...runs] }];
+		const known = new Set(view.stories.map((story) => story.id));
+		const groups: ReturnType<AgentsView["groups"]> = view.stories.map((story) => ({
+			heading: { title: `${story.id} ${story.title}`, detail: story.detail, stuck: story.stuck },
+			runs: runs.filter((run) => run.story === story.id),
+		}));
+		const other = runs.filter((run) => run.story === undefined || !known.has(run.story));
+		if (other.length > 0) groups.push({ heading: { title: "Other", detail: "", stuck: false }, runs: other });
+		return groups;
+	}
+
+	private ordered(): SubagentRun[] {
+		return this.groups().flatMap((group) => group.runs);
 	}
 
 	invalidate(): void {}
@@ -336,18 +368,28 @@ export class AgentsView implements Component {
 	render(width: number): string[] {
 		const t = this.theme;
 		const height = Math.max(4, this.height());
-		const runs = this.manager.runs;
+		const runs = this.ordered();
 		this.selected = Math.min(this.selected, Math.max(0, runs.length - 1));
 
 		const body: string[] = [];
 		let selectedTop = 0;
 		let selectedBottom = 0;
-		runs.forEach((run, index) => {
-			if (index > 0) body.push("");
-			if (index === this.selected) selectedTop = body.length;
-			body.push(...this.runLines(run, index === this.selected, width));
-			if (index === this.selected) selectedBottom = body.length;
-		});
+		let index = 0;
+		for (const group of this.groups()) {
+			if (group.heading) {
+				if (body.length > 0) body.push("");
+				const { title, detail, stuck } = group.heading;
+				const note = detail ? `  ${stuck ? t.fg("warning", detail) : t.fg("dim", detail)}` : "";
+				body.push(` ${t.fg("accent", t.bold(title))}${note}`);
+			}
+			for (const run of group.runs) {
+				if (body.length > 0 && !(group.heading && run === group.runs[0])) body.push("");
+				if (index === this.selected) selectedTop = body.length;
+				body.push(...this.runLines(run, index === this.selected, width));
+				if (index === this.selected) selectedBottom = body.length;
+				index++;
+			}
+		}
 		if (runs.length === 0) body.push(t.fg("dim", "  No subagents yet."));
 		const items = this.todos();
 		if (items.length) {
@@ -364,7 +406,7 @@ export class AgentsView implements Component {
 
 		const keys = ["↑↓ select", "enter report", "s stop", "c clear finished", `esc/${AGENTS_KEY} chat`];
 		return [
-			tabBar(this.manager, t, "agents", width),
+			tabBar(this.manager, t, "agents", width, this.epic()),
 			t.fg("borderMuted", "─".repeat(width)),
 			...shown.map((line) => fitLine(line, width)),
 			fitLine(t.fg("dim", ` ${keys.join(" · ")}`), width),
@@ -372,7 +414,7 @@ export class AgentsView implements Component {
 	}
 
 	handleInput(data: string): void {
-		const runs = this.manager.runs;
+		const runs = this.ordered();
 		const run = runs[this.selected];
 		if (matchesKey(data, "escape") || matchesKey(data, "tab") || matchesKey(data, AGENTS_KEY) || data === "q") {
 			this.close(undefined);
@@ -416,16 +458,27 @@ export function mountDashboard(
 	manager: SubagentManager,
 	todos: () => TodoItem[],
 	layout: () => DashboardLayout,
-): { refresh(): void; openAgents(ui: ExtensionContext["ui"]): Promise<AgentsViewResult> } {
+	epic: () => EpicView | undefined = () => undefined,
+): { refresh(): void; openAgents(ui: ExtensionContext["ui"]): Promise<AgentsViewResult>; dispose(): void } {
 	let current: { slot: Component; tui: TUI } | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let agentsOpen = false;
+	let disposed = false;
 
 	const visible = () =>
-		manager.runs.length > 0 || todos().some((item) => item.status !== "completed");
+		manager.runs.length > 0 || todos().some((item) => item.status !== "completed") || epic() !== undefined;
+
+	const stopTimer = () => {
+		if (timer) clearInterval(timer);
+		timer = undefined;
+	};
 
 	const tick = () => {
-		if (!current) return;
+		// Nothing mounted (the widget was replaced or never shown): there is nothing to redraw.
+		if (!current) {
+			stopTimer();
+			return;
+		}
 		current.slot.invalidate();
 		current.tui.requestRender();
 		if (manager.running().length === 0 && timer) {
@@ -435,6 +488,7 @@ export function mountDashboard(
 	};
 
 	const refresh = () => {
+		if (disposed) return;
 		if (!visible()) {
 			if (current) {
 				current = undefined;
@@ -457,7 +511,7 @@ export function mountDashboard(
 					margin: { top: 1, right: 0 },
 					visible: (columns) => onSide(columns),
 				});
-				const bar: Component = { render: (width) => [tabBar(manager, theme, "chat", width)], invalidate: () => {} };
+				const bar: Component = { render: (width) => [tabBar(manager, theme, "chat", width, epic())], invalidate: () => {} };
 				const barOverlay = tui.showOverlay(bar, {
 					nonCapturing: true,
 					anchor: "top-left",
@@ -483,8 +537,6 @@ export function mountDashboard(
 		}
 		if (manager.running().length > 0 && !timer) {
 			timer = setInterval(tick, 200);
-			// A redraw timer must not keep Pi alive (it never clears itself while no widget is mounted).
-			timer.unref?.();
 		}
 		tick();
 	};
@@ -495,7 +547,7 @@ export function mountDashboard(
 		try {
 			return await ui.custom<AgentsViewResult>(
 				(tui, theme, _keybindings, done) =>
-					new AgentsView(theme, manager, todos, () => tui.terminal.rows, done, () => tui.requestRender()),
+					new AgentsView(theme, manager, todos, () => tui.terminal.rows, done, () => tui.requestRender(), epic),
 				{ overlay: true, overlayOptions: { anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 } },
 			);
 		} finally {
@@ -504,5 +556,14 @@ export function mountDashboard(
 		}
 	};
 
-	return { refresh, openAgents };
+	// The manager outlives a replaced runtime, so the replaced runtime's mount must stop listening and redrawing.
+	const unsubscribe = manager.subscribe(refresh);
+	const dispose = () => {
+		disposed = true;
+		unsubscribe();
+		stopTimer();
+		current = undefined;
+	};
+
+	return { refresh, openAgents, dispose };
 }
