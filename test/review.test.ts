@@ -95,7 +95,7 @@ test("a finding command that would merge or delete a remote branch is refused, n
 	assert.equal(r.verdict, "pass");
 	assert.equal(r.notes.length, 1);
 	assert.equal(r.downgraded.length, 1);
-	assert.match(r.downgraded[0], /branch survives \(command refused: git push --delete\)/);
+	assert.match(r.downgraded[0], /branch survives \(command refused: git push/);
 });
 
 test("a rerun proves a blocker only by failing the way the reviewer quoted, and not by a missing command or a kill", async () => {

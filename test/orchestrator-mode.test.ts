@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, isWriteCommand, ORCHESTRATOR_TOOLS, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, isWriteCommand, ORCHESTRATOR_TOOLS, type PushContext, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
 
 test("the orchestrator keeps only read-only tools, bash and its own", () => {
 	assert.deepEqual([...ORCHESTRATOR_TOOLS], ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"]);
@@ -47,11 +47,6 @@ const ALLOWED_REMOTE = [
 	"gh pr ready 12",
 	"gh api repos/o/r/pulls/12",
 	"gh api -X PATCH repos/o/r/issues/1 -f state=closed",
-	"git push -u origin pstack/s1",
-	"git push origin HEAD:refs/heads/pstack/s1-a3",
-	"git push origin pstack/s1-a3",
-	"git push",
-	"git push origin HEAD",
 	"git log --merges",
 	"echo 'gh pr merge 3'",
 	"gh auth status",
@@ -81,6 +76,44 @@ test("forbidden remote commands are named", () => {
 
 test("ordinary remote commands are allowed", () => {
 	for (const command of ALLOWED_REMOTE) assert.equal(isForbiddenRemote(command), undefined, command);
+});
+
+// Round 3: agents never push; the extension pushes story branches. Only the mode-off main session, which the user
+// drives, may push, and not to the base branch.
+const STORY_BRANCH: PushContext = { base: ["main"], current: "pstack/s1" };
+const PUSHES = ["git push -u origin pstack/s1", "git push origin HEAD:refs/heads/pstack/s1-a3", "git push origin pstack/s1-a3", "git push", "git push origin HEAD", "git push origin @", "git push --force-with-lease"];
+
+test("without the mode-off context every git push is refused, nested ones included", () => {
+	for (const command of [...PUSHES, "bash -c 'git push'", "echo $(git push origin pstack/s1)", "git -C ../wt push origin pstack/s1", "ls && git push"]) {
+		assert.match(isForbiddenRemote(command) ?? "", /never push/, command);
+	}
+	assert.equal(isForbiddenRemote("git log --oneline"), undefined);
+});
+
+test("the mode-off main session may push a story branch, and reports that it pushes", () => {
+	for (const command of PUSHES) {
+		let pushed = false;
+		assert.equal(isForbiddenRemote(command, { ...STORY_BRANCH, onPush: () => (pushed = true) }), undefined, command);
+		assert.ok(pushed, command);
+	}
+	assert.equal(isForbiddenRemote("bash -c 'git push origin pstack/s1'", STORY_BRANCH), undefined, "nested pushes keep the context");
+});
+
+test("on the base branch a bare, HEAD or @ push is refused, and the base comes from origin/HEAD (m3)", () => {
+	const onMain: PushContext = { base: ["main"], current: "main" };
+	for (const command of ["git push", "git push origin", "git push -u origin HEAD", "git push origin @", "git push origin +HEAD", "git push --force-with-lease"]) {
+		assert.match(isForbiddenRemote(command, onMain) ?? "", /base branch/, command);
+	}
+	const onDev: PushContext = { base: ["dev"], current: "dev" };
+	assert.match(isForbiddenRemote("git push", onDev) ?? "", /base branch/);
+	assert.match(isForbiddenRemote("git push origin dev", { base: ["dev"], current: "pstack/s1" }) ?? "", /dev/);
+	assert.match(isForbiddenRemote("git push origin HEAD:dev", { base: ["dev"], current: "pstack/s1" }) ?? "", /dev/);
+	assert.equal(isForbiddenRemote("git push origin HEAD:refs/heads/pstack/s2", onMain), undefined, "an explicit story destination is fine anywhere");
+});
+
+test("every bypass is still refused in the mode-off main session", () => {
+	for (const command of [...BYPASSES, ...BYPASSES_N1, ...FORBIDDEN]) assert.ok(isForbiddenRemote(command, STORY_BRANCH), command);
+	assert.ok(isForbiddenRemote("gh repo sync o/r --source o/r2 --branch main --force", STORY_BRANCH));
 });
 
 // The final review's bypass spellings (C1), plus the ruling's widened list. Every one must be refused.
@@ -297,7 +330,6 @@ const ALLOWED_N1 = [
 	"dir env:",
 	"$env:NODE_ENV = 'test'",
 	"\"$PYTHON\" script.py",
-	"git push origin HEAD",
 ];
 
 test("ordinary commands stay allowed after the N1 widening", () => {

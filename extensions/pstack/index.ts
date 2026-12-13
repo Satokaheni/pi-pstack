@@ -28,7 +28,7 @@ import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
-import { openPr, runCommand, runTool } from "./mechanics.ts";
+import { openPr, pushContextFor, pushMappings, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
@@ -258,13 +258,23 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		dashboard?.refresh();
 	});
 
-	pi.on("tool_call", async (event) => {
+	pi.on("tool_call", async (event, ctx) => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
 		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
-			const forbidden = isForbiddenRemote(command);
+			// Agents never push: the extension pushes story branches. Only the user's own session (orchestrator mode off) may.
+			const cwd = ctx?.cwd ?? process.cwd();
+			let pushes = false;
+			const userSession = !subagentId && core !== undefined && !core.orchestrator.mode;
+			const push = userSession && /\bpush\b/.test(command) ? pushContextFor(cwd, () => (pushes = true)) : undefined;
+			const forbidden = isForbiddenRemote(command, push);
 			if (forbidden) return { block: true, reason: `${REMOTE_REASON} Refused: ${forbidden}.` };
+			const mapped = pushes ? pushMappings(cwd) : undefined;
+			if (mapped) {
+				const reason = `${REMOTE_REASON} Refused: this repository's git config decides where a push lands (${mapped.split(/\r?\n/).join("; ")}). Remove it (git config --unset <key>), then push with an explicit src:dst refspec.`;
+				return { block: true, reason };
+			}
 			// The issue writer is the one role with the user's GitHub credentials.
 			const problem = stage === "issues" ? (event.toolName === "bash" ? issueWriterProblem(command) : "PowerShell") : undefined;
 			if (problem) return { block: true, reason: `${ISSUE_REASON} Refused: ${problem}.` };

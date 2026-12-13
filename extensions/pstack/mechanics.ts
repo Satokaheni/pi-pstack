@@ -1,7 +1,8 @@
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BASE_BRANCHES, type PushContext } from "./orchestrator-mode.ts";
 import { emptyGhConfigDir, trustedEnv, trustedGitArgs, trustedRepoProblem, USER_ENV, withoutCredentials } from "./credentials.ts";
 import type { EpicState, StoryState } from "./epic.ts";
 
@@ -170,4 +171,25 @@ export async function openPr(opts: OpenPrOptions): Promise<string> {
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+}
+
+/** A local git read in `cwd` (no hooks, no fsmonitor), or undefined when it fails. */
+function localGit(args: string[], cwd: string): string | undefined {
+	try {
+		return execFileSync("git", ["-c", "core.fsmonitor=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim();
+	} catch {
+		return undefined;
+	}
+}
+
+/** The push context for the user's own session in `cwd`: origin/HEAD's branch (or the usual base names) and the branch checked out. */
+export function pushContextFor(cwd: string, onPush: () => void): PushContext {
+	const head = localGit(["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], cwd)?.replace(/^origin\//, "");
+	const current = localGit(["symbolic-ref", "--short", "-q", "HEAD"], cwd);
+	return { base: head ? [head] : [...BASE_BRANCHES], current: current || undefined, onPush };
+}
+
+/** The repository's push mappings (remote.*.push, remote.*.mirror, push.default), which decide where a push lands. */
+export function pushMappings(cwd: string): string | undefined {
+	return localGit(["config", "--get-regexp", "^remote\\..*\\.(push|mirror)$|^push\\.default$"], cwd) || undefined;
 }

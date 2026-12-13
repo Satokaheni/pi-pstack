@@ -419,7 +419,7 @@ const GH_VALUE_OPTIONS = ["-R", "--repo", "--hostname"];
 const GH_API_PATH = /\/(merge|merges)(\/|$|\?)|\/git\/refs(\/|$|\?)/;
 const GIT_VALUE_OPTIONS = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"];
 /** Remote branches a push may not write, besides any that is not a pstack/ story branch. */
-const BASE_BRANCHES = new Set(["main", "master", "trunk", "develop", "development", "production", "release"]);
+export const BASE_BRANCHES: ReadonlySet<string> = new Set(["main", "master", "trunk", "develop", "development", "production", "release"]);
 /** GraphQL mutations that merge, queue a merge, or move or delete a branch ref. */
 const MUTATIONS = /\b(mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|deleteRef|updateRefs?|mergeBranch|createCommitOnBranch)\b/i;
 /**
@@ -467,6 +467,7 @@ function ghForbidden(args: string[]): string | undefined {
 	if (args.some((a) => a.startsWith("-") && live(a))) return "gh with an option in an expansion (pstack cannot read it)";
 	if ((group === "api" || (group === "pr" && sub === "close")) && args.some(live)) return `gh ${group} with an expansion in its arguments (pstack cannot read it)`;
 	if (group === "pr" && sub === "merge") return "gh pr merge";
+	if (group === "repo" && sub === "sync" && args.some((a) => a === "--force")) return "gh repo sync --force (it resets a remote branch)";
 	if (group === "pr" && sub === "close" && args.some((a) => a === "--delete-branch" || a === "-d")) return "gh pr close --delete-branch";
 	if (group === "alias" && (sub === "set" || sub === "import")) return "gh alias set (an alias hides what runs)";
 	if (group === "auth" && (sub !== "status" || args.some((a) => a === "-t" || a === "--show-token"))) return `gh auth ${sub ?? ""} (GitHub credentials)`;
@@ -522,6 +523,8 @@ function gitForbidden(args: string[]): string | undefined {
 		return undefined;
 	}
 	if (sub !== "push") return undefined;
+	if (!pushContext) return "git push (pstack pushes story branches itself; agents never push)";
+	pushContext.onPush?.();
 	if (rest.some(live)) return "git push with an expansion (pstack cannot read where it pushes)";
 	if (rest.includes("--mirror")) return "git push --mirror";
 	if (rest.includes("--all") || rest.includes("--branches")) return "git push --all";
@@ -531,11 +534,17 @@ function gitForbidden(args: string[]): string | undefined {
 	if (pushOptions.some((o) => /merge/i.test(o))) return "git push with a merge push option";
 	const values = ["-o", "--push-option", "--repo", "--receive-pack", "--exec"];
 	const positional = rest.filter((a, i) => !a.startsWith("-") && !values.includes(rest[i - 1] ?? ""));
-	for (const spec of positional.slice(1)) {
+	const bases = new Set([...BASE_BRANCHES, ...pushContext.base]);
+	const current = pushContext.current;
+	const onBase = current !== undefined && pushContext.base.includes(current);
+	const specs = positional.slice(1);
+	// With no refspec, or HEAD or @ alone, the destination is the branch checked out (or whatever config maps it to).
+	if (onBase && (specs.length === 0 || specs.some((spec) => /^\+?(HEAD|@)$/.test(spec)))) return `git push while on ${current}, the base branch`;
+	for (const spec of specs) {
 		const dst = pushDestination(spec);
 		if (dst === "") return "git push :branch";
 		if (dst.includes("*")) return `git push to ${dst}`;
-		if (spec.includes(":") ? !dst.startsWith("pstack/") : BASE_BRANCHES.has(dst)) return `git push to ${dst} (only pstack/ story branches)`;
+		if (spec.includes(":") ? !dst.startsWith("pstack/") : bases.has(dst)) return `git push to ${dst} (only pstack/ story branches)`;
 	}
 	return undefined;
 }
@@ -546,7 +555,7 @@ function runnerForbidden(cmd: string, args: string[], text: string, piped: boole
 	if (shell) {
 		if ((cmd === "pwsh" || cmd === "powershell") && args.some((a) => /^-(e|ec|enc|encodedcommand)$/i.test(a))) return "an encoded PowerShell command";
 		const flag = args.findIndex((a) => SHELL_BODY_FLAGS.has(a.toLowerCase()));
-		if (flag >= 0) return isForbiddenRemote(restore(args.slice(flag + 1).join(" ")));
+		if (flag >= 0) return remoteCheck(restore(args.slice(flag + 1).join(" ")));
 	} else {
 		const flag = cmd === "deno" ? args.indexOf("eval") : args.findIndex((a) => EVAL_FLAGS.has(a));
 		if (flag >= 0) {
@@ -652,7 +661,7 @@ function segmentForbidden(text: string, piped: boolean, line: string): string | 
 		const hit = cmd === "gh" ? ghForbidden(args) : gitForbidden(args);
 		if (hit) return hit;
 	}
-	if (cmd === "eval") return isForbiddenRemote(restore(args.join(" ")));
+	if (cmd === "eval") return remoteCheck(restore(args.join(" ")));
 	if (cmd === "xargs") return segmentForbidden(xargsCommand(args).join(" "), false, line);
 	if (SHELLS.has(cmd) || INTERPRETERS.has(cmd)) {
 		const runner = runnerForbidden(cmd, args, text, piped);
@@ -688,13 +697,39 @@ function textForbidden(command: string): string | undefined {
  * pstack blocks these in every session, in any mode: the user merges and deletes. Best effort: it reads the command's text,
  * so a script file it cannot see is the credential-free environment's job.
  */
-export function isForbiddenRemote(command: string): string | undefined {
+export function isForbiddenRemote(command: string, push?: PushContext): string | undefined {
+	const outer = pushContext;
+	pushContext = push;
+	try {
+		return remoteCheck(command);
+	} finally {
+		pushContext = outer;
+	}
+}
+
+/**
+ * Where a git push may go. Only the main session with orchestrator mode off, which the user drives, passes one: everywhere
+ * else the extension does all pushing and any agent `git push` is refused.
+ */
+export interface PushContext {
+	/** The base branch: origin/HEAD's target, or the usual names when origin/HEAD is not set. */
+	base: readonly string[];
+	/** The branch checked out, if any. */
+	current?: string;
+	/** Called for each git push found, so the caller can check the repository's push mappings. */
+	onPush?: () => void;
+}
+
+/** The push context of the isForbiddenRemote call in progress, for the nested checks it makes. */
+let pushContext: PushContext | undefined;
+
+function remoteCheck(command: string): string | undefined {
 	const raw = textForbidden(command);
 	if (raw) return raw;
 	const { text, expanded } = heredocs(command);
 	// The shell runs $(...) in a heredoc body whose delimiter is not quoted.
 	for (const body of expanded.flatMap(substitutions)) {
-		const found = isForbiddenRemote(body);
+		const found = remoteCheck(body);
 		if (found) return found;
 	}
 	for (const segment of splitPipeline(text)) {
@@ -702,7 +737,7 @@ export function isForbiddenRemote(command: string): string | undefined {
 		if (found) return found;
 	}
 	for (const body of substitutions(text)) {
-		const found = isForbiddenRemote(body);
+		const found = remoteCheck(body);
 		if (found) return found;
 	}
 	return undefined;

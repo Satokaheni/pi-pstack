@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -154,6 +155,48 @@ test("before each shell command the shared empty gh config folder is emptied aga
 	assert.deepEqual(readdirSync(ghDir), []);
 });
 
+// ---- agent pushes (round 3) ----
+
+const gitIn = (args: string[]) => execFileSync("git", args, { cwd: dirs.repo, stdio: "ignore" });
+
+test("subagents and the orchestrating main session never push", async () => {
+	const main = setup();
+	await main.start();
+	const push = toolCall("bash", { command: "git push -u origin pstack/s1" });
+	assert.match(((await main.emit("tool_call", push, main.ctx)) as { reason: string }).reason, /never push/);
+	process.env.PSTACK_SUBAGENT_ID = "a9";
+	process.env.PSTACK_STAGE = "code";
+	const sub = setup();
+	await sub.start();
+	assert.match(((await sub.emit("tool_call", push, sub.ctx)) as { reason: string }).reason, /never push/);
+	assert.match(((await sub.emit("tool_call", toolCall("powershell", { command: "git push origin pstack/s1" }), sub.ctx)) as { reason: string }).reason, /never push/);
+});
+
+test("with orchestrator mode off the user's session pushes, but not through a push mapping or onto the base branch", async () => {
+	gitIn(["symbolic-ref", "HEAD", "refs/heads/pstack/s1"]);
+	const { start, emit, ctx, command } = setup();
+	await start();
+	await command("orchestrator", "off");
+	const bash = (cmd: string) => emit("tool_call", toolCall("bash", { command: cmd }), ctx) as Promise<{ reason: string } | undefined>;
+	assert.equal(await bash("git push -u origin pstack/s1"), undefined);
+	assert.equal(await bash("git push --force-with-lease"), undefined);
+	gitIn(["config", "remote.origin.push", "refs/heads/pstack/s1:refs/heads/main"]);
+	assert.match((await bash("git push origin pstack/s1"))?.reason ?? "", /remote\.origin\.push/);
+	gitIn(["config", "--unset", "remote.origin.push"]);
+	gitIn(["config", "push.default", "matching"]);
+	assert.match((await bash("git push"))?.reason ?? "", /push\.default/);
+	gitIn(["config", "--unset", "push.default"]);
+	gitIn(["symbolic-ref", "HEAD", "refs/heads/main"]);
+	assert.match((await bash("git push"))?.reason ?? "", /base branch/);
+	assert.match((await bash("git push origin HEAD"))?.reason ?? "", /base branch/);
+	// origin/HEAD names the base when it is set: here dev, a name not on the usual list.
+	gitIn(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev"]);
+	gitIn(["symbolic-ref", "HEAD", "refs/heads/dev"]);
+	assert.match((await bash("git push"))?.reason ?? "", /dev, the base branch/);
+	assert.match((await bash("git push origin pstack/s1:dev"))?.reason ?? "", /dev/);
+	assert.equal(await bash("git status"), undefined);
+});
+
 // ---- merging and remote branch deletion, in every session ----
 
 test("merges and remote branch deletions are blocked in the main session, in either mode", async () => {
@@ -184,7 +227,7 @@ test("merges and remote branch deletions are blocked in subagents too", async ()
 	const blocked = (await emit("tool_call", toolCall("bash", { command: "gh pr close 4 --delete-branch" }), ctx)) as { block: boolean; reason: string };
 	assert.equal(blocked.block, true);
 	assert.match(blocked.reason, /never merges PRs.*gh pr close --delete-branch/);
-	assert.equal(await emit("tool_call", toolCall("bash", { command: "git commit -m x && git push -u origin b" }), ctx), undefined);
+	assert.equal(await emit("tool_call", toolCall("bash", { command: "git commit -m x" }), ctx), undefined);
 	assert.equal(await emit("tool_call", toolCall("edit", { path: "f" }), ctx), undefined, "a role subagent may edit");
 });
 
