@@ -20,6 +20,12 @@ export type StageKey =
 	| "interrogate"
 	| "curator";
 
+/** The rubber duck's stage: outside the epic, never gated by approval, no loop. */
+export const DUCK_STAGE = "duck";
+
+/** Every stage a role subagent can submit a result for: the epic's stages and the rubber duck. */
+export type ResultStage = StageKey | typeof DUCK_STAGE;
+
 export type Loop = "spec" | "impl" | "tests" | "code" | "proof" | "thermo" | "interrogate";
 
 const Rounds = Type.Integer({ minimum: 1 });
@@ -61,6 +67,8 @@ const WorkflowSchema = Type.Object({
 	lessonsPerBrief: Type.Integer({ minimum: 0 }),
 	/** Extra tools the orchestrator may use besides its read-only set, such as read-only MCP tools. */
 	orchestratorAllowTools: Type.Array(Type.String()),
+	/** The orchestrator's provider to the rubber duck role from another model family. */
+	rubberDuck: Type.Record(Type.String(), Type.String()),
 }, { additionalProperties: false });
 
 export type WorkflowConfig = Static<typeof WorkflowSchema>;
@@ -93,6 +101,7 @@ export const DEFAULT_WORKFLOW: WorkflowConfig = {
 	curator: true,
 	lessonsPerBrief: 10,
 	orchestratorAllowTools: [],
+	rubberDuck: { anthropic: "rubber-duck-openai", openai: "rubber-duck-anthropic" },
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>

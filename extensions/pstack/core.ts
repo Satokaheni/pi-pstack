@@ -1,8 +1,9 @@
 // One orchestrator per repository for the life of the Pi process. /new, /resume, /fork and /reload load the
-// extension again; the new runtime adopts the core (runs, epic, merged PRs, effects in flight) and only rebinds Pi.
+// extension again; the new runtime adopts the core (runs, epic, merged PRs, effects in flight, rubber ducks) and only rebinds Pi.
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Ducks } from "./duck.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 import type { SubagentManager } from "./runner.ts";
 
@@ -64,6 +65,8 @@ export interface Core {
 	link: PiLink;
 	manager: SubagentManager;
 	orchestrator: Orchestrator;
+	/** The rubber duck runs and the last ask_user, which every question to the user is checked against. */
+	ducks: Ducks;
 	/** Stops the PR watcher. */
 	stopWatch: () => void;
 }

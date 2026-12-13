@@ -36,5 +36,9 @@
 	"interrogateRisky": true,
 	"curator": true,
 	"lessonsPerBrief": 10,
-	"orchestratorAllowTools": []
+	"orchestratorAllowTools": [],
+	"rubberDuck": {
+		"anthropic": "rubber-duck-openai",
+		"openai": "rubber-duck-anthropic"
+	}
 }

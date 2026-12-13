@@ -553,6 +553,18 @@ export class Orchestrator {
 		void this.followUp(Promise.resolve(notes), `The user approved the plan with /approve; the epic is at ${this.epic?.phase}.`);
 	}
 
+	/** The user picked Approve in ask_user: approves a plan awaiting approval. Lines for the orchestrator; none when nothing awaits it. */
+	approvedByUser(): string[] {
+		if (this.epic?.phase !== "awaiting-approval") return [];
+		try {
+			this.settings();
+			const notes = this.commit(approve(this.epic, this.config));
+			return [`pstack: the user picked Approve, so the plan is approved; the epic is at ${this.epic.phase}.`, ...notes, this.next()].filter(Boolean);
+		} catch (error) {
+			return [`pstack could not approve the plan: ${errorText(error)}`];
+		}
+	}
+
 	autoCommand(args: string, ctx: ExtensionContext): void {
 		const wanted = args.trim().toLowerCase();
 		if (wanted !== "on" && wanted !== "off") {

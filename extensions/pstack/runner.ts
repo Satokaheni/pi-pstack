@@ -2,7 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { StageKey } from "./workflow.ts";
+import type { ResultStage } from "./workflow.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
 /** A pull request's state on GitHub, as `gh pr view` last reported it. */
@@ -41,7 +41,7 @@ export interface SubagentRun {
 	/** The role, story and stage of a role run (`task` with `role`). */
 	role?: string;
 	story?: string;
-	stage?: StageKey;
+	stage?: ResultStage;
 	/** The arguments of the run's last successful `submit_result` call. */
 	result?: unknown;
 	done: Promise<SubagentRun>;
@@ -64,7 +64,7 @@ export interface SpawnOptions {
 	env?: Record<string, string>;
 	role?: string;
 	story?: string;
-	stage?: StageKey;
+	stage?: ResultStage;
 }
 
 export interface AssistantUsage {

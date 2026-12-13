@@ -9,7 +9,7 @@ The pstack extension adds the tools this file names: `task`, `task_control`, `as
 | Cursor | Pi |
 | --- | --- |
 | `Task` | `task`. See Subagent fields. |
-| `AskQuestion` | `ask_user`. In print mode (`pi -p`) it has no UI and says so. Then ask in plain text. |
+| `AskQuestion` | `ask_user`. In the main session each question needs a `recommendation`, and the call needs `duck_run`: the id of a finished `task` with `role` `rubber-duck` on the decision, started after your previous `ask_user`. In print mode (`pi -p`) it has no UI and hands the questions back with the duck's second opinion. Then ask in plain text. |
 | Open a todolist | `todo`. Send the whole list each time with one item `in_progress`. The user sees it under the pstack dashboard. |
 | Run another pstack skill (`/name` or "the **name** skill") | `read` `<pstack>/skills/<name>/SKILL.md` and follow it. When you tell the user to type it, write `/skill:<name>`. |
 | `Grep`, `Glob` | `grep` and `find` when the session has them. Otherwise `bash` with `rg`. |

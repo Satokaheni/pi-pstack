@@ -41,6 +41,8 @@ test("default roles use the spec's models and thinking", () => {
 		"runtime-prover": ["worker", "anthropic/claude-sonnet-5", "medium", true],
 		"issue-writer": ["worker", "anthropic/claude-haiku-4-5", "off", true],
 		curator: ["worker", "anthropic/claude-sonnet-5", "medium", true],
+		"rubber-duck-openai": ["worker", "openai/gpt-6-sol", "medium", true],
+		"rubber-duck-anthropic": ["worker", "anthropic/claude-opus-5", "medium", true],
 	};
 	const roles = loadRoles([pkgDir]);
 	assert.deepEqual([...roles.keys()].filter((name) => name in expected).sort(), Object.keys(expected).sort());
@@ -64,5 +66,16 @@ test("role skills ship, and bundled skills can be read by any model", () => {
 		const { data } = parseFrontmatter(fs.readFileSync(path.join(pkgDir, "skills", skill, "SKILL.md"), "utf8"));
 		assert.equal(data.name, skill);
 		assert.equal(data["disable-model-invocation"], undefined, `${skill} must be model-invocable`);
+	}
+});
+
+test("duck roles ship", () => {
+	const roles = loadRoles([pkgDir]);
+	for (const [provider, name] of Object.entries(DEFAULT_WORKFLOW.rubberDuck)) {
+		const role = roles.get(name);
+		assert.ok(role, `agents/ has no role named ${name}`);
+		assert.equal(role.readonly, true, `${name} must be readonly`);
+		assert.notEqual(role.model.split("/")[0], provider, `${name} must come from a family other than ${provider}`);
+		assert.ok(role.instructions.includes("submit_result"), `${name} never mentions submit_result`);
 	}
 });

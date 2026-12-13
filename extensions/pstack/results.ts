@@ -1,5 +1,5 @@
 import { Type, type Static, type TSchema } from "typebox";
-import type { StageKey, WorkflowConfig } from "./workflow.ts";
+import type { ResultStage, StageKey, WorkflowConfig } from "./workflow.ts";
 
 export const FindingSchema = Type.Object({
 	title: Type.String(),
@@ -77,9 +77,17 @@ export type CuratorResult = Static<typeof CuratorResultSchema>;
 export const DoneResultSchema = Type.Object({ summary: Type.String() });
 export type DoneResult = Static<typeof DoneResultSchema>;
 
+export const DuckResultSchema = Type.Object({
+	verdict: Type.Union([Type.Literal("agree"), Type.Literal("disagree"), Type.Literal("unsure")]),
+	concerns: Type.Array(Type.String()),
+	missedOptions: Type.Array(Type.String()),
+	alternative: Type.Optional(Type.String()),
+});
+export type DuckResult = Static<typeof DuckResultSchema>;
+
 export type StageResult = { stage: StageKey; data: unknown };
 
-export function schemaForStage(stage: StageKey): TSchema {
+export function schemaForStage(stage: ResultStage): TSchema {
 	switch (stage) {
 		case "spec":
 		case "deslop":
@@ -105,6 +113,8 @@ export function schemaForStage(stage: StageKey): TSchema {
 			return ProofResultSchema;
 		case "curator":
 			return CuratorResultSchema;
+		case "duck":
+			return DuckResultSchema;
 	}
 }
 

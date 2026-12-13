@@ -165,6 +165,10 @@ export interface SetupOptions {
 	deps?: Partial<PstackDeps>;
 	/** The manager to give pstack; a session that adopts a core uses the core's instead. */
 	manager?: FakeManager;
+	/** The session's model as provider/id. */
+	model?: string;
+	/** Replaces methods of the fake UI. */
+	ui?: Record<string, unknown>;
 }
 
 export function setup(models = ALL_MODELS, testResult: CommandResult = { code: 0, output: "ok", timedOut: false }, options: SetupOptions = {}) {
@@ -202,11 +206,12 @@ export function setup(models = ALL_MODELS, testResult: CommandResult = { code: 0
 			select: async () => undefined,
 			input: async () => undefined,
 			setWidget: () => {},
+			...options.ui,
 		},
 		modelRegistry: {
 			getAvailable: () => models.map((ref) => ({ provider: ref.split("/")[0], id: ref.slice(ref.indexOf("/") + 1) })),
 		},
-		model: undefined,
+		model: options.model ? { provider: options.model.split("/")[0], id: options.model.slice(options.model.indexOf("/") + 1) } : undefined,
 		thinkingLevel: "off",
 		sessionManager: { getEntries: () => [] },
 	};

@@ -66,7 +66,7 @@ The flow:
 
 1. **Size.** Tiny work (a typo, a one-line value) goes straight to Code Writer and Code Reviewer. Small work is one story. An epic gets the full flow.
 2. **Spec.** Spec Planner and Spec Reviewer, up to 3 rounds. Then the Story Splitter returns stories and dependencies, and pstack orders them in waves.
-3. **Approval.** The orchestrator reports the plan and waits for `/approve`.
+3. **Approval.** The orchestrator reports the plan and asks you to approve it (or type `/approve`).
 4. **Issues.** An epic issue on GitHub, with one sub-issue per story.
 5. **Stories.** Each story runs in its own worktree, and the stories of a wave run in parallel: plan and review, failing tests and review, code and review, runtime proof, deslop, a thermonuclear code quality review, and two interrogators for risky stories. Each loop stops after 3 failing rounds. pstack runs the tests itself after every code change.
 6. **PR.** pstack pushes the branch and opens the PR with `Closes #<story issue>`. A story with one dependency stacks its PR on that story's PR.
@@ -81,13 +81,15 @@ The flow:
 | `/story spec retry [n]\|pass` | The same for a stuck spec loop. |
 | `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
 
+**Rubber duck.** Before the orchestrator asks you anything, it talks the decision through with a read-only Rubber Duck from the other model family (`rubberDuck` in `workflow.json`: an Anthropic orchestrator gets `rubber-duck-openai`, an OpenAI one `rubber-duck-anthropic`). `ask_user` refuses a question without a recommendation and a finished duck run since the last question, and each question shows the recommendation and the duck's verdict, such as "Second opinion (gpt-6-sol): disagrees. It would pick: B.", so a dissent is never hidden. Commands you type need no duck.
+
 A story that hits its round limit is stuck. pstack opens a draft PR with the work so far, and the orchestrator tells you the open findings and these commands.
 
 **Runtime proof.** Each story's plan picks how to show that it runs: `local` (the project's existing way to run, as it is), `sandbox` (a target listed in `workflow.json`), or `none` with a reason. No agent builds a harness, such as a fake Slack server, unless the plan proves the existing run path and sandboxes cannot exercise the change and the reviewer accepts it. Unplanned harness code fails review.
 
 ### Roles and workflow files
 
-Each role is a Markdown file in `agents/`. The frontmatter sets `model` (a full `provider/id`), `thinking`, `readonly`, `kind` and `skills`, and the body holds the instructions. `workflow.json` names the role for each stage and sets the round limits, `maxParallelStories`, the `autoMode` default, the test command, the allowed `sandboxes`, the `trackIssues`, `interrogateRisky` and `curator` switches, and `orchestratorAllowTools` (extra tools, such as read-only MCP tools, the orchestrator may use).
+Each role is a Markdown file in `agents/`. The frontmatter sets `model` (a full `provider/id`), `thinking`, `readonly`, `kind` and `skills`, and the body holds the instructions. `workflow.json` names the role for each stage and sets the round limits, `maxParallelStories`, the `autoMode` default, the test command, the allowed `sandboxes`, the `trackIssues`, `interrogateRisky` and `curator` switches, `orchestratorAllowTools` (extra tools, such as read-only MCP tools, the orchestrator may use), and `rubberDuck` (the duck role for each orchestrator provider).
 
 pstack looks for each role, and for `workflow.json`, in three places. The first one found wins:
 
@@ -101,6 +103,8 @@ To change a role's model, copy its file, such as `agents/code-writer.md`, to `~/
 | --- | --- | --- |
 | spec-planner, impl-planner | anthropic/claude-opus-5 | high |
 | spec-reviewer, impl-reviewer, interrogator-b | openai/gpt-6-sol | high |
+| rubber-duck-openai | openai/gpt-6-sol | medium |
+| rubber-duck-anthropic | anthropic/claude-opus-5 | medium |
 | test-writer, code-writer, issue-writer | anthropic/claude-haiku-4-5 | off |
 | test-reviewer, code-reviewer | openai/gpt-5.4-mini | medium |
 | thermonuclear-reviewer, interrogator-a | anthropic/claude-sonnet-5 | high |

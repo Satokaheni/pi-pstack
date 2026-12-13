@@ -59,3 +59,11 @@ test("unknown keys are rejected and named", () => {
 		(err: Error) => err.message.includes("/roles") && err.message.includes("codee"),
 	);
 });
+
+test("workflow default has rubberDuck map", () => {
+	assert.deepEqual(DEFAULT_WORKFLOW.rubberDuck, { anthropic: "rubber-duck-openai", openai: "rubber-duck-anthropic" });
+	// The map is open: a user adds a provider, and the defaults stay.
+	const config = parseWorkflow('{"rubberDuck":{"google":"rubber-duck-anthropic"}}', "t.json");
+	assert.deepEqual(config.rubberDuck, { anthropic: "rubber-duck-openai", openai: "rubber-duck-anthropic", google: "rubber-duck-anthropic" });
+	assert.throws(() => parseWorkflow('{"rubberDuck":{"google":3}}', "bad.json"), (err: Error) => err.message.includes("/rubberDuck"));
+});

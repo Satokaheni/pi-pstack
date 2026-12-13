@@ -17,6 +17,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
+import { DUCK_ROLE, Ducks } from "./duck.ts";
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
@@ -30,7 +31,7 @@ import { schemaForStage } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 import { mainCheckoutRoot } from "./store.ts";
-import { DEFAULT_WORKFLOW, type Loop, loadWorkflow, type StageKey } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, DUCK_STAGE, type Loop, loadWorkflow, type ResultStage } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
@@ -81,7 +82,7 @@ function report(run: SubagentRun): string {
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
 
-const isStage = (value: string | undefined): value is StageKey => value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value);
+const isStage = (value: string | undefined): value is ResultStage => value === DUCK_STAGE || (value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value));
 
 const STAGE_LOOPS: Partial<Record<string, Loop>> = {
 	impl: "impl",
@@ -163,10 +164,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		if (!manager) throw new Error("pstack: no session has started yet");
 		return manager;
 	};
-	const orchestrator = (): Orchestrator => {
+	const requireCore = (): Core => {
 		if (!core) throw new Error("pstack: no session has started yet");
-		return core.orchestrator;
+		return core;
 	};
+	const orchestrator = (): Orchestrator => requireCore().orchestrator;
 	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step"]) : undefined;
 	let todos: TodoItem[] = [];
 	let ui: ExtensionContext["ui"] | undefined;
@@ -188,7 +190,14 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			new SubagentManager(({ provider, model, usage, note }) => {
 				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
 			});
-		const made: Core = { key, link, manager: m, orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report), stopWatch: () => {} };
+		const made: Core = {
+			key,
+			link,
+			manager: m,
+			orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report),
+			ducks: new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home }),
+			stopWatch: () => {},
+		};
 		// Subagents report their PR; only the main session asks GitHub how it stands.
 		made.stopWatch = watchPrStates(m, deps.fetchPrState, 60_000, made.orchestrator.prWatch());
 		cores().set(key, made);
@@ -299,9 +308,14 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				"Use the task tool wherever a pstack skill says `Task`. Map its fields with the pstack Pi adapter.",
 				"After starting a background task, do not poll it with task_control. Its report arrives as a message when it finishes.",
 				"Give the task tool role (and story for per-story stages) to run an epic stage; never pass model, readonly or subagent_type with role.",
+				'Before every ask_user call, spawn task with role "rubber-duck" (no story) on the decision; pstack runs it on a model from the other family.',
 			],
 			parameters: Type.Object({
-				role: Type.Optional(Type.String({ description: "Role name from workflow.json, such as code-writer. Runs that epic stage with the role's model and instructions." })),
+				role: Type.Optional(
+					Type.String({
+						description: 'Role name from workflow.json, such as code-writer. Runs that epic stage with the role\'s model and instructions. "rubber-duck" runs the second opinion ask_user needs.',
+					}),
+				),
 				story: Type.Optional(Type.String({ description: "Story id, for per-story stages with role" })),
 				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words" }),
 				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else." }),
@@ -322,6 +336,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 				if (params.role !== undefined) {
 					if (subagentId) return text("A task with role runs only from the main session, which orchestrates the epic.");
+					if (params.role === DUCK_ROLE) return text(await requireCore().ducks.spawn(params, signal, ctx));
 					return text(await orchestrator().roleTask({ ...params, role: params.role }, signal, ctx));
 				}
 				if (params.story !== undefined) return text("story goes with role. Give the role of the stage to run.");
@@ -428,43 +443,29 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerTool({
 			name: "ask_user",
 			label: "Ask user",
-			description: "Ask the user one or more questions, each with optional choices (pstack's Cursor `AskQuestion`).",
-			promptSnippet: "Ask the user questions with optional choices (pstack's Cursor `AskQuestion`).",
+			description:
+				"Ask the user one or more questions, each with optional choices and your recommendation (pstack's Cursor `AskQuestion`). Needs duck_run: a finished rubber duck run that started after your previous ask_user. The user sees each recommendation and the duck's second opinion.",
+			promptSnippet: "Ask the user questions with optional choices and your recommendation, after a rubber duck run (pstack's Cursor `AskQuestion`).",
+			promptGuidelines: [
+				'Ask the user only through ask_user. First spawn task with role "rubber-duck" on the decision, options, your recommendation and the facts; then pass its id as duck_run.',
+			],
 			parameters: Type.Object({
 				questions: Type.Array(
 					Type.Object({
 						question: Type.String(),
+						recommendation: Type.String({ description: "The answer you recommend, and why, in one line" }),
 						options: Type.Optional(Type.Array(Type.String())),
 						allow_multiple: Type.Optional(Type.Boolean()),
 					}),
 				),
+				duck_run: Type.String({ description: 'Id of the finished rubber duck run (task role "rubber-duck") on this decision, such as a4' }),
 			}),
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				if (!ctx.hasUI) return text("No interactive UI in this mode. Ask the questions in plain text in your reply.");
-				const answers: string[] = [];
-				for (const { question, options, allow_multiple } of params.questions) {
-					let answer: string | undefined;
-					if (!options?.length) {
-						answer = await ctx.ui.input(question);
-					} else if (allow_multiple) {
-						const picked: string[] = [];
-						while (true) {
-							const left = options.filter((option) => !picked.includes(option));
-							const choice = await ctx.ui.select(`${question} (picked: ${picked.join(", ") || "none"})`, [
-								"Done",
-								...left,
-							]);
-							if (!choice || choice === "Done") break;
-							picked.push(choice);
-						}
-						answer = picked.join(", ");
-					} else {
-						answer = await ctx.ui.select(question, [...options, "Other (type an answer)"]);
-						if (answer === "Other (type an answer)") answer = await ctx.ui.input(question);
-					}
-					answers.push(`Q: ${question}\nA: ${answer?.trim() || "(no answer)"}`);
-				}
-				return text(answers.join("\n\n"));
+				const shared = requireCore();
+				// Picking Approve is the user's own approval, like typing /approve.
+				const onAnswer = (question: { options?: string[]; allow_multiple?: boolean }, answer: string) =>
+					answer === "Approve" && !question.allow_multiple && question.options?.includes("Approve") ? shared.orchestrator.approvedByUser() : [];
+				return text(await shared.ducks.ask(params, ctx.hasUI ? ctx.ui : undefined, onAnswer));
 			},
 		});
 	}
