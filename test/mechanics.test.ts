@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { EpicState, StoryState } from "../extensions/pstack/epic.ts";
+import { prBody, runCommand } from "../extensions/pstack/mechanics.ts";
+
+const story = (over: Partial<StoryState> = {}): StoryState => ({
+	spec: { id: "s1", title: "Add Slack alerts", acceptance: ["posts a message", "retries once"], dependsOn: [] },
+	wave: 0,
+	stage: "pr",
+	rounds: {},
+	extraRounds: {},
+	risky: false,
+	running: [],
+	interrogateResults: [],
+	...over,
+});
+const epic = (): EpicState => ({
+	slug: "2026-12-12-alerts",
+	name: "Alerts",
+	size: "epic",
+	phase: "running",
+	approved: true,
+	rounds: {},
+	extraRounds: {},
+	stories: {},
+	order: [],
+	running: [],
+	createdAt: 0,
+});
+
+test("runCommand reports exit code and output", async () => {
+	const r = await runCommand(`node -e "console.log('hi');process.exit(3)"`, process.cwd(), 20000);
+	assert.equal(r.code, 3);
+	assert.match(r.output, /hi/);
+	assert.equal(r.timedOut, false);
+});
+
+test("runCommand times out", async () => {
+	const r = await runCommand(`node -e "setTimeout(()=>{},5000)"`, process.cwd(), 200);
+	assert.equal(r.timedOut, true);
+});
+
+test("runCommand resolves when the cwd is bad", async () => {
+	const r = await runCommand("echo hi", "Z:/definitely/not/here", 5000);
+	assert.equal(typeof r.output, "string");
+	assert.notEqual(r.code, 0);
+});
+
+test("prBody has proof and closes", () => {
+	const s = story({
+		issue: 12,
+		plan: { summary: "x", proofMethod: "none", proofDetail: "Slack integration", ports: [] },
+	});
+	const body = prBody(epic(), s, "code-review: pass", "Not provable here.");
+	assert.match(body, /## Story/);
+	assert.match(body, /- posts a message/);
+	assert.match(body, /## Runtime proof/);
+	assert.match(body, /Slack integration/);
+	assert.match(body, /## Reviews\n\ncode-review: pass/);
+	assert.ok(body.trimEnd().endsWith("Closes #12"));
+});
+
+test("prBody omits Closes without an issue", () => {
+	assert.doesNotMatch(prBody(epic(), story(), "r", "p"), /Closes/);
+});
