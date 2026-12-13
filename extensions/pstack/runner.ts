@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { StageKey } from "./workflow.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
 /** A pull request's state on GitHub, as `gh pr view` last reported it. */
@@ -37,6 +38,12 @@ export interface SubagentRun {
 	output: string;
 	error?: string;
 	stderr: string;
+	/** The role, story and stage of a role run (`task` with `role`). */
+	role?: string;
+	story?: string;
+	stage?: StageKey;
+	/** The arguments of the run's last successful `submit_result` call. */
+	result?: unknown;
 	done: Promise<SubagentRun>;
 }
 
@@ -53,6 +60,11 @@ export interface SpawnOptions {
 	agentPrompt?: string;
 	worktree?: { branch: string; dir: string };
 	depth: number;
+	/** Extra environment for the subagent process. */
+	env?: Record<string, string>;
+	role?: string;
+	story?: string;
+	stage?: StageKey;
 }
 
 export interface AssistantUsage {
@@ -212,6 +224,9 @@ export class SubagentManager {
 			turns: 0,
 			output: "",
 			stderr: "",
+			role: options.role,
+			story: options.story,
+			stage: options.stage,
 			done: new Promise((resolve) => {
 				resolveDone = resolve;
 			}),
@@ -226,6 +241,11 @@ export class SubagentManager {
 			stdio: ["ignore", "pipe", "pipe"],
 			env: {
 				...process.env,
+				// A role run's helpers are not role runs: only `env` sets these.
+				PSTACK_ROLE: undefined,
+				PSTACK_STAGE: undefined,
+				PSTACK_STORY: undefined,
+				...options.env,
 				PSTACK_SUBAGENT_ID: id,
 				PSTACK_SUBAGENT_LABEL: options.label,
 				PSTACK_DEPTH: String(options.depth + 1),
@@ -236,6 +256,7 @@ export class SubagentManager {
 		let buffer = "";
 		let lastStopReason: string | undefined;
 		const pendingBash = new Map<string, string>();
+		const pendingResults = new Map<string, unknown>();
 
 		const handle = (line: string) => {
 			if (!line.trim()) return;
@@ -259,6 +280,9 @@ export class SubagentManager {
 							};
 						}
 						if (typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) run.prUrl = lastPrUrl(args.pr_url);
+					} else if (event.toolName === "submit_result") {
+						pendingResults.set(event.toolCallId, args);
+						run.activity = "submitting its result";
 					} else {
 						run.activity = describeTool(event.toolName, args);
 						if (event.toolName === "bash") pendingBash.set(event.toolCallId, String(args.command ?? ""));
@@ -267,6 +291,9 @@ export class SubagentManager {
 					break;
 				}
 				case "tool_execution_end": {
+					// A call Pi rejected (arguments that fail the stage schema) is not a result.
+					if (pendingResults.has(event.toolCallId) && !event.isError) run.result = pendingResults.get(event.toolCallId);
+					pendingResults.delete(event.toolCallId);
 					const command = pendingBash.get(event.toolCallId);
 					pendingBash.delete(event.toolCallId);
 					if (command && /\bgh\s+pr\s+create\b/.test(command) && !event.isError) {

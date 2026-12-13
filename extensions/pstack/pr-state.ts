@@ -22,13 +22,25 @@ export const ghPrState: PrStateFetcher = (url) =>
 
 const isFinal = (state: PrState | undefined) => state === "closed" || state === "merged";
 
+/** PRs watched besides the subagents' own, such as the story PRs the extension opens. */
+export interface ExtraPrs {
+	urls: () => Iterable<string>;
+	onState: (url: string, state: PrState) => void;
+}
+
 /**
  * Keep each subagent's PR state current: check a PR as soon as its URL appears, then every
  * `intervalMs` until it is closed or merged. Returns a function that stops watching.
  */
-export function watchPrStates(manager: SubagentManager, fetch: PrStateFetcher = ghPrState, intervalMs = 60_000): () => void {
+export function watchPrStates(
+	manager: SubagentManager,
+	fetch: PrStateFetcher = ghPrState,
+	intervalMs = 60_000,
+	extra?: ExtraPrs,
+): () => void {
 	const checked = new Set<string>();
 	const inFlight = new Set<string>();
+	const extraStates = new Map<string, PrState>();
 
 	const check = (url: string) => {
 		if (inFlight.has(url)) return;
@@ -36,16 +48,24 @@ export function watchPrStates(manager: SubagentManager, fetch: PrStateFetcher = 
 		checked.add(url);
 		void fetch(url)
 			.then((state) => {
-				if (state) manager.setPrState(url, state);
+				if (!state) return;
+				manager.setPrState(url, state);
+				if (extra && extraStates.get(url) !== state) {
+					extraStates.set(url, state);
+					extra.onState(url, state);
+				}
 			})
 			.finally(() => inFlight.delete(url));
 	};
+	const extraUrls = () => [...(extra?.urls() ?? [])];
 
 	const unsubscribe = manager.subscribe(() => {
 		for (const run of manager.runs) if (run.prUrl && !checked.has(run.prUrl)) check(run.prUrl);
+		for (const url of extraUrls()) if (!checked.has(url)) check(url);
 	});
 	const timer = setInterval(() => {
 		const urls = new Set(manager.runs.filter((run) => run.prUrl && !isFinal(run.prState)).map((run) => run.prUrl as string));
+		for (const url of extraUrls()) if (!isFinal(extraStates.get(url))) urls.add(url);
 		for (const url of urls) check(url);
 	}, intervalMs);
 	timer.unref?.();

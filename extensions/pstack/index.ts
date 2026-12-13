@@ -15,9 +15,14 @@ import {
 	mountDashboard,
 	type TodoItem,
 } from "./dashboard.ts";
+import { openPr, runCommand, runTool } from "./mechanics.ts";
 import { resolveModel, shortModel } from "./models.ts";
-import { watchPrStates } from "./pr-state.ts";
+import type { OrchestratorDeps } from "./effects.ts";
+import { Orchestrator } from "./orchestrator.ts";
+import { ghPrState, watchPrStates } from "./pr-state.ts";
+import { schemaForStage } from "./results.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
+import { DEFAULT_WORKFLOW, type StageKey } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
@@ -27,10 +32,6 @@ const MODEL_RULES = [
 ];
 const MAX_DEPTH = 3;
 const REPORT_CAP = 48 * 1024;
-
-const depth = Number(process.env.PSTACK_DEPTH ?? 0);
-const subagentId = process.env.PSTACK_SUBAGENT_ID;
-const subagentLabel = process.env.PSTACK_SUBAGENT_LABEL;
 
 function loadAgents(): Map<string, string> {
 	const agents = new Map<string, string>();
@@ -69,18 +70,42 @@ function report(run: SubagentRun): string {
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
 
-export default function pstack(pi: ExtensionAPI) {
+const isStage = (value: string | undefined): value is StageKey => value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value);
+
+export interface PstackDeps extends OrchestratorDeps {
+	manager: SubagentManager;
+}
+
+export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> = {}) {
+	const depth = Number(process.env.PSTACK_DEPTH ?? 0);
+	const subagentId = process.env.PSTACK_SUBAGENT_ID;
+	const subagentLabel = process.env.PSTACK_SUBAGENT_LABEL;
+	const stage = process.env.PSTACK_STAGE;
 	const agents = loadAgents();
-	const manager = new SubagentManager(({ provider, model, usage, note }) => {
-		pi.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note });
-	});
+	const manager =
+		overrides.manager ??
+		new SubagentManager(({ provider, model, usage, note }) => {
+			pi.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note });
+		});
+	const deps: OrchestratorDeps = {
+		home: os.homedir(),
+		now: Date.now,
+		runCommand,
+		openPr,
+		exec: runTool,
+		createWorktree,
+		fetchPrState: ghPrState,
+		...overrides,
+	};
+	// The main session orchestrates; subagents never do.
+	const orchestrator = subagentId ? undefined : new Orchestrator(pi, manager, deps, PKG_DIR, report);
 	let todos: TodoItem[] = [];
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
 	const dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), manager, () => todos, () => layout);
 	manager.subscribe(() => dashboard.refresh());
 	// Subagents report their PR; only the session that shows the dashboard asks GitHub how it stands.
-	if (!subagentId) watchPrStates(manager);
+	if (orchestrator) watchPrStates(manager, deps.fetchPrState, 60_000, orchestrator.prWatch());
 
 	pi.on("session_start", async (_event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;
@@ -88,7 +113,10 @@ export default function pstack(pi: ExtensionAPI) {
 			if (entry.type === "custom" && entry.customType === "pstack-todo") todos = (entry.data as TodoItem[]) ?? [];
 		}
 		dashboard.refresh();
+		await orchestrator?.sessionStart(ctx);
 	});
+
+	if (orchestrator) pi.on("tool_call", async (event) => orchestrator.toolCall(event));
 
 	pi.on("session_shutdown", async (event) => {
 		if (event.reason === "quit" || event.reason === "reload") manager.stopAll();
@@ -110,6 +138,13 @@ export default function pstack(pi: ExtensionAPI) {
 				"When you open a pull request, call report_step with pr_url. Your final message is your report to that agent.",
 			);
 		}
+		if (isStage(stage)) {
+			const story = process.env.PSTACK_STORY ? `, story ${process.env.PSTACK_STORY}` : "";
+			lines.push(
+				`You run the ${stage} stage as role ${process.env.PSTACK_ROLE ?? "unknown"}${story}. End by calling submit_result once with your result. The extension reads only submit_result: a run without it counts as no result.`,
+			);
+		}
+		if (orchestrator) lines.push(...orchestrator.promptLines());
 		event.systemPromptOptions.sections.pstack = lines.join("\n");
 	});
 
@@ -118,13 +153,16 @@ export default function pstack(pi: ExtensionAPI) {
 			name: "task",
 			label: "Task",
 			description:
-				"Delegate work to a pstack subagent: a separate Pi process with its own context window. Runs in the background by default and posts its report as a message when it finishes. The user sees every subagent's current step on the pstack dashboard.",
-			promptSnippet: "Delegate work to a background pstack subagent (pstack's Cursor `Task`).",
+				"Delegate work to a pstack subagent: a separate Pi process with its own context window. Runs in the background by default and posts its report as a message when it finishes. The user sees every subagent's current step on the pstack dashboard. With role, it runs a stage of the active epic on the role file's model.",
+			promptSnippet: "Delegate work to a background pstack subagent (pstack's Cursor `Task`), or run an epic stage with role.",
 			promptGuidelines: [
 				"Use the task tool wherever a pstack skill says `Task`. Map its fields with the pstack Pi adapter.",
 				"After starting a background task, do not poll it with task_control. Its report arrives as a message when it finishes.",
+				"Give the task tool role (and story for per-story stages) to run an epic stage; never pass model, readonly or subagent_type with role.",
 			],
 			parameters: Type.Object({
+				role: Type.Optional(Type.String({ description: "Role name from workflow.json, such as code-writer. Runs that epic stage with the role's model and instructions." })),
+				story: Type.Optional(Type.String({ description: "Story id, for per-story stages with role" })),
 				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words" }),
 				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else." }),
 				subagent_type: Type.Optional(
@@ -142,6 +180,11 @@ export default function pstack(pi: ExtensionAPI) {
 				run_in_background: Type.Optional(Type.Boolean({ description: "Default true. false waits for the report." })),
 			}),
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				if (params.role !== undefined) {
+					if (!orchestrator) return text("A task with role runs only from the main session, which orchestrates the epic.");
+					return text(await orchestrator.roleTask({ ...params, role: params.role }, signal, ctx));
+				}
+				if (params.story !== undefined) return text("story goes with role. Give the role of the stage to run.");
 				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
 				const general = ["generalPurpose", "general-purpose", "general"].includes(type);
 				if (!general && !agents.has(type)) {
@@ -169,7 +212,8 @@ export default function pstack(pi: ExtensionAPI) {
 					model: choice.model,
 					thinking: choice.thinking,
 					modelNote: choice.note,
-					readonly: params.readonly ?? false,
+					// In orchestrator mode a task without role is a read-only helper.
+					readonly: orchestrator?.mode ? true : (params.readonly ?? false),
 					background,
 					agentPrompt: general ? undefined : agents.get(type),
 					worktree,
@@ -297,6 +341,63 @@ export default function pstack(pi: ExtensionAPI) {
 			return text(`Plan: ${done}/${todos.length} done.${current ? ` In progress: ${current.content}.` : ""}`);
 		},
 	});
+
+	if (isStage(stage)) {
+		pi.registerTool({
+			name: "submit_result",
+			label: "Submit result",
+			description: `Submit your ${stage} result to the pstack extension. Call it once, when your work is done. The extension reads only this result.`,
+			promptSnippet: `Submit the ${stage} stage's result to the pstack extension.`,
+			promptGuidelines: ["Call submit_result once at the end of the stage, with the fields your role instructions name."],
+			parameters: schemaForStage(stage),
+			async execute() {
+				return text("Recorded.");
+			},
+		});
+	}
+
+	if (orchestrator) {
+		pi.registerTool({
+			name: "epic",
+			label: "Epic",
+			description:
+				"The orchestrator's epic: start one (name and size tiny, small or epic), show its status (slug, stages, rounds, PRs, what can start next), or flag a story risky so it gets the interrogate stage. One epic per repository at a time.",
+			promptSnippet: "Start an epic, show its status, or flag a story risky (orchestrator only).",
+			promptGuidelines: ["Run the epic tool with action status after a restart, and before spawning when unsure what comes next."],
+			parameters: Type.Object({
+				// Type.Enum with type string is the JSON StringEnum builds, and it keeps the TypeScript types.
+				action: Type.Enum(["start", "status", "flag_risky"], { type: "string" }),
+				name: Type.Optional(Type.String({ description: "start: the epic's name" })),
+				size: Type.Optional(Type.Enum(["tiny", "small", "epic"], { type: "string" })),
+				story: Type.Optional(Type.String({ description: "flag_risky: the story id" })),
+				risky: Type.Optional(Type.Boolean({ description: "flag_risky: true to flag, false to clear" })),
+			}),
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				return text(orchestrator.epicTool(params, ctx));
+			},
+		});
+
+		pi.registerCommand("approve", {
+			description: "Approve the epic's plan so its stories can start",
+			handler: async (_args, ctx) => orchestrator.approveCommand(ctx),
+		});
+		pi.registerCommand("auto", {
+			description: "pstack auto mode on|off: skip plan approval and the curator's confirmation (never merges, loop limits still stop)",
+			handler: async (args, ctx) => orchestrator.autoCommand(args, ctx),
+		});
+		pi.registerCommand("orchestrator", {
+			description: "Orchestrator mode on|off: on removes edit and write from this session and blocks bash commands that write files",
+			handler: async (args, ctx) => orchestrator.orchestratorCommand(args, ctx),
+		});
+		pi.registerCommand("story", {
+			description: "Resolve a story: /story <id> pass | retry [n] | drop (id spec for a stuck spec loop)",
+			handler: async (args, ctx) => orchestrator.storyCommand(args, ctx),
+		});
+		pi.registerCommand("replan", {
+			description: "Send a plan awaiting approval back to the spec or the split: /replan spec | split",
+			handler: async (args, ctx) => orchestrator.replanCommand(args, ctx),
+		});
+	}
 
 	if (subagentId) {
 		pi.registerTool({

@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Role } from "./roles.ts";
 
 export const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
@@ -8,6 +9,9 @@ export interface ModelChoice {
 	thinking?: Effort;
 	note?: string;
 }
+
+/** The parts of the extension context that model resolution reads. */
+export type ModelContext = Pick<ExtensionContext, "model" | "thinkingLevel" | "modelRegistry">;
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
 
@@ -31,7 +35,7 @@ function compareVersions(a: string, b: string): number {
  * `opus:high`, a full `provider/id`, or `inherit-parent` / `auto`.
  * PSTACK_SUBAGENT_MODEL, when set, replaces whatever the parent asked for.
  */
-export function resolveModel(spec: string | undefined, ctx: ExtensionContext): ModelChoice {
+export function resolveModel(spec: string | undefined, ctx: ModelContext): ModelChoice {
 	spec = process.env.PSTACK_SUBAGENT_MODEL?.trim() || spec;
 	const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 	const parentThinking = isEffort(ctx.thinkingLevel) ? ctx.thinkingLevel : undefined;
@@ -73,6 +77,19 @@ export function resolveModel(spec: string | undefined, ctx: ExtensionContext): M
 		thinking: thinking ?? parentThinking,
 		note: `Model "${spec}" is not available in Pi, so the subagent runs on the parent model ${parentModel ?? "(default)"}.`,
 	};
+}
+
+/**
+ * A role's model, with no fallback: the exact `provider/id` from the role file, run with the role's thinking.
+ * PSTACK_SUBAGENT_MODEL, when set, replaces it as it replaces every model.
+ */
+export function resolveRoleModel(role: Role, ctx: ModelContext): ModelChoice {
+	if (process.env.PSTACK_SUBAGENT_MODEL?.trim()) return resolveModel(undefined, ctx);
+	const found = ctx.modelRegistry.getAvailable().some((model) => `${model.provider}/${model.id}` === role.model);
+	if (!found) {
+		throw new Error(`Role ${role.name} needs model ${role.model}, which Pi cannot run. Add the provider or change the role file ${role.source}.`);
+	}
+	return { model: role.model, thinking: role.thinking };
 }
 
 export function shortModel(model: string | undefined, thinking: string | undefined): string {

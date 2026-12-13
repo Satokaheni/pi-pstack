@@ -1,0 +1,191 @@
+// What the extension adds to a role's brief, and the texts it builds from epic state (status, PR summaries, curator diffs).
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { storyTestCommand, type EpicState, type StoryState } from "./epic.ts";
+import type { Role } from "./roles.ts";
+import { epicDir } from "./store.ts";
+import type { StageKey, WorkflowConfig } from "./workflow.ts";
+
+/** The test command a repository's files imply, if any. */
+export function detectTestCommand(dir: string): string | undefined {
+	const has = (file: string) => existsSync(join(dir, file));
+	if (has("package.json")) {
+		try {
+			const script = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"))?.scripts?.test;
+			// `npm init` writes a test script that only fails.
+			if (typeof script === "string" && script.trim() && !script.includes("no test specified")) return "npm test";
+		} catch {
+			// unreadable package.json: try the other markers
+		}
+	}
+	if (has("pyproject.toml") || has("pytest.ini")) return "pytest";
+	if (has("Cargo.toml")) return "cargo test";
+	if (has("go.mod")) return "go test ./...";
+	return undefined;
+}
+
+/** The configured command unless it is "detect", else the Test Writer's, else one detected in `dir`. */
+export function resolveTestCommand(config: WorkflowConfig, story: StoryState, dir: string | undefined): string | undefined {
+	return storyTestCommand(story, config) ?? (dir ? detectTestCommand(dir) : undefined);
+}
+
+/** The role's system prompt addition: its instructions, its skills and, for authors, its recent lessons. */
+export function rolePrompt(role: Role, pkgDir: string, lessons: string): string {
+	const parts = [role.instructions];
+	if (role.skills.length > 0) {
+		const paths = role.skills.map((name) => `- ${join(pkgDir, "skills", name, "SKILL.md")}`);
+		parts.push(["## Skills", "", "Read these skills before you start and follow them:", ...paths].join("\n"));
+	}
+	if (lessons) {
+		parts.push(["## Lessons from earlier reviews", "", "Reviewers found these mistakes in this role's earlier work. Do not repeat them.", "", lessons].join("\n"));
+	}
+	return parts.join("\n\n");
+}
+
+const TEST_STAGES = new Set<StageKey>(["tests", "tests-review", "code", "code-review", "deslop"]);
+const SANDBOX_STAGES = new Set<StageKey>(["impl", "impl-review", "proof"]);
+
+export interface FactsInput {
+	state: EpicState;
+	config: WorkflowConfig;
+	mainRoot: string;
+	stage: StageKey;
+	story: string | undefined;
+	testCommand: string | undefined;
+	/** Curator only: the lessons file and the role files in use. */
+	lessonsPath: string;
+	roleFiles: string[];
+	userAgentsDir: string;
+}
+
+function sandboxLine(config: WorkflowConfig): string {
+	const entries = Object.entries(config.sandboxes).map(([name, targets]) => `${name}: ${targets.join(", ")}`);
+	return `Allowed sandbox targets (workflow.json): ${entries.length > 0 ? entries.join("; ") : "none configured"}.`;
+}
+
+/** Facts the extension appends to the orchestrator's brief: paths, the story, the worktree, the test command. */
+export function extensionFacts(input: FactsInput): string {
+	const { state, config, mainRoot, stage, story: id } = input;
+	const dir = epicDir(mainRoot, state.slug);
+	const lines = ["## From the pstack extension", "", `Epic: ${state.name} (${state.slug}), size ${state.size}.`];
+	if (state.size === "epic") {
+		const spec = join(dir, "spec.md");
+		lines.push(stage === "spec" ? `Write the spec to ${spec}.` : `The spec: ${spec}`);
+	}
+	const s = id === undefined ? undefined : state.stories[id];
+	if (id !== undefined && s) {
+		lines.push(
+			"",
+			`Story ${id}: ${s.spec.title}`,
+			"Acceptance criteria:",
+			...(s.spec.acceptance.length > 0 ? s.spec.acceptance.map((c) => `- ${c}`) : ["- (none listed: use the brief)"]),
+			`Depends on: ${s.spec.dependsOn.join(", ") || "nothing"}.`,
+		);
+		if (s.worktree) lines.push(`Worktree: ${s.worktree}, on branch ${s.branch}, based on ${s.base}. Work only there.`);
+		if (state.size !== "tiny") {
+			const plan = join(dir, "plans", `${id}.md`);
+			lines.push(stage === "impl" ? `Write the plan to ${plan}.` : `The plan: ${plan}`);
+		}
+		if (TEST_STAGES.has(stage)) {
+			lines.push(
+				input.testCommand
+					? `Test command: ${input.testCommand}. The extension runs it itself after each code and deslop round.`
+					: "Test command: none known yet.",
+			);
+		}
+		if (stage === "proof") lines.push(`Proof folder: ${join(dir, "proof", id)}. Save every log, response and screenshot there.`);
+		if (SANDBOX_STAGES.has(stage)) lines.push(sandboxLine(config));
+	}
+	if (stage === "curator") {
+		lines.push(
+			"",
+			`Lessons file: ${input.lessonsPath}`,
+			"Role files in use:",
+			...input.roleFiles.map((file) => `- ${file}`),
+			`Accepted edits are written to the user copies in ${input.userAgentsDir}.`,
+		);
+	}
+	return lines.join("\n");
+}
+
+/** The PR body's review section. */
+export function reviewSummary(s: StoryState): string {
+	const lines: string[] = [];
+	if (s.stage === "stuck" && s.stuckReason) lines.push(`Stuck: ${s.stuckReason}`, "");
+	const failed = Object.entries(s.rounds).filter(([, n]) => (n ?? 0) > 0).map(([loop, n]) => `${loop} ${n}`);
+	lines.push(failed.length > 0 ? `Failing review rounds: ${failed.join(", ")}.` : "No review round failed.");
+	if (s.risky) lines.push("Flagged risky: interrogated by every interrogator role.");
+	return lines.join("\n");
+}
+
+const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max)}…` : text);
+
+/** The PR body's runtime proof section, after the method line. */
+export function proofSummary(s: StoryState): string {
+	if (!s.plan) return "No runtime proof: this change has no plan.";
+	if (s.plan.proofMethod === "none") return "No runtime proof ran (method none).";
+	if (!s.proof) return "The runtime proof has not passed yet.";
+	const steps = s.proof.steps.map((step) => `- \`${step.command}\`: ${clip(step.output.trim(), 300)}`);
+	const artifacts = s.proof.artifacts.map((path) => `- ${path}`);
+	return [s.proof.behavior, "", ...steps, ...(artifacts.length > 0 ? ["", "Artifacts:", ...artifacts] : [])].join("\n");
+}
+
+/** A line diff of two texts: unchanged lines start with two spaces, removed with "- ", added with "+ ". */
+export function lineDiff(before: string, after: string): string {
+	const a = before.replace(/\r\n/g, "\n").split("\n");
+	const b = after.replace(/\r\n/g, "\n").split("\n");
+	const lcs: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
+	for (let i = a.length - 1; i >= 0; i--) {
+		for (let j = b.length - 1; j >= 0; j--) lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+	}
+	const out: string[] = [];
+	let i = 0;
+	let j = 0;
+	while (i < a.length || j < b.length) {
+		if (i < a.length && j < b.length && a[i] === b[j]) {
+			out.push(`  ${a[i++]}`);
+			j++;
+		} else if (j < b.length && (i === a.length || lcs[i][j + 1] >= lcs[i + 1][j])) {
+			out.push(`+ ${b[j++]}`);
+		} else {
+			out.push(`- ${a[i++]}`);
+		}
+	}
+	return out.join("\n");
+}
+
+/** The epic tool's status: the epic, each story's stage, rounds, branch and PR, then what can start next. */
+export function epicStatus(state: EpicState, config: WorkflowConfig, folder: string, auto: boolean, next: string): string {
+	const rounds = (track: { rounds: Partial<Record<string, number>>; extraRounds: Partial<Record<string, number>> }) =>
+		Object.entries(track.rounds)
+			.filter(([, n]) => (n ?? 0) > 0)
+			.map(([loop, n]) => `${loop} ${n}/${config.maxRounds[loop as keyof WorkflowConfig["maxRounds"]] + (track.extraRounds[loop] ?? 0)}`)
+			.join(", ");
+	const lines = [
+		`Epic "${state.name}", slug ${state.slug}, size ${state.size}, phase ${state.phase}, ${state.approved ? "approved" : "not approved"}, auto mode ${auto ? "on" : "off"}.`,
+		`Folder: ${folder} (spec.md, plans/<story>.md, proof/<story>/).`,
+	];
+	if (state.epicIssue !== undefined) lines.push(`Epic issue: #${state.epicIssue}.`);
+	const epicRounds = rounds(state);
+	if (epicRounds) lines.push(`Spec loop rounds: ${epicRounds}.`);
+	if (state.running.length > 0) lines.push(`Running: ${state.running.join(", ")}.`);
+	if (state.order.length > 0) lines.push("Stories:");
+	for (const id of state.order) {
+		const s = state.stories[id];
+		const parts = [`- ${id} "${s.spec.title}"`, `wave ${s.wave}`, `stage ${s.stage}${s.fixFor ? ` (fix for ${s.fixFor})` : ""}`];
+		if (s.spec.dependsOn.length > 0) parts.push(`depends on ${s.spec.dependsOn.join(", ")}`);
+		const r = rounds(s);
+		if (r) parts.push(`rounds ${r}`);
+		if (s.running.length > 0) parts.push(`running ${s.running.join(", ")}`);
+		if (s.risky) parts.push("risky");
+		const command = resolveTestCommand(config, s, s.worktree);
+		if (command) parts.push(`tests: ${command}`);
+		if (s.branch) parts.push(`branch ${s.branch} (base ${s.base}) at ${s.worktree}`);
+		if (s.issue !== undefined) parts.push(`issue #${s.issue}`);
+		if (s.prUrl) parts.push(`PR ${s.prUrl}${s.draft ? " (draft)" : ""}`);
+		if (s.stuckReason && s.stage === "stuck") parts.push(`stuck: ${s.stuckReason}`);
+		lines.push(parts.join(" · "));
+	}
+	lines.push(next);
+	return lines.join("\n");
+}

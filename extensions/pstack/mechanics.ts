@@ -116,7 +116,14 @@ export function prBody(_epic: EpicState, story: StoryState, reviewSummary: strin
 	return lines.join("\n");
 }
 
-function run(file: string, args: string[], cwd: string): Promise<{ stdout: string; stderr: string; error?: Error }> {
+export interface ToolOutput {
+	stdout: string;
+	stderr: string;
+	error?: Error;
+}
+
+/** Runs git or gh with no prompts and a 120 s timeout. Never rejects: a failure is in `error`. */
+export function runTool(file: string, args: string[], cwd: string): Promise<ToolOutput> {
 	return new Promise((resolve) => {
 		const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" };
 		execFile(file, args, { cwd, env, timeout: 120_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
@@ -136,7 +143,7 @@ export interface OpenPrOptions {
 
 /** Pushes the branch and opens a PR with gh. Returns the PR URL. Never merges. */
 export async function openPr(opts: OpenPrOptions): Promise<string> {
-	const push = await run("git", ["push", "-u", "origin", opts.branch], opts.cwd);
+	const push = await runTool("git", ["push", "-u", "origin", opts.branch], opts.cwd);
 	if (push.error) throw new Error(`git push failed: ${push.stderr}${push.stdout}${push.error.message}`.trim());
 	const dir = mkdtempSync(join(tmpdir(), "pstack-pr-"));
 	try {
@@ -144,7 +151,7 @@ export async function openPr(opts: OpenPrOptions): Promise<string> {
 		writeFileSync(bodyFile, opts.body);
 		const args = ["pr", "create", "--base", opts.base, "--head", opts.branch, "--title", opts.title, "--body-file", bodyFile];
 		if (opts.draft) args.push("--draft");
-		const pr = await run("gh", args, opts.cwd);
+		const pr = await runTool("gh", args, opts.cwd);
 		if (pr.error) throw new Error(`gh pr create failed: ${pr.stderr}${pr.stdout}${pr.error.message}`.trim());
 		const url = pr.stdout.trim().split(/\s+/).reverse().find((word) => word.startsWith("https://"));
 		if (!url) throw new Error(`gh pr create printed no PR URL: ${pr.stdout}${pr.stderr}`.trim());
