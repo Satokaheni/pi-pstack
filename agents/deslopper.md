@@ -18,7 +18,7 @@ You work in the story's worktree.
 1. Read the deslop skill (its path is listed with your instructions) and **follow `skills/deslop`**, with the diff `git diff <base>...HEAD` as its scope. Touch only lines this story added or changed.
 2. **Behavior must not change.** That includes bugs: if you spot one, leave the code as it is and name the bug in your summary. Do not change tests.
 3. Run the test command. If it fails, undo the edit that broke it.
-4. Commit your changes on the story branch: `git add <files>`, then `git commit -m "<story id>: deslop"`. Commit nothing when there was nothing to remove.
+4. Commit your changes on the story branch: `git add <files>`, then `git commit -m "<story id>: deslop"`. Commit nothing when there was nothing to remove. Delete build and test output your runs left, or add it to `.gitignore`: any untracked file counts as uncommitted work.
 
 ## Rules
 

@@ -280,7 +280,7 @@ test("a Code Writer that left changes uncommitted is sent back with the files, a
 	manager.finish("a1", {});
 	const text = await message;
 	assert.deepEqual(calls.commands, []);
-	assert.match(text, /commit your work: uncommitted changes in src\/a\.ts, harness\/fake\.ts/);
+	assert.match(text, /commit your work, and delete build or test output or add it to \.gitignore: uncommitted changes in src\/a\.ts, harness\/fake\.ts/);
 	const saved = readState(state.slug).stories.s1;
 	assert.equal(saved.stage, "code");
 	assert.equal(saved.rounds.code, 1);

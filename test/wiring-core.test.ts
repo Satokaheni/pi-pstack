@@ -261,6 +261,13 @@ test("the issue writer's bash runs only its gh commands; its read tools stay", a
 	assert.equal(await emit("tool_call", toolCall("bash", { command: 'gh issue list --search "Shop"' }), ctx), undefined);
 	assert.equal(await emit("tool_call", toolCall("bash", { command: "gh api repos/{owner}/{repo}/issues/4 --jq .id" }), ctx), undefined);
 	for (const name of ["read", "grep", "find", "ls"]) assert.equal(await emit("tool_call", toolCall(name, { path: "." }), ctx), undefined, name);
+	assert.equal(await emit("tool_call", toolCall("submit_result", { summary: "x" }), ctx), undefined);
+	// Every other tool runs with the user's credentials too, so the issue writer gets none of them (m4).
+	for (const name of ["edit", "write", "task", "mcp", "github_create_pr", "web_fetch", "todo"]) {
+		const blocked = (await emit("tool_call", toolCall(name, {}), ctx)) as { block: boolean; reason: string } | undefined;
+		assert.equal(blocked?.block, true, name);
+		assert.match(blocked?.reason ?? "", /issue writer/, name);
+	}
 });
 
 test("the issue writer is the one role spawned with the user's GitHub credentials", async () => {

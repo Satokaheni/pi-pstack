@@ -146,6 +146,9 @@ export interface PstackDeps extends OrchestratorDeps {
 	manager: SubagentManager;
 }
 
+/** The tools of the issues stage, the one stage that runs with the user's credentials. */
+const ISSUE_WRITER_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", "bash", "submit_result"]);
+
 export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> = {}) {
 	const depth = Number(process.env.PSTACK_DEPTH ?? 0);
 	const subagentId = process.env.PSTACK_SUBAGENT_ID;
@@ -263,6 +266,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	pi.on("tool_call", async (event, ctx) => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
 		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
+		// The issue writer holds the user's credentials, and any tool can spawn a process with them: it gets its read tools,
+		// its checked bash and submit_result, nothing else.
+		if (stage === "issues" && !ISSUE_WRITER_TOOLS.has(event.toolName)) {
+			return { block: true, reason: `The issue writer may use only ${[...ISSUE_WRITER_TOOLS].join(", ")}. Refused the tool ${event.toolName}.` };
+		}
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
 			// Agents never push: the extension pushes story branches. Only the user's own session (orchestrator mode off) may.

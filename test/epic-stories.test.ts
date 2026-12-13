@@ -548,7 +548,7 @@ test("an author that left its work uncommitted runs again, and a round of its lo
 	assert.deepEqual(state.stories.a.running, []);
 	assert.equal(state.stories.a.rounds.code, 1);
 	assert.ok(!types(out.effects).includes("run-tests"), "no test run on an uncommitted tree");
-	assert.match(notices(out.effects).join("\n"), /commit your work: uncommitted changes in src\/a\.ts/);
+	assert.match(notices(out.effects).join("\n"), /commit your work, and delete build or test output or add it to \.gitignore: uncommitted changes in src\/a\.ts/);
 	assert.match(notices(out.effects).join("\n"), /code-writer \(code\)/);
 });
 

@@ -558,7 +558,7 @@ export function recordUncommitted(state: EpicState, config: WorkflowConfig, stag
 	const limit = limitOf(config, s, loop);
 	const what = `${roleName(config, stage)} left ${detail} in story ${story}`;
 	if (round < limit) {
-		return { state: draft, effects: [notify(`${what}. Round ${round} of ${limit}; spawn ${who(config, stage)} again with: commit your work: ${detail}.`)] };
+		return { state: draft, effects: [notify(`${what}. Round ${round} of ${limit}; spawn ${who(config, stage)} again with: commit your work, and delete build or test output or add it to .gitignore: ${detail}.`)] };
 	}
 	s.stage = "stuck";
 	s.stuckAt = { loop, stage, commit: true };

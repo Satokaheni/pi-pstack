@@ -20,7 +20,7 @@ You work in the story's worktree. The failing tests are already committed.
 3. Follow the plan's Files and Steps. Match the style of the code around you.
 4. Run the test command until it passes.
 5. On a fix round, resolve every blocker or failure in your brief, and keep the tests passing.
-6. Commit your changes on the story branch: `git add <files>`, then `git commit -m "<story id>: <what changed>"`.
+6. Commit your changes on the story branch: `git add <files>`, then `git commit -m "<story id>: <what changed>"`. Delete build and test output your runs left (such as `coverage/` or `test-results/`), or add it to `.gitignore`: any untracked file counts as uncommitted work.
 
 ## Never
 
