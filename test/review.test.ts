@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Finding, ReviewResult } from "../extensions/pstack/results.ts";
+import { normalizeReview, type Rerun } from "../extensions/pstack/review.ts";
+
+const blocker = (over: Partial<Finding> = {}): Finding => ({
+	title: "bad thing",
+	severity: "blocker",
+	proven: true,
+	...over,
+});
+const result = (...findings: Finding[]): ReviewResult => ({ verdict: "fail", findings });
+const neverRerun: Rerun = async () => {
+	throw new Error("rerun should not be called");
+};
+
+test("unproven fail becomes pass", async () => {
+	const r = await normalizeReview(result(blocker({ proven: false })), "code-review", "/tmp", neverRerun);
+	assert.equal(r.verdict, "pass");
+	assert.equal(r.blockers.length, 0);
+	assert.equal(r.notes.length, 1);
+	assert.deepEqual(r.downgraded, ["bad thing"]);
+});
+
+test("rerun keeps a reproduced failure", async () => {
+	const rerun: Rerun = async () => ({ code: 1, output: "boom", timedOut: false });
+	const r = await normalizeReview(result(blocker({ command: "npm test" })), "code-review", "/tmp", rerun);
+	assert.equal(r.verdict, "fail");
+	assert.equal(r.blockers.length, 1);
+	assert.deepEqual(r.downgraded, []);
+});
+
+test("rerun keeps a finding whose output has the excerpt", async () => {
+	const rerun: Rerun = async () => ({ code: 0, output: "got WRONG value", timedOut: false });
+	const r = await normalizeReview(
+		result(blocker({ command: "x", excerpt: "WRONG value" })),
+		"interrogate",
+		"/tmp",
+		rerun,
+	);
+	assert.equal(r.verdict, "fail");
+});
+
+test("rerun drops a finding that passes", async () => {
+	const rerun: Rerun = async () => ({ code: 0, output: "all fine", timedOut: false });
+	const r = await normalizeReview(
+		result(blocker({ command: "npm test", excerpt: "FAIL" })),
+		"tests-review",
+		"/tmp",
+		rerun,
+	);
+	assert.equal(r.verdict, "pass");
+	assert.deepEqual(r.downgraded, ["bad thing"]);
+	assert.equal(r.notes.length, 1);
+});
+
+test("timed-out rerun downgrades", async () => {
+	const rerun: Rerun = async () => ({ code: null, output: "", timedOut: true });
+	const r = await normalizeReview(result(blocker({ command: "sleep" })), "code-review", "/tmp", rerun);
+	assert.equal(r.verdict, "pass");
+	assert.deepEqual(r.downgraded, ["bad thing"]);
+});
+
+test("proven blocker without command is downgraded in a rerun stage", async () => {
+	const r = await normalizeReview(result(blocker()), "code-review", "/tmp", neverRerun);
+	assert.equal(r.verdict, "pass");
+});
+
+test("thermo needs location and change", async () => {
+	const partial = await normalizeReview(result(blocker({ location: "a.ts:1" })), "thermo", "/tmp", neverRerun);
+	assert.equal(partial.verdict, "pass");
+	const full = await normalizeReview(
+		result(blocker({ location: "a.ts:1", change: "remove it" })),
+		"thermo",
+		"/tmp",
+		neverRerun,
+	);
+	assert.equal(full.verdict, "fail");
+});
+
+test("notes pass through to notes", async () => {
+	const r = await normalizeReview(
+		result({ title: "nit", severity: "note", proven: false }),
+		"code-review",
+		"/tmp",
+		neverRerun,
+	);
+	assert.equal(r.notes.length, 1);
+	assert.deepEqual(r.downgraded, []);
+});
