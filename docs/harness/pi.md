@@ -62,7 +62,7 @@ Pi thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `m
 
 The main session is an orchestrator by default. It never edits code: the extension removes `edit` and `write` and blocks `bash` commands that write files. For any request that changes code, read `<pstack>/skills/orchestrate/SKILL.md` and follow it. Subagents are never in orchestrator mode.
 
-No agent merges a pull request or deletes a remote branch. Subagents, and this session's shells while orchestrator mode is on, run without GitHub credentials; the extension pushes story branches and opens PRs itself. In every session pstack also refuses the commands it recognizes as a merge or a remote branch deletion, and tools whose names say they merge or delete a branch. This guard is best effort, so do not look for a way around it: a refused command is the answer. The issue writer is the one role with credentials, and its `bash` runs only its `gh` issue commands.
+No agent merges a pull request or deletes a remote branch. Subagents, and this session's shells while orchestrator mode is on, run without GitHub credentials; the extension pushes story branches and opens PRs itself. In every session pstack also refuses the commands it recognizes as a merge or a remote branch deletion, commands that name or reset the credential environment variables, and tools whose names say they merge or delete a branch. This guard is best effort, so do not look for a way around it: a refused command is the answer. The issue writer is the one role with credentials, and its `bash` runs only its `gh` issue commands.
 
 | Tool | Pi |
 | --- | --- |

@@ -60,6 +60,8 @@ const WRAPPERS = new Map<string, { values: string[]; positional?: number }>([
 	["doas", { values: ["-u", "-C"] }],
 	["env", { values: ["-u", "--unset", "-C", "--chdir"] }],
 	["command", { values: [] }],
+	["builtin", { values: [] }],
+	["wsl", { values: ["-d", "--distribution", "-u", "--user", "--cd", "--shell-type"] }],
 	["nohup", { values: [] }],
 	["time", { values: ["-f", "--format", "-o", "--output"] }],
 	["exec", { values: ["-a"] }],
@@ -126,7 +128,16 @@ function splitPipeline(command: string): { text: string; piped: boolean }[] {
 	return segments;
 }
 
-/** Quote-aware word split that also finds unquoted > and >> redirects. */
+/** A `$` or backtick in single quotes or escaped is text, not an expansion: words carry it as a private character. */
+const LITERAL_DOLLAR = "\uE000";
+const LITERAL_TICK = "\uE001";
+const literal = (c: string): string => (c === "$" ? LITERAL_DOLLAR : c === "`" ? LITERAL_TICK : c);
+/** True when a word from parseSegment has a live expansion: `$x`, `${x}`, `$(...)` or backticks. */
+const live = (word: string): boolean => /[$`]/.test(word);
+/** Text for a shell that parses it again (bash -c, eval, env -S): its quoted `$` is live there. */
+const restore = (text: string): string => text.replace(/\uE000/g, "$").replace(/\uE001/g, "`");
+
+/** Quote-aware word split that also finds unquoted > and >> redirects. Quotes are removed; literal `$` and backticks are marked. */
 function parseSegment(text: string): Segment {
 	const words: string[] = [];
 	let redirectsToFile = false;
@@ -148,13 +159,17 @@ function parseSegment(text: string): Segment {
 			const end = c;
 			i++;
 			while (i < text.length && text[i] !== end) {
-				if (end === '"' && text[i] === "\\" && i + 1 < text.length) i++;
-				word += text[i++];
+				let escaped = end === "'";
+				if (end === '"' && text[i] === "\\" && i + 1 < text.length) {
+					i++;
+					escaped = true;
+				}
+				word += escaped ? literal(text[i++]) : text[i++];
 			}
 			i++;
 		} else if (c === "\\" && i + 1 < text.length) {
 			hasWord = true;
-			word += text[i + 1];
+			word += literal(text[i + 1]);
 			i += 2;
 		} else if (c === ">") {
 			// A bare fd number right before > (2>, 1>) belongs to the redirect, not the command.
@@ -240,7 +255,7 @@ function firstPositional(args: string[], valueOptions: string[] = []): string | 
 	return undefined;
 }
 
-const isAssignment = (word: string): boolean => /^[A-Za-z_]\w*=/.test(word);
+const isAssignment = (word: string): boolean => /^[A-Za-z_]\w*(\[[^\]]*\])?\+?=/.test(word);
 
 /** The words a wrapper runs, past its options and its leading positional words (timeout's duration). `env -S` splits its string. */
 function unwrap(name: string, args: string[]): string[] {
@@ -250,9 +265,9 @@ function unwrap(name: string, args: string[]): string[] {
 	while (i < args.length) {
 		const arg = args[i];
 		if (arg === "--") return args.slice(i + 1);
-		if (name === "env" && (arg === "-S" || arg === "--split-string")) return [...parseSegment(args[i + 1] ?? "").words, ...args.slice(i + 2)];
+		if (name === "env" && (arg === "-S" || arg === "--split-string")) return [...parseSegment(restore(args[i + 1] ?? "")).words, ...args.slice(i + 2)];
 		if (wrapper.values.includes(arg)) i += 2;
-		else if ((arg.startsWith("-") && arg.length > 1) || (name === "env" && isAssignment(arg))) i++;
+		else if ((arg.startsWith("-") && (arg.length > 1 || name === "env")) || (name === "env" && isAssignment(arg))) i++;
 		else if (positional > 0) {
 			positional--;
 			i++;
@@ -261,18 +276,34 @@ function unwrap(name: string, args: string[]): string[] {
 	return args.slice(i);
 }
 
+interface CommandWords {
+	cmd: string;
+	args: string[];
+	/** The wrappers passed on the way, with their own options. */
+	chain: { name: string; options: string[] }[];
+	/** Variable assignments before the command. */
+	assignments: string[];
+}
+
 /** The command and its arguments, past variable assignments, wrappers (sudo, env, timeout) with their options, and compound keywords. */
-function commandWords(segmentWords: string[]): { cmd: string; args: string[] } | undefined {
+function commandWords(segmentWords: string[]): CommandWords | undefined {
 	let words = [...segmentWords];
+	const chain: CommandWords["chain"] = [];
+	const assignments: string[] = [];
 	for (;;) {
 		if (words.length > 0) words[0] = words[0].replace(/^[({]+(?=.)/, "");
 		const first = words[0];
 		if (first === undefined) break;
-		if (isAssignment(first) || COMPOUND_KEYWORDS.has(first)) words.shift();
-		else if (WRAPPERS.has(baseName(first))) words = unwrap(baseName(first), words.slice(1));
-		else break;
+		if (isAssignment(first)) assignments.push(words.shift() as string);
+		else if (COMPOUND_KEYWORDS.has(first)) words.shift();
+		else if (WRAPPERS.has(baseName(first))) {
+			const name = baseName(first);
+			const rest = words.slice(1);
+			words = unwrap(name, rest);
+			chain.push({ name, options: rest.slice(0, Math.max(0, rest.length - words.length)) });
+		} else break;
 	}
-	return words.length === 0 ? undefined : { cmd: baseName(words[0]), args: words.slice(1) };
+	return words.length === 0 ? undefined : { cmd: baseName(words[0]), args: words.slice(1), chain, assignments };
 }
 
 /** The words xargs runs, past its own options. */
@@ -291,7 +322,7 @@ function segmentWrites(segment: Segment): boolean {
 	if (SIMPLE_WRITERS.has(cmd) || cmd === "eval") return true;
 	if (SHELLS.has(cmd)) {
 		const flag = args.findIndex((a) => SHELL_BODY_FLAGS.has(a.toLowerCase()));
-		return flag >= 0 && isWriteCommand(args.slice(flag + 1).join(" "));
+		return flag >= 0 && isWriteCommand(restore(args.slice(flag + 1).join(" ")));
 	}
 	if (cmd === "xargs") return segmentWrites({ words: xargsCommand(args), redirectsToFile: false });
 	if (cmd === "find") {
@@ -342,21 +373,33 @@ export function isWriteCommand(command: string): boolean {
 
 /** Removes heredoc bodies, which are data unless a shell or interpreter reads them (that segment is refused on its own). */
 function stripHeredocs(command: string): string {
+	return heredocs(command).text;
+}
+
+/** The command without its heredoc bodies, and the bodies the shell expands (an unquoted delimiter): their $(...) runs. */
+function heredocs(command: string): { text: string; expanded: string[] } {
 	const lines = command.split("\n");
 	const kept: string[] = [];
+	const expanded: string[] = [];
 	for (let i = 0; i < lines.length; i++) {
 		kept.push(lines[i]);
-		const ends = [...lines[i].matchAll(/(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][\w.-]*)\2/g)].map((m) => ({ tabs: m[1] === "-", word: m[3] }));
+		const ends = [...lines[i].matchAll(/(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][\w.-]*)\2/g)].map((m) => ({ tabs: m[1] === "-", quoted: m[2] !== "", word: m[3] }));
 		for (const end of ends) {
+			const body: string[] = [];
 			while (i + 1 < lines.length) {
 				i++;
 				const line = end.tabs ? lines[i].replace(/^\t+/, "") : lines[i];
 				if (line.replace(/\r$/, "") === end.word) break;
+				body.push(lines[i]);
 			}
+			if (!end.quoted) expanded.push(body.join("\n"));
 		}
 	}
-	return kept.join("\n");
+	return { text: kept.join("\n"), expanded };
 }
+
+/** The text with quotes and backslashes removed, so `merge''PullRequest` and `GH_CON"FIG_DIR` read as one word. */
+const unquote = (text: string): string => text.replace(/['"\\`]/g, "");
 
 /** True when `text` has `char` outside quotes. */
 function hasUnquoted(text: string, char: string): boolean {
@@ -379,19 +422,34 @@ const GIT_VALUE_OPTIONS = ["-C", "-c", "--git-dir", "--work-tree", "--namespace"
 const BASE_BRANCHES = new Set(["main", "master", "trunk", "develop", "development", "production", "release"]);
 /** GraphQL mutations that merge, queue a merge, or move or delete a branch ref. */
 const MUTATIONS = /\b(mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|deleteRef|updateRefs?|mergeBranch|createCommitOnBranch)\b/i;
-/** Environment that holds or hides the user's credentials: an agent must not set or unset it. */
+/**
+ * Environment that holds or hides the user's credentials. A command that names one is refused (search tools aside): setting,
+ * unsetting, un-exporting or reading it are all ways to undo the credential-free environment.
+ */
 const CREDENTIAL_VARS =
-	"GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|GIT_CONFIG_\\w+|GIT_SSH_COMMAND|GIT_SSH|GIT_ASKPASS|SSH_ASKPASS|GCM_\\w+";
+	"GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|GIT_CONFIG\\w*|GIT_SSH_COMMAND|GIT_SSH|GIT_ASKPASS|SSH_ASKPASS|GIT_TERMINAL_PROMPT|GCM_\\w+";
+const CREDENTIAL_NAME = new RegExp(`(?<![A-Za-z0-9_])(${CREDENTIAL_VARS})(?![A-Za-z0-9_])`, "i");
 const CREDENTIAL_TAMPER = [
-	new RegExp(`\\b(${CREDENTIAL_VARS})\\b['"\\]]*\\s*=(?!=)`, "i"),
-	new RegExp(`\\bunset\\b[^;&|\\n]*\\b(${CREDENTIAL_VARS})\\b`, "i"),
-	new RegExp(`\\benv\\b[^;&|\\n]*\\s(-i|--ignore-environment|-u|--unset)(\\s|=|$)`, "i"),
-	/\bremove-item\s+env:/i,
-	/\[environment\]::setenvironmentvariable/i,
+	/\[(system\.)?environment\]::setenvironmentvariable/i,
 	/\bhosts\.yml\b/i,
 	/\bgit-credential/i,
 	/credential-manager/i,
 ];
+/** Search tools: they may name a credential variable in a pattern. */
+const SEARCHERS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "ack", "findstr", "select-string", "sls"]);
+/** PowerShell commands that only read the env: drive. */
+const ENV_DRIVE_READERS = new Set(["get-childitem", "gci", "dir", "ls", "get-item", "gi", "get-content", "gc", "cat", "type", "test-path", "echo", "write-output", "write-host", "select-string", "sls"]);
+/** Wrappers that run their command as another user or with a reset environment. */
+const ENV_RESETTERS = new Set(["sudo", "doas", "su", "runuser", "pkexec", "machinectl", "systemd-run"]);
+/** Shell builtins that set, unset or un-export variables, or run text pstack cannot see. */
+const VARIABLE_BUILTINS = new Set(["export", "unset", "declare", "typeset", "local", "readonly", "read", "printf", "mapfile", "readarray", "getopts", "let", "eval", "source", "."]);
+/**
+ * git -c and git config keys an agent may set: display and identity only. Everything else can name a credential helper,
+ * a remote, a refspec, a hook, an include or a command to run.
+ */
+const SAFE_GIT_CONFIG =
+	/^(user\.(name|email)|color\.[\w.-]+|core\.(quotepath|autocrlf|safecrlf|longpaths|abbrev|filemode|ignorecase|eol)|diff\.(renames|algorithm|context|noprefix|mnemonicprefix|relative|indentheuristic|statgraphwidth|colormoved\w*)|log\.(date|decorate|follow|abbrevcommit|showroot)|format\.pretty|advice\.[\w-]+|column\.[\w-]+|grep\.(linenumber|patterntype|extendedregexp|column|fullname)|i18n\.[\w-]+|init\.defaultbranch|safe\.directory|commit\.gpgsign|tag\.gpgsign|gc\.auto\w*|merge\.conflictstyle|rerere\.enabled|status\.[\w-]+|blame\.[\w-]+|help\.autocorrect|maintenance\.auto|pull\.rebase|rebase\.autosquash|protocol\.version|fetch\.prune)$/i;
+const CONFIG_SUBCOMMANDS = new Set(["set", "unset", "get", "list", "edit", "rename-section", "remove-section", "get-regexp", "get-urlmatch"]);
 const INTERPRETERS = new Set(["python", "python3", "py", "node", "perl", "ruby", "php", "deno", "bun", "osascript"]);
 const EVAL_FLAGS = new Set(["-c", "-e", "-E", "--eval", "-p", "--print", "-r"]);
 /** Words in an interpreter one-liner that point at merging or at the GitHub API. */
@@ -405,6 +463,9 @@ const RUNNER_VALUE_OPTIONS = ["-o", "-O", "--rcfile", "--init-file", "-r", "--re
 function ghForbidden(args: string[]): string | undefined {
 	const positional = args.filter((a, i) => !a.startsWith("-") && !GH_VALUE_OPTIONS.includes(args[i - 1] ?? ""));
 	const [group, sub] = positional;
+	if ((group !== undefined && live(group)) || (sub !== undefined && live(sub))) return "gh with its command in an expansion (pstack cannot read it)";
+	if (args.some((a) => a.startsWith("-") && live(a))) return "gh with an option in an expansion (pstack cannot read it)";
+	if ((group === "api" || (group === "pr" && sub === "close")) && args.some(live)) return `gh ${group} with an expansion in its arguments (pstack cannot read it)`;
 	if (group === "pr" && sub === "merge") return "gh pr merge";
 	if (group === "pr" && sub === "close" && args.some((a) => a === "--delete-branch" || a === "-d")) return "gh pr close --delete-branch";
 	if (group === "alias" && (sub === "set" || sub === "import")) return "gh alias set (an alias hides what runs)";
@@ -433,16 +494,35 @@ function pushDestination(spec: string): string {
 
 /** git push that deletes, prunes, mirrors, or writes a branch other than a pstack/ story branch; git aliases and credentials. */
 function gitForbidden(args: string[]): string | undefined {
-	for (let i = 0; i < args.length; i++) {
-		const value = args[i] === "-c" ? args[i + 1] ?? "" : /^-c(.+)/.exec(args[i])?.[1];
-		if (value !== undefined && /^\s*(alias|credential)\./i.test(value)) return `git -c ${value.split("=")[0]} (aliases and credentials)`;
+	// git's own options, before the subcommand: -c and --config-env set config for this run.
+	let at = 0;
+	while (at < args.length && args[at].startsWith("-")) {
+		const arg = args[at];
+		if (arg === "--config-env" || arg.startsWith("--config-env=")) return "git --config-env (config from the environment)";
+		const value = arg === "-c" ? args[at + 1] ?? "" : /^-c(.+)/.exec(arg)?.[1];
+		if (value !== undefined) {
+			if (live(value)) return "git -c with an expansion (pstack cannot read it)";
+			const key = value.split("=")[0].trim();
+			if (!SAFE_GIT_CONFIG.test(key)) return `git -c ${key} (only display and identity settings)`;
+		}
+		at += GIT_VALUE_OPTIONS.includes(arg) ? 2 : 1;
 	}
-	const sub = firstPositional(args, GIT_VALUE_OPTIONS);
+	const sub = args[at];
 	if (sub === undefined) return undefined;
-	const rest = args.slice(args.indexOf(sub) + 1);
+	if (live(sub)) return "git with its command in an expansion (pstack cannot read it)";
+	const rest = args.slice(at + 1);
+	if (rest.some((a) => a.startsWith("-") && live(a))) return `git ${sub} with an option in an expansion (pstack cannot read it)`;
 	if (sub === "credential" || sub.startsWith("credential-")) return `git ${sub} (GitHub credentials)`;
-	if (sub === "config" && rest.some((a) => /^(alias|credential)\./i.test(a))) return "git config alias or credential";
+	if (sub === "config") {
+		if (rest.some((a) => /^(alias|credential)\./i.test(a))) return "git config alias or credential";
+		if (rest.some(live)) return "git config with an expansion (pstack cannot read it)";
+		const positional = rest.filter((a, i) => !a.startsWith("-") && !CONFIG_VALUE_OPTIONS.has(rest[i - 1] ?? ""));
+		const key = CONFIG_SUBCOMMANDS.has(positional[0] ?? "") ? positional[1] : positional[0];
+		if (configWrites(rest) && key !== undefined && !SAFE_GIT_CONFIG.test(key)) return `git config ${key} (only display and identity settings)`;
+		return undefined;
+	}
 	if (sub !== "push") return undefined;
+	if (rest.some(live)) return "git push with an expansion (pstack cannot read where it pushes)";
 	if (rest.includes("--mirror")) return "git push --mirror";
 	if (rest.includes("--all") || rest.includes("--branches")) return "git push --all";
 	if (rest.includes("--prune")) return "git push --prune";
@@ -466,10 +546,14 @@ function runnerForbidden(cmd: string, args: string[], text: string, piped: boole
 	if (shell) {
 		if ((cmd === "pwsh" || cmd === "powershell") && args.some((a) => /^-(e|ec|enc|encodedcommand)$/i.test(a))) return "an encoded PowerShell command";
 		const flag = args.findIndex((a) => SHELL_BODY_FLAGS.has(a.toLowerCase()));
-		if (flag >= 0) return isForbiddenRemote(args.slice(flag + 1).join(" "));
+		if (flag >= 0) return isForbiddenRemote(restore(args.slice(flag + 1).join(" ")));
 	} else {
 		const flag = cmd === "deno" ? args.indexOf("eval") : args.findIndex((a) => EVAL_FLAGS.has(a));
-		if (flag >= 0) return ONE_LINER.test(args.slice(flag + 1).join(" ")) ? `a ${cmd} one-liner that mentions merging or the GitHub API` : undefined;
+		if (flag >= 0) {
+			const program = args.slice(flag + 1).join(" ");
+			const joined = program.replace(/['"`+\s]/g, "");
+			return ONE_LINER.test(program) || ONE_LINER.test(joined) ? `a ${cmd} one-liner that mentions merging or the GitHub API` : undefined;
+		}
 		if (args[0] === "-m") return undefined;
 	}
 	const fed = piped || hasUnquoted(text, "<");
@@ -480,36 +564,102 @@ function runnerForbidden(cmd: string, args: string[], text: string, piped: boole
 }
 
 /** curl, wget and PowerShell web calls to the GitHub API that write, or that touch a merge or refs path. */
-function httpForbidden(cmd: string, args: string[], text: string): string | undefined {
-	if (!/api\.github\.com|\/api\/v3\/|\/graphql\b/i.test(text)) return undefined;
+function httpForbidden(cmd: string, args: string[], text: string, line: string): string | undefined {
 	const methods = args.flatMap((a, i) => (/^(-X|--request|--method|-method)$/i.test(a) ? [args[i + 1] ?? ""] : /^(?:-X|--request=|--method=)(.+)$/i.exec(a)?.slice(1) ?? []));
 	const positionalMethod = (cmd === "http" || cmd === "https" || cmd === "xh") && args.some((a) => /^(POST|PUT|PATCH|DELETE)$/i.test(a));
-	if (methods.some((m) => m.toUpperCase() !== "GET") || positionalMethod || args.some((a) => HTTP_DATA_FLAGS.test(a))) return `${cmd} writing to the GitHub API`;
-	if (/\/pulls\/\d+\/merge|\/merges\b|\/git\/refs|\/graphql\b/i.test(text)) return `${cmd} on a merge, refs or graphql path of the GitHub API`;
+	const writes = methods.some((m) => m.toUpperCase() !== "GET") || positionalMethod || args.some((a) => HTTP_DATA_FLAGS.test(a));
+	// The URL can sit in a variable set earlier on the line, split by quotes.
+	const seen = `${text}\n${unquote(text)}\n${unquote(line)}`;
+	if (/api\.github\.com|\/api\/v3\/|\/graphql\b/i.test(seen)) {
+		if (writes) return `${cmd} writing to the GitHub API`;
+		if (/\/pulls\/\d+\/merge|\/merges\b|\/git\/refs|\/graphql\b/i.test(seen)) return `${cmd} on a merge, refs or graphql path of the GitHub API`;
+	}
+	const authed = args.some(
+		(a, i) =>
+			/^(-u|--user|--oauth2-bearer|-n|--netrc\S*|-K|--config|-headers?)$/i.test(a) ||
+			(/^(-H|--header)$/i.test(args[i - 1] ?? "") && /authorization|token|bearer/i.test(a)) ||
+			/^--header=.*(authorization|token|bearer)/i.test(a),
+	);
+	const valued = /^(-H|--header|-d|--data\S*|-u|--user|-o|--output|-X|--request|-F|--form|-A|--user-agent|-e|--referer)$/i;
+	const hiddenUrl = args.some((a, i) => live(a) && !a.startsWith("-") && !valued.test(args[i - 1] ?? "") && !/^https?:\/\/[^$`/]+(\/|$)/i.test(a));
+	if (writes && authed && hiddenUrl) return `${cmd} writing with credentials to a URL in an expansion (pstack cannot read it)`;
 	return undefined;
 }
 
 /** Strips grouping characters PowerShell and shells put on a word: `{gh`, `(git`. */
 const bareWord = (word: string): string => baseName(word.replace(/^[({&.]+/, "").replace(/[)}]+$/, ""));
 
+/** Arguments of a variable builtin that name a variable through an expansion, so pstack cannot tell which one it changes. */
+function builtinProblem(cmd: string, args: string[]): string | undefined {
+	const hidden = `${cmd} with a variable name in an expansion (pstack cannot tell which variable it changes)`;
+	if (cmd === "eval") return args.some((a) => live(restore(a))) ? "eval of an expansion (pstack cannot read what runs)" : undefined;
+	if (cmd === "source" || cmd === ".") {
+		const stream = args.some((a) => live(a) || a.startsWith("<(") || a === "-" || /^\/dev\/(stdin|fd\/)|^\/proc\/self\/fd\//.test(a));
+		return stream ? `${cmd} of a stream or an expansion (pstack cannot read what runs)` : undefined;
+	}
+	if (cmd === "printf") {
+		const at = args.findIndex((a) => a === "-v" || /^-v./.test(a));
+		const name = at < 0 ? undefined : args[at] === "-v" ? args[at + 1] : args[at].slice(2);
+		return name !== undefined && live(name) ? hidden : undefined;
+	}
+	if (["unset", "read", "mapfile", "readarray", "getopts"].includes(cmd)) return args.some((a) => !a.startsWith("-") && live(a)) ? hidden : undefined;
+	if (cmd === "let") return args.some((a) => a.includes("=") && live(a.slice(0, a.indexOf("=")))) ? hidden : undefined;
+	// export, declare, typeset, local, readonly: the name before =, and with -n (a reference) the name after it too.
+	const reference = args.some((a) => /^-[A-Za-z]*n/.test(a));
+	for (const arg of args) {
+		if (/^[-+]/.test(arg)) continue;
+		const eq = arg.search(/\+?=/);
+		if (live(eq < 0 ? arg : arg.slice(0, eq)) || (reference && eq >= 0 && live(arg.slice(eq)))) return hidden;
+	}
+	return undefined;
+}
+
+/** What in this segment undoes the credential-free environment: naming a credential variable, an env reset, a hidden name. */
+function credentialEnvProblem(text: string, found: CommandWords | undefined): string | undefined {
+	const plain = unquote(text);
+	const named = CREDENTIAL_NAME.exec(plain)?.[1];
+	if (!found) return named ? `setting ${named} (pstack's credential-free environment)` : undefined;
+	const { cmd, args, chain, assignments } = found;
+	for (const link of chain) {
+		if (ENV_RESETTERS.has(link.name)) return `${link.name} (it runs the command as another user, with a reset environment)`;
+		if (link.name === "env" && link.options.some((o) => /^(-i|-|--ignore-environment|-u.*|--unset(=.*)?)$/.test(o))) return "env -i or -u (a change to the credential environment)";
+		if (link.name === "exec" && link.options.some((o) => /^-[A-Za-z]*c/.test(o))) return "exec -c (an empty environment)";
+	}
+	const gitSub = cmd === "git" ? args.find((a) => !a.startsWith("-")) : undefined;
+	const searcher = chain.length === 0 && assignments.length === 0 && (SEARCHERS.has(cmd) || ["grep", "log", "show", "diff", "blame"].includes(gitSub ?? ""));
+	if (named && !searcher) return `a command that names ${named} (pstack's credential-free environment)`;
+	if (VARIABLE_BUILTINS.has(cmd)) {
+		const problem = builtinProblem(cmd, args);
+		if (problem) return problem;
+	}
+	if (/(?<![\w$:{])env:/i.test(plain) && !ENV_DRIVE_READERS.has(cmd)) return "a change to the env: drive (pstack's credential-free environment)";
+	if ((cmd === "start-process" || cmd === "saps" || cmd === "start") && args.some((a) => /^-us(e(n\w*)?)?$/i.test(a))) return "Start-Process -UseNewEnvironment";
+	if (/\(\([^;)]*[$`][^;)=]*[^=!<>]=(?!=)/.test(text)) return "an arithmetic assignment through an expansion (pstack cannot tell which variable it changes)";
+	return undefined;
+}
+
 function segmentForbidden(text: string, piped: boolean, line: string): string | undefined {
 	const { words } = parseSegment(text);
 	const found = commandWords(words);
+	const env = credentialEnvProblem(text, found);
+	if (env) return env;
 	if (!found) return undefined;
 	const { cmd, args } = found;
-	if (/^[$`]/.test(cmd) && /\b(gh|git)\b|merge|delete/i.test(line)) return "a command run from a variable or substitution";
+	if (/^[$`]/.test(cmd) && (/\b(gh|git)\b|merge|delete|graphql/i.test(line) || args.some(live) || /GH_|GIT_|TOKEN|GCM|ASKPASS/i.test(unquote(line)))) {
+		return "a command run from a variable or substitution";
+	}
 	if (cmd === "gh" || cmd === "git") {
 		const hit = cmd === "gh" ? ghForbidden(args) : gitForbidden(args);
 		if (hit) return hit;
 	}
-	if (cmd === "eval") return isForbiddenRemote(args.join(" "));
+	if (cmd === "eval") return isForbiddenRemote(restore(args.join(" ")));
 	if (cmd === "xargs") return segmentForbidden(xargsCommand(args).join(" "), false, line);
 	if (SHELLS.has(cmd) || INTERPRETERS.has(cmd)) {
 		const runner = runnerForbidden(cmd, args, text, piped);
 		if (runner) return runner;
 	}
 	if (HTTP_CLIENTS.has(cmd)) {
-		const http = httpForbidden(cmd, args, text);
+		const http = httpForbidden(cmd, args, text, line);
 		if (http) return http;
 	}
 	if (/\b(invoke-expression|iex)\b/i.test(text) && /\b(gh|git)\b|merge|delete/i.test(line)) return "Invoke-Expression";
@@ -526,8 +676,10 @@ function segmentForbidden(text: string, piped: boolean, line: string): string | 
 
 /** What in the whole text refuses it, before any parsing: GraphQL mutations and credential tampering. */
 function textForbidden(command: string): string | undefined {
-	if (MUTATIONS.test(command) && /graphql|\bgh\b|api\.github\.com/i.test(command)) return `the GraphQL mutation ${MUTATIONS.exec(command)?.[1]}`;
-	if (CREDENTIAL_TAMPER.some((pattern) => pattern.test(command))) return "a change to the GitHub or git credential environment";
+	for (const text of [command, unquote(command)]) {
+		if (MUTATIONS.test(text) && /graphql|\bgh\b|api\.github\.com/i.test(text)) return `the GraphQL mutation ${MUTATIONS.exec(text)?.[1]}`;
+		if (CREDENTIAL_TAMPER.some((pattern) => pattern.test(text))) return "a change to the GitHub or git credential environment";
+	}
 	return undefined;
 }
 
@@ -539,7 +691,12 @@ function textForbidden(command: string): string | undefined {
 export function isForbiddenRemote(command: string): string | undefined {
 	const raw = textForbidden(command);
 	if (raw) return raw;
-	const text = stripHeredocs(command);
+	const { text, expanded } = heredocs(command);
+	// The shell runs $(...) in a heredoc body whose delimiter is not quoted.
+	for (const body of expanded.flatMap(substitutions)) {
+		const found = isForbiddenRemote(body);
+		if (found) return found;
+	}
 	for (const segment of splitPipeline(text)) {
 		const found = segmentForbidden(segment.text, segment.piped, text);
 		if (found) return found;
@@ -586,11 +743,15 @@ function issueCommandProblem(words: string[]): string | undefined {
 export function issueWriterProblem(command: string): string | undefined {
 	if (substitutions(command).length > 0) return "a command substitution";
 	if (/<<</.test(command)) return "a herestring";
-	for (const segment of splitPipeline(stripHeredocs(command))) {
+	const { text, expanded } = heredocs(command);
+	// The issue writer holds the user's token: no expansion may put a variable's value into an issue.
+	if (expanded.some((body) => /[$`]/.test(body))) return "an expansion in a heredoc (quote its delimiter: <<'EOF')";
+	for (const segment of splitPipeline(text)) {
 		if (segment.piped) return "a pipe";
 		const { words, redirectsToFile } = parseSegment(segment.text);
 		if (words.length === 0) continue;
 		if (redirectsToFile) return "a redirect to a file";
+		if (words.some(live)) return "an expansion ($VAR): write the text out";
 		const problem = issueCommandProblem(words);
 		if (problem) return problem;
 	}
