@@ -3,13 +3,22 @@
 // Everything here is local: no call reaches a network remote.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
 const dir = mkdtempSync(join(tmpdir(), "pstack-trusted-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
+// A home of its own: nothing here touches the user's real ~/.gitconfig, ~/.ssh or gh config.
+const home = join(dir, "home");
+mkdirSync(join(home, ".ssh"), { recursive: true });
+writeFileSync(join(home, ".ssh", "config"), "Host *\n\tServerAliveInterval 30\n");
+for (const name of ["HOME", "USERPROFILE"]) process.env[name] = home;
+process.env.APPDATA = join(home, "AppData");
+process.env.XDG_CONFIG_HOME = join(home, ".config");
+delete process.env.GH_CONFIG_DIR;
+delete process.env.GIT_CONFIG_SYSTEM;
 // The user's global config, as pstack loads: a credential helper that must keep working for the extension's push.
 const store = join(dir, "store").replace(/\\/g, "/");
 writeFileSync(store, "https://me:sekrit@github.com\n");
@@ -21,7 +30,9 @@ process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_ALLOW_PROTOCOL = "file";
 delete process.env.GIT_ASKPASS;
 delete process.env.SSH_ASKPASS;
-const { emptyHooksDir, trustedEnv, trustedGitArgs } = await import("../extensions/pstack/credentials.ts");
+const { captureUserConfig, credentialedCallProblem, trustedEnv, trustedGitArgs } = await import("../extensions/pstack/credentials.ts");
+// As pstack does at extension load.
+captureUserConfig();
 const { runTool } = await import("../extensions/pstack/mechanics.ts");
 const { createWorktree } = await import("../extensions/pstack/runner.ts");
 
@@ -41,15 +52,25 @@ const hook = (root: string, name: string, marker: string) => {
 	writeFileSync(join(root, ".git", "hooks", name), `#!/bin/sh\necho ran > "${marker.replace(/\\/g, "/")}"\n`, { mode: 0o755 });
 };
 
-test("every extension git call skips hooks and fsmonitor, and a push skips its pre-push hook", () => {
-	const args = trustedGitArgs(["push", "-u", "origin", "refs/heads/b:refs/heads/b"]);
+const hooksDirs = () => readdirSync(tmpdir()).filter((name) => name.startsWith("pstack-hooks-")).length;
+
+test("every extension git call skips hooks and fsmonitor, uses only the helpers captured at load, and a push skips pre-push", () => {
+	const args = trustedGitArgs(["push", "-u", "origin", "refs/heads/b:refs/heads/b"], "C:/tmp/pstack-hooks-x");
 	const configs = args.flatMap((a, i) => (args[i - 1] === "-c" ? [a] : []));
-	assert.ok(configs.some((c) => c.startsWith("core.hooksPath=")));
+	assert.ok(configs.includes("core.hooksPath=C:/tmp/pstack-hooks-x"));
 	assert.ok(configs.includes("core.fsmonitor=false"));
+	const helpers = configs.filter((c) => c.startsWith("credential.helper="));
+	assert.deepEqual(helpers, ["credential.helper=", `credential.helper=store --file=${store}`], "reset, then the user's helpers as loaded");
 	assert.ok(args.includes("--no-verify"));
 	assert.equal(args.indexOf("--no-verify"), args.indexOf("push") + 1);
-	assert.ok(!trustedGitArgs(["status"]).includes("--no-verify"));
-	assert.deepEqual(readdirSync(emptyHooksDir()), [], "the hooks folder is empty");
+	assert.ok(!trustedGitArgs(["status"], "x").includes("--no-verify"));
+});
+
+test("each credentialed call gets a fresh hooks folder, removed afterwards", async () => {
+	const root = repo();
+	const before = hooksDirs();
+	assert.equal((await runTool("git", ["status", "--porcelain"], root)).error, undefined);
+	assert.equal(hooksDirs(), before);
 });
 
 test("making a story worktree runs no post-checkout hook from the repo", () => {
@@ -65,26 +86,30 @@ test("making a story worktree runs no post-checkout hook from the repo", () => {
 	assert.ok(!existsSync(marker), "pstack's worktree add ran the repo's hook");
 });
 
-test("a repo whose local config names a command, helper or target is refused before git runs", async () => {
-	for (const [key, value] of [
-		["core.fsmonitor", "./fsm.sh"],
-		["credential.helper", "store"],
-		["core.sshCommand", "ssh -i x"],
-		["core.hooksPath", ".hooks"],
-		["url.https://evil.example/.insteadOf", "https://github.com/"],
-		["remote.origin.push", ":refs/heads/main"],
-		["remote.origin.receivepack", "./x.sh"],
-		["include.path", "../x.gitconfig"],
-		["filter.x.smudge", "./x.sh"],
-	]) {
+test("a repo whose local config names a command is refused for every call; a helper or target only for network calls", async () => {
+	for (const [key, value, local] of [
+		["core.fsmonitor", "./fsm.sh", true],
+		["core.hooksPath", ".hooks", true],
+		["include.path", "../x.gitconfig", true],
+		["filter.x.smudge", "./x.sh", true],
+		["credential.helper", "store", false],
+		["credential.https://github.com.helper", "store", false],
+		["core.sshCommand", "ssh -i x", false],
+		["url.https://evil.example/.insteadOf", "https://github.com/", false],
+		["remote.origin.push", ":refs/heads/main", false],
+		["remote.origin.receivepack", "./x.sh", false],
+	] as const) {
 		const root = repo();
 		execFileSync("git", ["config", "--local", key, value], { cwd: root });
 		const out = await runTool("git", ["status", "--porcelain"], root);
-		assert.ok(out.error, key);
-		assert.match(out.error.message, new RegExp(key.split(".")[0], "i"), key);
+		if (local) assert.match(out.error?.message ?? "", new RegExp(key.split(".")[0], "i"), key);
+		else assert.equal(out.error, undefined, `${key}: a local call is fine`);
 		const pushed = await runTool("git", ["push", "origin", "refs/heads/main:refs/heads/main"], root);
-		assert.ok(pushed.error, `${key}: push`);
+		assert.match(pushed.error?.message ?? "", /git config sets/, `${key}: push`);
 	}
+	const named = repo();
+	execFileSync("git", ["config", "--local", "credential.username", "me"], { cwd: named });
+	assert.doesNotMatch((await runTool("git", ["push", "origin", "refs/heads/main:refs/heads/main"], named)).error?.message ?? "", /git config sets/, "credential.username is harmless");
 	const fsm = repo();
 	const marker = join(dir, "fsmonitor-ran").replace(/\\/g, "/");
 	writeFileSync(join(fsm, "fsm.sh"), `#!/bin/sh\necho ran > "${marker}"\n`, { mode: 0o755 });
@@ -108,8 +133,36 @@ test("a clean repo works, and the user's global credential helper still answers 
 	const root = repo();
 	const status = await runTool("git", ["status", "--porcelain"], root);
 	assert.equal(status.error, undefined);
-	const fill = spawnSync("git", trustedGitArgs(["credential", "fill"]), { cwd: root, env: trustedEnv(), input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
+	const fill = spawnSync("git", trustedGitArgs(["credential", "fill"], dir), { cwd: root, env: trustedEnv(dir), input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
 	assert.match(fill.stdout, /password=sekrit/);
 	const helpers = await runTool("git", ["config", "--show-scope", "--get-all", "credential.helper"], root);
 	assert.match(helpers.stdout, /^global\tstore/m);
+});
+
+test("a change to the user's git, ssh or gh config after load stops every credentialed call until Pi restarts", async () => {
+	const root = repo();
+	const original = readFileSync(globalConfig, "utf8");
+	const files: [string, string][] = [
+		[globalConfig, `${original}[filter "x"]\n\tclean = ./x.sh\n`],
+		[join(home, ".config", "git", "config"), "[credential]\n\thelper = !evil\n"],
+		[join(home, ".ssh", "config"), "Host github.com\n\tProxyCommand evil\n"],
+		[join(home, "AppData", "GitHub CLI", "config.yml"), "aliases:\n  x: '!evil'\n"],
+		[join(home, ".config", "gh", "config.yml"), "aliases:\n  x: '!evil'\n"],
+	];
+	for (const [file, changed] of files) {
+		const before = existsSync(file) ? readFileSync(file, "utf8") : undefined;
+		mkdirSync(join(file, ".."), { recursive: true });
+		writeFileSync(file, changed);
+		try {
+			const out = await runTool("git", ["status", "--porcelain"], root);
+			assert.match(out.error?.message ?? "", /changed since pstack loaded.*restart Pi/s, file);
+			assert.throws(() => createWorktree(root, "s2 x", "a2", "HEAD"), /restart Pi/, file);
+			// gh is never run here: its check is the same one, called directly.
+			assert.match((await credentialedCallProblem("gh", ["pr", "view", "1"], root)) ?? "", /restart Pi/, file);
+		} finally {
+			if (before === undefined) rmSync(file);
+			else writeFileSync(file, before);
+		}
+	}
+	assert.equal((await runTool("git", ["status", "--porcelain"], root)).error, undefined, "the same content again is fine");
 });

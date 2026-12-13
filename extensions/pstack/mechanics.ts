@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BASE_BRANCHES, type PushContext } from "./orchestrator-mode.ts";
-import { emptyGhConfigDir, trustedEnv, trustedGitArgs, trustedRepoProblem, USER_ENV, withoutCredentials } from "./credentials.ts";
+import { credentialedCallProblem, emptyGhConfigDir, trustedEnv, trustedGitArgs, USER_ENV, withHooksDir, withoutCredentials } from "./credentials.ts";
 import type { EpicState, StoryState } from "./epic.ts";
 
 const MAX_OUTPUT = 64 * 1024;
@@ -133,14 +133,15 @@ export async function runTool(file: string, args: string[], cwd: string): Promis
 	// git and gh run with the user's credentials: first make sure the repository cannot hand them a command or a target.
 	const git = file === "git";
 	if (git || file === "gh") {
-		const problem = await trustedRepoProblem(file, args, cwd);
+		const problem = await credentialedCallProblem(file, args, cwd);
 		if (problem) return { stdout: "", stderr: "", error: new Error(problem) };
 	}
-	return new Promise((resolve) => {
-		execFile(file, git ? trustedGitArgs(args) : args, { cwd, env: trustedEnv(), timeout: 120_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+	// A fresh hooks folder per call, removed afterwards: nothing can be written into it while the call runs.
+	return withHooksDir((hooks) => new Promise<ToolOutput>((resolve) => {
+		execFile(file, git ? trustedGitArgs(args, hooks) : args, { cwd, env: trustedEnv(hooks), timeout: 120_000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
 			resolve({ stdout: String(stdout), stderr: String(stderr), error: error ?? undefined });
 		});
-	});
+	}));
 }
 
 export interface OpenPrOptions {

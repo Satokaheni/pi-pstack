@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
-import { trustedEnv } from "./credentials.ts";
+import { trustedEnv, userConfigProblem, withHooksDir } from "./credentials.ts";
 import type { PrState, SubagentManager } from "./runner.ts";
 
 export type PrStateFetcher = (url: string) => Promise<PrState | undefined>;
 
 /** Ask GitHub for a PR's state through `gh`. Undefined when gh is missing, signed out or the call fails. */
 export const ghPrState: PrStateFetcher = (url) =>
-	new Promise((resolve) => {
-		execFile("gh", ["pr", "view", url, "--json", "state,isDraft"], { env: trustedEnv(), timeout: 20_000, windowsHide: true }, (error, stdout) => {
+	// No gh with the user's credentials once their git, ssh or gh config changed under pstack.
+	userConfigProblem() ? Promise.resolve(undefined) : withHooksDir((hooks) => new Promise<PrState | undefined>((resolve) => {
+		execFile("gh", ["pr", "view", url, "--json", "state,isDraft"], { env: trustedEnv(hooks), timeout: 20_000, windowsHide: true }, (error, stdout) => {
 			if (error) return resolve(undefined);
 			try {
 				const { state, isDraft } = JSON.parse(stdout) as { state?: string; isDraft?: boolean };
@@ -19,7 +20,7 @@ export const ghPrState: PrStateFetcher = (url) =>
 				resolve(undefined);
 			}
 		});
-	});
+	}));
 
 const isFinal = (state: PrState | undefined) => state === "closed" || state === "merged";
 

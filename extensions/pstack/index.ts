@@ -23,7 +23,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
-import { emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
+import { captureUserConfig, emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
@@ -154,6 +154,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	// A role-less task spawned in orchestrator mode: the orchestrator's limits apply here and to every task it spawns.
 	const readonlyHelper = process.env.PSTACK_READONLY_HELPER === "1";
 	const agents = loadAgents();
+	// What the user's git, ssh and gh config was at load: pstack's credentialed calls stop if an agent changes it.
+	captureUserConfig();
 	const deps: OrchestratorDeps = {
 		home: os.homedir(),
 		now: Date.now,

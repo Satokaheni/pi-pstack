@@ -2,8 +2,9 @@
 // The extension pushes and opens PRs itself (mechanics.ts, effects.ts) with the env saved here; the issue writer is the one
 // credentialed role, and its bash runs only its gh commands (orchestrator-mode.ts issueWriterProblem).
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 /** The environment as pstack loaded, with the user's credentials. Only the extension's own git and gh calls use it. */
@@ -43,9 +44,28 @@ export function emptyGhConfigDir(home = homedir()): string {
 	return emptyDir(join(home, ".pi", "agent", "pstack", "no-gh-config"));
 }
 
-/** An empty hooks folder that pstack owns: the extension's own git calls run no hook. */
-export function emptyHooksDir(home = homedir()): string {
-	return emptyDir(join(home, ".pi", "agent", "pstack", "no-hooks")).replace(/\\/g, "/");
+/** A fresh, empty hooks folder for one credentialed call. The caller removes it afterwards (removeHooksDir). */
+export function freshHooksDir(): string {
+	return mkdtempSync(join(tmpdir(), "pstack-hooks-")).replace(/\\/g, "/");
+}
+
+export function removeHooksDir(dir: string): void {
+	rmSync(dir, { recursive: true, force: true });
+}
+
+/** Runs `fn` with a fresh hooks folder, and removes the folder when `fn` (or its promise) is done. */
+export function withHooksDir<T>(fn: (hooks: string) => T): T {
+	const hooks = freshHooksDir();
+	let result: T;
+	try {
+		result = fn(hooks);
+	} catch (error) {
+		removeHooksDir(hooks);
+		throw error;
+	}
+	if (result instanceof Promise) return result.finally(() => removeHooksDir(hooks)) as T;
+	removeHooksDir(hooks);
+	return result;
 }
 
 /** Appends git config entries through GIT_CONFIG_COUNT, keeping any already there. */
@@ -61,8 +81,8 @@ function addGitConfig(out: NodeJS.ProcessEnv, entries: [string, string][]): void
 }
 
 /** Config that overrides the repository's own for the extension's git calls: no hooks, no fsmonitor, no mirror push. */
-const TRUSTED_CONFIG = (): [string, string][] => [
-	["core.hooksPath", emptyHooksDir()],
+const trustedConfig = (hooks: string): [string, string][] => [
+	["core.hooksPath", hooks],
 	["core.fsmonitor", "false"],
 	["remote.origin.mirror", "false"],
 ];
@@ -71,38 +91,131 @@ const TRUSTED_CONFIG = (): [string, string][] => [
  * The env for the extension's own git and gh calls: the user's credentials, no prompts, and the trusted config, which
  * also reaches the git that gh runs.
  */
-export function trustedEnv(): NodeJS.ProcessEnv {
+export function trustedEnv(hooks: string): NodeJS.ProcessEnv {
 	const out: NodeJS.ProcessEnv = { ...USER_ENV };
-	addGitConfig(out, TRUSTED_CONFIG());
+	addGitConfig(out, trustedConfig(hooks));
 	set(out, "GIT_TERMINAL_PROMPT", "0");
 	set(out, "GH_PROMPT_DISABLED", "1");
 	return out;
 }
 
-/** git arguments for an extension call: the trusted config up front, and --no-verify on a push. */
-export function trustedGitArgs(args: string[]): string[] {
+/**
+ * git arguments for an extension call: the trusted config up front, the credential helpers as they were when pstack
+ * loaded (a reset, then each one, so no helper added since runs), and --no-verify on a push.
+ */
+export function trustedGitArgs(args: string[], hooks: string): string[] {
 	const out = [...args];
 	let at = 0;
 	while (at < out.length && out[at].startsWith("-")) at += out[at] === "-C" || out[at] === "-c" ? 2 : 1;
 	if (out[at] === "push" && !out.includes("--no-verify")) out.splice(at + 1, 0, "--no-verify");
-	return [...TRUSTED_CONFIG().flatMap(([key, value]) => ["-c", `${key}=${value}`]), ...out];
+	const helpers = ["", ...userConfig().helpers].map((helper): [string, string] => ["credential.helper", helper]);
+	return [...[...trustedConfig(hooks), ...helpers].flatMap(([key, value]) => ["-c", `${key}=${value}`]), ...out];
+}
+
+// ---- the user's own config, as it was when pstack loaded ----
+
+interface UserConfig {
+	/** Each watched file and a hash of its content ("absent" when missing). */
+	files: Map<string, string>;
+	/** The credential helpers git used outside any repository, in order. */
+	helpers: string[];
+}
+
+let loaded: UserConfig | undefined;
+
+function hashFile(file: string): string {
+	try {
+		return createHash("sha256").update(readFileSync(file)).digest("hex");
+	} catch {
+		return "absent";
+	}
+}
+
+/** git config outside any repository (system, global and their includes), from the user's home. */
+function globalListing(home: string): string {
+	try {
+		return execFileSync("git", ["config", "--list", "--show-origin", "-z"], { cwd: home, env: { ...USER_ENV }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+	} catch {
+		return "";
+	}
 }
 
 /**
- * Repository-level config an agent could have written that would make a credentialed git call run its command, use its
- * credential helper or ssh command, or push or fetch somewhere else. pstack runs no git with credentials while it is set.
+ * The files whose content decides what the extension's credentialed git and gh calls run: git's system, global and XDG
+ * config with their includes and the global attributes file, ~/.ssh/config, and gh's config.yml.
  */
-const UNTRUSTED_REPO_CONFIG =
-	/^(credential\..*|core\.(sshcommand|askpass|hookspath|fsmonitor|gitproxy|alternaterefscommand)|filter\..*|url\..*|remote\..+\.(receivepack|uploadpack|push|pushurl|mirror|proxy|vcs|tagopt)|protocol\..*|include\.path|includeif\..*|diff\.external|ssh\..*|gpg\..*|uploadpack\..*|push\..*|http\..*(proxy|extraheader|cookiefile|sslcert|sslkey))$/i;
+function watchedFiles(listing: string, home: string): string[] {
+	const files = new Set<string>();
+	const xdg = USER_ENV.XDG_CONFIG_HOME || join(home, ".config");
+	files.add(USER_ENV.GIT_CONFIG_GLOBAL || join(home, ".gitconfig"));
+	files.add(join(xdg, "git", "config"));
+	files.add(join(xdg, "git", "attributes"));
+	if (USER_ENV.GIT_CONFIG_SYSTEM) files.add(USER_ENV.GIT_CONFIG_SYSTEM);
+	const tokens = listing.split("\0");
+	for (let i = 0; i + 1 < tokens.length; i += 2) {
+		if (tokens[i].startsWith("file:")) files.add(tokens[i].slice(5));
+		const [key, value] = tokens[i + 1].split("\n");
+		if (key.toLowerCase() === "core.attributesfile" && value) files.add(value.replace(/^~(?=[\\/])/, home));
+	}
+	files.add(join(home, ".ssh", "config"));
+	if (USER_ENV.GH_CONFIG_DIR) files.add(join(USER_ENV.GH_CONFIG_DIR, "config.yml"));
+	if (USER_ENV.APPDATA) files.add(join(USER_ENV.APPDATA, "GitHub CLI", "config.yml"));
+	files.add(join(xdg, "gh", "config.yml"));
+	return [...files];
+}
+
+function helpersFrom(listing: string): string[] {
+	let helpers: string[] = [];
+	const tokens = listing.split("\0");
+	for (let i = 0; i + 1 < tokens.length; i += 2) {
+		const [key, value = ""] = tokens[i + 1].split("\n");
+		if (key.toLowerCase() !== "credential.helper") continue;
+		// An empty value resets the list, as git reads it.
+		helpers = value === "" ? [] : [...helpers, value];
+	}
+	return helpers;
+}
+
+/** The user's config as it is now. */
+function readUserConfig(): UserConfig {
+	const home = homedir();
+	const listing = globalListing(home);
+	return { files: new Map(watchedFiles(listing, home).map((file) => [file, hashFile(file)])), helpers: helpersFrom(listing) };
+}
+
+/** Records the user's git, ssh and gh config. pstack calls it at extension load; later calls keep the first record. */
+export function captureUserConfig(): void {
+	loaded ??= readUserConfig();
+}
+
+function userConfig(): UserConfig {
+	captureUserConfig();
+	return loaded as UserConfig;
+}
+
+/** Why the user's config is no longer what pstack loaded with, if it changed. */
+export function userConfigProblem(): string | undefined {
+	const changed = [...userConfig().files].filter(([file, hash]) => hashFile(file) !== hash).map(([file]) => file);
+	if (changed.length === 0) return undefined;
+	return `your git, ssh or gh config changed since pstack loaded (${changed.join(", ")}). An agent can write these files, and they decide what pstack's git and gh calls run with your credentials, so pstack runs none until you check the change and restart Pi.`;
+}
+
+/**
+ * Repository-level config that runs a command in any git call (fsmonitor, hooks, filters, includes): refused for every
+ * credentialed call. Config that sends credentials or pushes somewhere else: refused for network calls and gh.
+ */
+const REPO_COMMANDS = /^(core\.(hookspath|fsmonitor|alternaterefscommand)|filter\..*|include\.path|includeif\..*|diff\.external|gpg\..*)$/i;
+const REPO_TARGETS =
+	/^(credential\.(.*\.)?helper|core\.(sshcommand|askpass|gitproxy)|url\..*|remote\..+\.(receivepack|uploadpack|push|pushurl|mirror|proxy|vcs|tagopt)|protocol\..*|ssh\..*|uploadpack\..*|push\..*|http\..*(proxy|extraheader|cookiefile|sslcert|sslkey))$/i;
 
 /** Why the repository's local config is not safe for a credentialed call, from `git config --list --show-scope -z`. */
-export function repoConfigProblem(listing: string): string | undefined {
+export function repoConfigProblem(listing: string, network = true): string | undefined {
 	const tokens = listing.split("\0");
 	const bad = new Set<string>();
 	for (let i = 0; i + 1 < tokens.length; i += 2) {
 		const scope = tokens[i];
 		const key = tokens[i + 1].split("\n")[0];
-		if ((scope === "local" || scope === "worktree") && UNTRUSTED_REPO_CONFIG.test(key)) bad.add(key);
+		if ((scope === "local" || scope === "worktree") && (REPO_COMMANDS.test(key) || (network && REPO_TARGETS.test(key)))) bad.add(key);
 	}
 	if (bad.size === 0) return undefined;
 	const keys = [...bad].join(", ");
@@ -118,38 +231,48 @@ export function remoteUrlProblem(url: string): string | undefined {
 	return network ? undefined : `origin is ${url}, not a network URL, so pstack does not run git with your credentials against it`;
 }
 
-const listArgs = (cwd: string) => ({ cwd, env: trustedEnv(), encoding: "utf8" as const, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
+const listOptions = (cwd: string, hooks: string) => ({ cwd, env: trustedEnv(hooks), encoding: "utf8" as const, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
 
-/** The repo check before a credentialed git or gh call in `cwd`: its local config, and for a network call, origin's URLs. */
-export async function trustedRepoProblem(file: string, args: string[], cwd: string): Promise<string | undefined> {
-	const run = (gitArgs: string[]) =>
-		new Promise<string | undefined>((resolve) => {
-			execFile("git", trustedGitArgs(gitArgs), listArgs(cwd), (error, stdout) => resolve(error ? undefined : String(stdout)));
-		});
-	const listing = await run(["config", "--list", "--show-scope", "-z"]);
-	// Not a repository: git itself will say so.
-	if (listing === undefined) return undefined;
-	const config = repoConfigProblem(listing);
-	if (config) return config;
-	const sub = args.find((a, i) => !a.startsWith("-") && args[i - 1] !== "-C" && args[i - 1] !== "-c");
-	if (file !== "gh" && !NETWORK.has(sub ?? "")) return undefined;
-	const urls = `${(await run(["remote", "get-url", "--all", "origin"])) ?? ""}\n${(await run(["remote", "get-url", "--push", "--all", "origin"])) ?? ""}`;
-	for (const url of urls.split(/\r?\n/).map((u) => u.trim()).filter(Boolean)) {
-		const problem = remoteUrlProblem(url);
-		if (problem) return problem;
-	}
-	return undefined;
+/**
+ * The check before a credentialed git or gh call in `cwd`: the user's config unchanged since load, the repository's local
+ * config, and for a network call or gh, origin's URLs.
+ */
+export function credentialedCallProblem(file: string, args: string[], cwd: string): Promise<string | undefined> {
+	const user = userConfigProblem();
+	if (user) return Promise.resolve(user);
+	return withHooksDir(async (hooks) => {
+		const run = (gitArgs: string[]) =>
+			new Promise<string | undefined>((resolve) => {
+				execFile("git", trustedGitArgs(gitArgs, hooks), listOptions(cwd, hooks), (error, stdout) => resolve(error ? undefined : String(stdout)));
+			});
+		const sub = args.find((a, i) => !a.startsWith("-") && args[i - 1] !== "-C" && args[i - 1] !== "-c");
+		const network = file === "gh" || NETWORK.has(sub ?? "");
+		const listing = await run(["config", "--list", "--show-scope", "-z"]);
+		// Not a repository: git itself will say so.
+		if (listing === undefined) return undefined;
+		const config = repoConfigProblem(listing, network);
+		if (config) return config;
+		if (!network) return undefined;
+		const urls = `${(await run(["remote", "get-url", "--all", "origin"])) ?? ""}\n${(await run(["remote", "get-url", "--push", "--all", "origin"])) ?? ""}`;
+		for (const url of urls.split(/\r?\n/).map((u) => u.trim()).filter(Boolean)) {
+			const problem = remoteUrlProblem(url);
+			if (problem) return problem;
+		}
+		return undefined;
+	});
 }
 
-/** trustedRepoProblem for synchronous callers (the worktree code). Throws the problem. */
-export function assertTrustedRepo(cwd: string): void {
+/** The same check for synchronous, local callers (the worktree code). Throws the problem. */
+export function assertTrustedRepo(cwd: string, hooks: string): void {
+	const user = userConfigProblem();
+	if (user) throw new Error(user);
 	let listing: string;
 	try {
-		listing = execFileSync("git", trustedGitArgs(["config", "--list", "--show-scope", "-z"]), { ...listArgs(cwd), stdio: ["ignore", "pipe", "ignore"] });
+		listing = execFileSync("git", trustedGitArgs(["config", "--list", "--show-scope", "-z"], hooks), { ...listOptions(cwd, hooks), stdio: ["ignore", "pipe", "ignore"] });
 	} catch {
 		return;
 	}
-	const problem = repoConfigProblem(listing);
+	const problem = repoConfigProblem(listing, false);
 	if (problem) throw new Error(problem);
 }
 
