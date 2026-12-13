@@ -144,15 +144,19 @@ export function storyCommand(state: EpicState, config: WorkflowConfig, id: strin
 	if (s.stage !== "stuck" || !s.stuckAt) {
 		throw new Error(`Story ${id} is not stuck (it is at ${s.stage}). /story ${id} pass and retry resolve a stuck story.`);
 	}
-	const { loop, stage, tests, commit } = s.stuckAt;
+	const { loop, stage, tests, commit, noResult } = s.stuckAt;
 	delete s.stuckAt;
 	delete s.stuckReason;
 	if (action === "retry" && tests) {
 		s.stage = stage as StoryStage;
 		return { state: draft, effects: [notify(`Story ${id}: running its tests again.`), ...startTests(draft, id)] };
 	}
-	if (commit) {
-		// The author left its work uncommitted: retry runs it again, pass takes its work as it is.
+	if (noResult && action === "retry") {
+		s.stage = stage as StoryStage;
+		return { state: draft, effects: [notify(`Story ${id} is back at ${stage}. Spawn ${who(config, stage)}.`)] };
+	}
+	if (commit || noResult) {
+		// The author left its work uncommitted (or a run never gave a result): retry runs it again, pass takes the work as it is.
 		s.stage = stage as StoryStage;
 		if (action === "retry") {
 			s.extraRounds[loop] = (s.extraRounds[loop] ?? 0) + n;
@@ -161,7 +165,7 @@ export function storyCommand(state: EpicState, config: WorkflowConfig, id: strin
 		}
 		s.rounds[loop] = 0;
 		// Code and deslop work still gets its test run.
-		const effects = stage === "tests" ? passFrom(draft, config, id, stage) : startTests(draft, id);
+		const effects = stage === "code" || stage === "deslop" ? startTests(draft, id) : passFrom(draft, config, id, stage);
 		return { state: draft, effects: [...effects, notify(`The user passed story ${id} at ${stage}; it is now at ${s.stage}.`)] };
 	}
 	const rule = loopRule(stage);

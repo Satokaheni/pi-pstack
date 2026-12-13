@@ -619,3 +619,39 @@ test("a none plan without a reason does not skip the proof", () => {
 	assert.equal(out.state.stories.a.stage, "code");
 	assert.match(notices(out.effects).join("\n"), /the plan says none/);
 });
+
+// ---- runs that end with no result (M2) ----
+
+function noResult(state: EpicState, id: string): Step {
+	const stage = state.stories[id].stage as StageKey;
+	const runId = `r${++runs}`;
+	return recordExit(recordSpawn(state, stage, id, runId), cfg, stage, id, runId, undefined, NOW);
+}
+
+test("a stage whose runs end with no result three times in a row is stuck; retry starts the count over", () => {
+	let state = passUntil(running([{ id: "a" }]), "a", "code-review").state;
+	state = noResult(state, "a").state;
+	state = noResult(state, "a").state;
+	assert.equal(state.stories.a.stage, "code-review");
+	const third = noResult(state, "a");
+	state = third.state;
+	assert.equal(state.stories.a.stage, "stuck");
+	assert.deepEqual(state.stories.a.stuckAt, { loop: "code", stage: "code-review", noResult: true });
+	assert.match(state.stories.a.stuckReason ?? "", /no result 3 times/);
+	assert.ok(!types(third.effects).includes("open-pr"));
+	const retried = storyCommand(state, cfg, "a", "retry").state;
+	assert.equal(retried.stories.a.stage, "code-review");
+	assert.equal(noResult(retried, "a").state.stories.a.stage, "code-review", "the count started over");
+	assert.equal(storyCommand(state, cfg, "a", "pass").state.stories.a.stage, "proof");
+});
+
+test("a result between no-result runs starts the count over", () => {
+	let state = passUntil(running([{ id: "a" }]), "a", "tests").state;
+	state = noResult(state, "a").state;
+	state = noResult(state, "a").state;
+	state = pass(state, "a").state;
+	assert.equal(state.stories.a.stage, "tests-review");
+	state = noResult(state, "a").state;
+	state = noResult(state, "a").state;
+	assert.equal(state.stories.a.stage, "tests-review");
+});

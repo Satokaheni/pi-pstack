@@ -74,7 +74,9 @@ export interface StoryState extends Track {
 	 * `tests` marks a story stuck because no test command exists: retry runs the tests again.
 	 * `commit` marks an author that left its work uncommitted: retry runs that author again.
 	 */
-	stuckAt?: { loop: Loop; stage: StageKey; tests?: true; commit?: true };
+	stuckAt?: { loop: Loop; stage: StageKey; tests?: true; commit?: true; noResult?: true };
+	/** Runs of the current stage in a row that ended with no result. At NO_RESULT_LIMIT the story is stuck. */
+	noResults?: number;
 	/** Set when the first role is spawned for the story. */
 	started?: boolean;
 	/** The Code Writer's one send-back to the Test Writer has been used. */
@@ -144,6 +146,9 @@ interface StageRule {
 }
 
 const tiny = (state: EpicState): boolean => state.size === "tiny";
+
+/** Runs of one story stage in a row that may end with no result before the story is stuck. */
+export const NO_RESULT_LIMIT = 3;
 
 /** The transition table: one entry per stage. */
 const STAGES: Record<StageKey, StageRule> = {
@@ -504,10 +509,17 @@ export function recordExit(
 	const rule = STAGES[stage];
 	const draft = finishRun(state, story, runId);
 	const what = label(stage, story);
+	const s = story === undefined ? undefined : storyOf(draft, story);
 	if (!result) {
-		const text = `${what} ended with no result. It stays at ${stage} and no round was used; spawn ${roleName(config, stage)} again.`;
+		if (s?.stage === stage) {
+			s.noResults = (s.noResults ?? 0) + 1;
+			if (s.noResults >= NO_RESULT_LIMIT) return { state: draft, effects: stuckNoResult(draft, config, story as string, stage) };
+		}
+		const count = s?.noResults ? ` (${s.noResults} of ${NO_RESULT_LIMIT} in a row before the story is stuck)` : "";
+		const text = `${what} ended with no result${count}. It stays at ${stage} and no round was used; spawn ${roleName(config, stage)} again.`;
 		return { state: draft, effects: [notify(text)] };
 	}
+	if (s) delete s.noResults;
 	if (rule.review) throw new Error(`${stage} is a review stage: record it with recordReview`);
 	const stale = staleReason(draft, stage, story);
 	if (stale) return { state: draft, effects: [notify(`Ignored the ${what} result: ${stale}.`)] };
@@ -540,6 +552,7 @@ export function recordUncommitted(state: EpicState, config: WorkflowConfig, stag
 	const stale = staleReason(draft, stage, story);
 	if (stale) return { state: draft, effects: [notify(`Ignored the ${label(stage, story)} result: ${stale}.`)] };
 	const s = draft.stories[story];
+	delete s.noResults;
 	const round = (s.rounds[loop] ?? 0) + 1;
 	s.rounds[loop] = round;
 	const limit = limitOf(config, s, loop);
@@ -552,6 +565,20 @@ export function recordUncommitted(state: EpicState, config: WorkflowConfig, stag
 	s.stuckReason = `the ${loop} loop used ${round} of ${limit} rounds. ${what}.`;
 	const text = `Story ${story} is stuck: ${s.stuckReason} No draft PR opens from an uncommitted tree. Report it to the user, who can run /story ${story} retry [n], /story ${story} pass or /story ${story} drop.`;
 	return { state: draft, effects: [notify(text)] };
+}
+
+/** The story's runs at `stage` ended with no result NO_RESULT_LIMIT times in a row: it is stuck, with no draft PR. */
+function stuckNoResult(draft: EpicState, config: WorkflowConfig, id: string, stage: StageKey): Effect[] {
+	const s = draft.stories[id];
+	delete s.noResults;
+	s.stage = "stuck";
+	s.stuckAt = { loop: STAGES[stage].fail?.loop ?? COMMIT_LOOPS[stage] ?? "code", stage, noResult: true };
+	s.stuckReason = `${roleName(config, stage)} ended with no result ${NO_RESULT_LIMIT} times in a row at ${stage}`;
+	return [
+		notify(
+			`Story ${id} is stuck: ${s.stuckReason}, so it never called submit_result. Report it to the user, who can run /story ${id} retry (runs it again), /story ${id} pass or /story ${id} drop.`,
+		),
+	];
 }
 
 function evidence(f: Finding): string {
@@ -594,6 +621,7 @@ export function recordReview(
 	if (ignored) return ignored;
 	const review = structuredClone(normalized);
 	const draft = finishRun(state, story, runId);
+	if (story !== undefined && storyOf(draft, story)) delete draft.stories[story].noResults;
 	const what = label(stage, story);
 	const stale = staleReason(draft, stage, story);
 	if (stale) return { state: draft, effects: [notify(`Ignored the ${what} review: ${stale}.`)] };
