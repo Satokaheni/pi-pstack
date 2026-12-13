@@ -23,14 +23,20 @@ delete process.env.GIT_CONFIG_SYSTEM;
 const store = join(dir, "store").replace(/\\/g, "/");
 writeFileSync(store, "https://me:sekrit@github.com\n");
 const globalConfig = join(dir, "global.gitconfig");
-writeFileSync(globalConfig, `[credential]\n\thelper = store --file=${store}\n[user]\n\tname = t\n\temail = t@x\n[init]\n\tdefaultBranch = main\n`);
+// And a URL-scoped helper, as `gh auth setup-git` writes one (I-1).
+const scopedStore = join(dir, "scoped-store").replace(/\\/g, "/");
+writeFileSync(scopedStore, "https://u2:scoped@127.0.0.1%3a9\n");
+writeFileSync(
+	globalConfig,
+	`[credential]\n\thelper = store --file=${store}\n[credential "https://127.0.0.1:9"]\n\thelper =\n\thelper = store --file=${scopedStore}\n[user]\n\tname = t\n\temail = t@x\n[init]\n\tdefaultBranch = main\n`,
+);
 process.env.GIT_CONFIG_GLOBAL = globalConfig;
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 // No call here may reach a network remote, even if pstack's own refusal regressed: git may only use local paths.
 process.env.GIT_ALLOW_PROTOCOL = "file";
 delete process.env.GIT_ASKPASS;
 delete process.env.SSH_ASKPASS;
-const { captureUserConfig, credentialedCallProblem, trustedEnv, trustedGitArgs } = await import("../extensions/pstack/credentials.ts");
+const { captureUserConfig, credentialedCallProblem, trustedEnv, trustedGitArgs, userConfigProblem, withHooksDir } = await import("../extensions/pstack/credentials.ts");
 // As pstack does at extension load.
 captureUserConfig();
 const { runTool } = await import("../extensions/pstack/mechanics.ts");
@@ -59,8 +65,12 @@ test("every extension git call skips hooks and fsmonitor, uses only the helpers 
 	const configs = args.flatMap((a, i) => (args[i - 1] === "-c" ? [a] : []));
 	assert.ok(configs.includes("core.hooksPath=C:/tmp/pstack-hooks-x"));
 	assert.ok(configs.includes("core.fsmonitor=false"));
-	const helpers = configs.filter((c) => c.startsWith("credential.helper="));
-	assert.deepEqual(helpers, ["credential.helper=", `credential.helper=store --file=${store}`], "reset, then the user's helpers as loaded");
+	const helpers = configs.filter((c) => /^credential\..*helper=/.test(c));
+	assert.deepEqual(
+		helpers,
+		["credential.helper=", `credential.helper=store --file=${store}`, "credential.https://127.0.0.1:9.helper=", `credential.https://127.0.0.1:9.helper=store --file=${scopedStore}`],
+		"reset, then the user's helpers as loaded, URL-scoped ones included, in order",
+	);
 	assert.ok(args.includes("--no-verify"));
 	assert.equal(args.indexOf("--no-verify"), args.indexOf("push") + 1);
 	assert.ok(!trustedGitArgs(["status"], "x").includes("--no-verify"));
@@ -165,4 +175,28 @@ test("a change to the user's git, ssh or gh config after load stops every creden
 		}
 	}
 	assert.equal((await runTool("git", ["status", "--porcelain"], root)).error, undefined, "the same content again is fine");
+});
+
+test("a URL-scoped credential helper from the user's config still answers pstack's calls (I-1)", () => {
+	const root = repo();
+	const fill = (host: string) =>
+		spawnSync("git", trustedGitArgs(["credential", "fill"], dir), { cwd: root, env: trustedEnv(dir), input: `protocol=https\nhost=${host}\n\n`, encoding: "utf8" }).stdout;
+	assert.match(fill("127.0.0.1:9"), /password=scoped/);
+	assert.doesNotMatch(fill("127.0.0.1:9"), /sekrit/, "its section's empty helper still resets the generic one");
+	assert.match(fill("github.com"), /password=sekrit/);
+});
+
+// Last in the file: a planted hook stops every later credentialed call, as it would until Pi restarts.
+test("a file planted in the hooks folder during a call fails that call and stops every later one (Minor)", async () => {
+	const root = repo();
+	let folder = "";
+	const result = await withHooksDir(async (hooks) => {
+		folder = hooks;
+		writeFileSync(join(hooks, "reference-transaction"), "#!/bin/sh\n");
+		return "ran";
+	});
+	assert.equal(result, "ran");
+	assert.ok(!existsSync(folder), "the folder is still removed");
+	assert.match(userConfigProblem() ?? "", /reference-transaction.*pstack's hooks folder.*restart Pi/s);
+	assert.match((await runTool("git", ["status", "--porcelain"], root)).error?.message ?? "", /hooks folder/);
 });

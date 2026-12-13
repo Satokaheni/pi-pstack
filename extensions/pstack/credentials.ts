@@ -49,8 +49,27 @@ export function freshHooksDir(): string {
 	return mkdtempSync(join(tmpdir(), "pstack-hooks-")).replace(/\\/g, "/");
 }
 
+/** What was found planted in a hooks folder after a call, if anything: it stops every later credentialed call. */
+let plantedHooks: string | undefined;
+
+/**
+ * Removes a call's hooks folder, noting anything written into it while the call ran. Never throws: a folder that cannot
+ * be removed (Windows EBUSY) is left behind, and is empty unless something was planted, which is noted.
+ */
 export function removeHooksDir(dir: string): void {
-	rmSync(dir, { recursive: true, force: true });
+	try {
+		const found = readdirSync(dir);
+		if (found.length > 0) plantedHooks ??= `${found.join(", ")} in ${dir}`;
+		rmSync(dir, { recursive: true, force: true });
+	} catch {
+		// Nothing to do: see above.
+	}
+}
+
+/** Why pstack runs no more credentialed calls because a hooks folder had something planted in it, if one did. */
+export function plantedHooksProblem(): string | undefined {
+	if (!plantedHooks) return undefined;
+	return `something wrote ${plantedHooks}, pstack's hooks folder, while one of its git calls ran. An agent may be trying to run a hook with your credentials, so pstack runs no more git or gh with them until you check and restart Pi.`;
 }
 
 /** Runs `fn` with a fresh hooks folder, and removes the folder when `fn` (or its promise) is done. */
@@ -108,7 +127,8 @@ export function trustedGitArgs(args: string[], hooks: string): string[] {
 	let at = 0;
 	while (at < out.length && out[at].startsWith("-")) at += out[at] === "-C" || out[at] === "-c" ? 2 : 1;
 	if (out[at] === "push" && !out.includes("--no-verify")) out.splice(at + 1, 0, "--no-verify");
-	const helpers = ["", ...userConfig().helpers].map((helper): [string, string] => ["credential.helper", helper]);
+	// An empty credential.helper on the command line clears every helper git collected from its files, URL-scoped ones too.
+	const helpers: [string, string][] = [["credential.helper", ""], ...userConfig().helpers];
 	return [...[...trustedConfig(hooks), ...helpers].flatMap(([key, value]) => ["-c", `${key}=${value}`]), ...out];
 }
 
@@ -117,8 +137,8 @@ export function trustedGitArgs(args: string[], hooks: string): string[] {
 interface UserConfig {
 	/** Each watched file and a hash of its content ("absent" when missing). */
 	files: Map<string, string>;
-	/** The credential helpers git used outside any repository, in order. */
-	helpers: string[];
+	/** The credential helper entries git read outside any repository, as [key, value], in order. */
+	helpers: [string, string][];
 }
 
 let loaded: UserConfig | undefined;
@@ -164,14 +184,16 @@ function watchedFiles(listing: string, home: string): string[] {
 	return [...files];
 }
 
-function helpersFrom(listing: string): string[] {
-	let helpers: string[] = [];
+/**
+ * The credential helper entries git read outside any repository, `credential.helper` and URL-scoped
+ * `credential.<url>.helper` alike, in order, empty resets included, to replay after pstack's reset.
+ */
+function helpersFrom(listing: string): [string, string][] {
+	const helpers: [string, string][] = [];
 	const tokens = listing.split("\0");
 	for (let i = 0; i + 1 < tokens.length; i += 2) {
 		const [key, value = ""] = tokens[i + 1].split("\n");
-		if (key.toLowerCase() !== "credential.helper") continue;
-		// An empty value resets the list, as git reads it.
-		helpers = value === "" ? [] : [...helpers, value];
+		if (/^credential\.(.+\.)?helper$/i.test(key)) helpers.push([key, value]);
 	}
 	return helpers;
 }
@@ -195,6 +217,8 @@ function userConfig(): UserConfig {
 
 /** Why the user's config is no longer what pstack loaded with, if it changed. */
 export function userConfigProblem(): string | undefined {
+	const planted = plantedHooksProblem();
+	if (planted) return planted;
 	const changed = [...userConfig().files].filter(([file, hash]) => hashFile(file) !== hash).map(([file]) => file);
 	if (changed.length === 0) return undefined;
 	return `your git, ssh or gh config changed since pstack loaded (${changed.join(", ")}). An agent can write these files, and they decide what pstack's git and gh calls run with your credentials, so pstack runs none until you check the change and restart Pi.`;
