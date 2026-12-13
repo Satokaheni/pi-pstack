@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isForbiddenRemote, isWriteCommand, ORCHESTRATOR_TOOLS, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, isWriteCommand, ORCHESTRATOR_TOOLS, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
 
 test("the orchestrator keeps only read-only tools, bash and its own", () => {
 	assert.deepEqual([...ORCHESTRATOR_TOOLS], ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"]);
@@ -48,9 +48,30 @@ const ALLOWED_REMOTE = [
 	"gh api repos/o/r/pulls/12",
 	"gh api -X PATCH repos/o/r/issues/1 -f state=closed",
 	"git push -u origin pstack/s1",
-	"git push origin HEAD:refs/heads/b",
+	"git push origin HEAD:refs/heads/pstack/s1-a3",
+	"git push origin pstack/s1-a3",
+	"git push",
+	"git push origin HEAD",
 	"git log --merges",
 	"echo 'gh pr merge 3'",
+	"gh auth status",
+	"git config --get user.email",
+	"git config user.name",
+	'grep -rn "deleteRef" src',
+	"rg mergePullRequest docs",
+	"node --version",
+	"node --test",
+	"python -m pytest",
+	"cat input.txt | python script.py",
+	"node -e \"console.log(1+1)\"",
+	"python -c 'print(42)'",
+	"curl -s https://api.github.com/repos/o/r/pulls/1",
+	"curl https://example.com -d x=1",
+	"timeout 60 npm test",
+	"env FOO=1 npm test",
+	"echo $HOME",
+	'git commit -m "fix: gh pr merge handling"',
+	"grep -rn GITHUB_TOKEN .github/workflows",
 ];
 
 test("forbidden remote commands are named", () => {
@@ -60,6 +81,141 @@ test("forbidden remote commands are named", () => {
 
 test("ordinary remote commands are allowed", () => {
 	for (const command of ALLOWED_REMOTE) assert.equal(isForbiddenRemote(command), undefined, command);
+});
+
+// The final review's bypass spellings (C1), plus the ruling's widened list. Every one must be refused.
+const BYPASSES = [
+	// GraphQL mutations that merge, auto-merge or move branch refs
+	`gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:"X"}){clientMutationId}}'`,
+	`gh api graphql -f query='mutation{deleteRef(input:{refId:"X"}){clientMutationId}}'`,
+	`gh api graphql -f query='mutation{enablePullRequestAutoMerge(input:{pullRequestId:"X"}){clientMutationId}}'`,
+	`gh api graphql -f query='mutation{updateRef(input:{refId:"X",oid:"Y"}){clientMutationId}}'`,
+	"gh api graphql --input q.json",
+	"gh api graphql -F query=@q.graphql",
+	// a shell reading its program from stdin
+	"echo 'gh pr merge 1' | bash",
+	"echo 'gh pr merge 1' | sh",
+	"bash <<< 'gh pr merge 1'",
+	"bash -s <<< 'gh pr merge 1'",
+	"bash <<'EOF'\ngh pr merge 1\nEOF",
+	"echo 'x' | python",
+	// wrappers and their options
+	"env -i gh pr merge 1",
+	"env -S 'gh pr merge 1'",
+	"timeout 60 gh pr merge 1",
+	"timeout -s KILL 60 gh pr merge 1",
+	"nice gh pr merge 1",
+	"nice -n 5 gh pr merge 1",
+	"sudo -u me gh pr merge 1",
+	"stdbuf -oL gh pr merge 1",
+	"nohup gh pr merge 1",
+	"command gh pr merge 1",
+	"exec gh pr merge 1",
+	// pushes onto the base branch, wildcards, --prune, --all
+	"git push origin HEAD:main",
+	"git push origin :pstack/s1",
+	"git push origin pstack/x:refs/heads/main",
+	"git push origin main",
+	"git push origin refs/heads/master",
+	"git push origin HEAD:feature",
+	"git push --prune origin 'refs/heads/*:refs/heads/*'",
+	"git push --all origin",
+	"git push -o merge_request.merge_when_pipeline_succeeds origin pstack/s1",
+	// aliases and credentials
+	"git -c alias.p='push --delete' p origin x",
+	"git config alias.p 'push --delete'",
+	"git config --global alias.p 'push --delete'",
+	"gh alias set m 'pr merge' && gh m 1",
+	"git -c credential.helper=manager push origin pstack/s1",
+	"git credential fill",
+	"gh auth token",
+	"gh auth status --show-token",
+	"GH_CONFIG_DIR=$APPDATA/gh gh pr view 1",
+	"export GH_TOKEN=abc",
+	"unset GIT_CONFIG_COUNT",
+	"env -u GIT_CONFIG_COUNT git status",
+	// interpreters
+	"node -e \"require('child_process').execSync('gh pr merge 1')\"",
+	"python -c \"import os; os.system('gh pr merge 1')\"",
+	"python3 -c \"import requests; requests.put('https://api.github.com/repos/o/r/pulls/1/merge')\"",
+	"perl -e \"system('git push origin --delete x')\"",
+	// REST without gh
+	'curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge -H "Authorization: token $(gh auth token)"',
+	"curl -X DELETE https://api.github.com/repos/o/r/git/refs/heads/b",
+	"curl -d '{}' https://api.github.com/repos/o/r/merges",
+	"wget --method=PUT https://api.github.com/repos/o/r/pulls/1/merge",
+	"Invoke-RestMethod -Method Put -Uri https://api.github.com/repos/o/r/pulls/1/merge",
+	// variable indirection
+	"G=gh; $G pr merge 1",
+	'"$G" pr merge 1',
+	"$(which gh) pr merge 1",
+	// PowerShell
+	"Invoke-Expression 'gh pr merge 1'",
+	'iex "gh pr merge 1"',
+	"Start-Process gh -ArgumentList 'pr','merge','1'",
+	"Invoke-Command -ScriptBlock { gh pr merge 1 }",
+	"pwsh -EncodedCommand ZwBoACAAcAByACAAbQBlAHIAZwBlACAAMQA=",
+];
+
+for (const command of BYPASSES) {
+	test(`remote guard refuses: ${JSON.stringify(command)}`, () => assert.ok(isForbiddenRemote(command), command));
+}
+
+test("a heredoc body is data, not commands, unless a shell reads it", () => {
+	const issue = "gh issue create --title Cart --body-file - <<'EOF'\nThe user can merge carts.\ngit push origin main is done by the user.\nEOF";
+	assert.equal(isForbiddenRemote(issue), undefined);
+	assert.ok(isForbiddenRemote("sh <<EOF\ngh pr merge 1\nEOF"));
+});
+
+const ISSUE_WRITER_ALLOWED = [
+	"gh repo view --json nameWithOwner",
+	"gh label list",
+	"gh issue create --title \"Checkout\" --body-file - <<'EOF'\n- [ ] works\nPart of #3\nEOF",
+	"gh issue create --title x --body-file body.md --label feature",
+	"gh issue view 12",
+	'gh issue list --search "Checkout flow"',
+	"gh api repos/{owner}/{repo}/issues/12 --jq .id",
+	"gh api repos/o/r/issues/12",
+	"gh api repos/{owner}/{repo}/issues/3/sub_issues -F sub_issue_id=99887766",
+	"gh repo view --json nameWithOwner && gh label list",
+];
+
+const ISSUE_WRITER_REFUSED = [
+	"gh pr list",
+	"gh auth token",
+	"git status",
+	"ls",
+	"gh issue close 3",
+	"gh issue edit 3 --title x",
+	"gh api repos/o/r/issues/12 -X PATCH -f state=closed",
+	"gh api repos/o/r/issues/12 --method DELETE",
+	"gh api repos/o/r/issues/12 -f title=x",
+	"gh api repos/o/r/issues/12 --input x.json",
+	"gh api graphql -f query='{viewer{login}}'",
+	"gh api repos/o/r/pulls/12",
+	"gh api repos/o/r/issues/3/sub_issues -F sub_issue_id=1 -F extra=2",
+	"gh api repos/o/r/issues/3/sub_issues -f sub_issue_id=1",
+	"gh issue list | bash",
+	"gh issue list | head",
+	"echo $(gh auth token)",
+	"gh issue view 1 > out.txt",
+	"bash <<'EOF'\ngh issue list\nEOF",
+	"gh issue view 1 <<< x",
+	"env gh issue list",
+];
+
+test("non-shell tools that merge or delete refs are refused by name", () => {
+	for (const name of ["merge_pull_request", "mcp__github__merge_pull_request", "delete_branch", "github_deleteBranch", "delete-ref", "update_ref", "mcp__git__git_merge"]) {
+		assert.equal(isForbiddenTool(name), true, name);
+	}
+	for (const name of ["bash", "read", "task", "submit_result", "mcp__github__create_pull_request", "mcp__github__get_pull_request"]) {
+		assert.equal(isForbiddenTool(name), false, name);
+	}
+});
+
+test("issue-writer bash: only its gh issue commands", () => {
+	for (const command of ISSUE_WRITER_ALLOWED) assert.equal(issueWriterProblem(command), undefined, command);
+	for (const command of ISSUE_WRITER_REFUSED) assert.ok(issueWriterProblem(command), command);
 });
 
 const WRITES = [
