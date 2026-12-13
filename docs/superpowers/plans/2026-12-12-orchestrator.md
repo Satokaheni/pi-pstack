@@ -465,6 +465,30 @@ Each role body must say:
 
 ---
 
+### Task 16: Rubber duck before decisions (runs before Task 15)
+
+**Files:**
+- Create: `agents/rubber-duck-openai.md`, `agents/rubber-duck-anthropic.md`, `extensions/pstack/duck.ts`, `test/duck.test.ts`
+- Modify: `extensions/pstack/workflow.ts`, `workflow.json`, `extensions/pstack/results.ts`, `extensions/pstack/index.ts` (ask_user), the orchestrator wiring from Task 12, `skills/orchestrate/SKILL.md`, `README.md`, `test/workflow.test.ts`, `test/roles-shipped.test.ts`
+
+**Interfaces:**
+- Consumes: Task 12's role spawning, run registry and `ask_user`; `WorkflowConfig`; `schemaForStage`.
+- Produces:
+  - `WorkflowConfig.rubberDuck: Record<string, string>` mapping orchestrator provider to duck role, default `{ "anthropic": "rubber-duck-openai", "openai": "rubber-duck-anthropic" }` (closed schema still rejects unknown top-level keys; the map itself is open).
+  - Stage key `duck` (not a story stage, never gated by approval, no loop), `DuckResultSchema { verdict: "agree" | "disagree" | "unsure"; concerns: string[]; missedOptions: string[]; alternative?: string }`.
+  - `duckRoleFor(config: WorkflowConfig, orchestratorProvider: string, roles: Map<string, Role>): { role: Role } | { error: string }`: error when no mapping, the role is missing, or the role's provider equals the orchestrator's provider (message names the role, its model and the fix).
+  - `formatSecondOpinion(model: string, duck: DuckResult): string`, e.g. `Second opinion (gpt-6-sol): disagrees. It would pick: <alternative>. Concerns: ...`.
+  - `ask_user` in the main session gains per-question `recommendation: string` (required) and a top-level `duck_run: string`. The call is refused unless `duck_run` names a finished duck run that started after the previous successful `ask_user` in this session and has a result. Each question shown to the user carries its recommendation and the second opinion.
+  - The orchestrator spawns the duck with `task` `role: "rubber-duck"`; the extension resolves it to the mapped role for the session's current provider.
+
+- [ ] **Step 1: Write failing tests**: `duckRoleFor picks the other family` (anthropic → rubber-duck-openai); `same family is refused` (a config mapping anthropic to an anthropic-model role gives an error naming the role and model); `ask_user refused without a duck run`; `ask_user refused with a duck run older than the previous ask`; `ask_user shows recommendation and second opinion` (fake UI captures the text, which contains the recommendation and `Second opinion (gpt-6-sol): disagrees`); `workflow default has rubberDuck map`; `duck roles ship` (both role files parse, readonly, other providers).
+- [ ] **Step 2: Run** `npm test`. Expected: fail.
+- [ ] **Step 3: Implement.** Role bodies: you are a rubber duck for a decision the orchestrator must bring to the user; restate the decision in one line; question each assumption; name missed options and risks; say whether you agree with the recommendation and why; never decide for the user; never edit files; end with `submit_result`. Update the orchestrate skill: every question to the user goes through `ask_user` with a recommendation after a duck run, including the plan approval (options Approve / Change / Re-plan); auto mode skips plan approval only. README: one short paragraph.
+- [ ] **Step 4: Run** `npm test` and tsc. Expected: pass.
+- [ ] **Step 5: Commit** `git commit -m "Rubber duck: cross-family second opinion before every user decision"`
+
+---
+
 ### Task 15: Live run on Haiku
 
 **Files:**
@@ -472,7 +496,7 @@ Each role body must say:
 
 - [ ] **Step 1: Prepare the scratch repo**: a tiny Node HTTP server (`server.js` with `GET /health`), `package.json` with a `start` script and a `test` script, and a `compose.yaml` for podman. Commit and push.
 - [ ] **Step 2: Run** an epic: two stories, story 2 depending on story 1 (story 1 adds `GET /version`, story 2 adds a version header using it). Start with `/orchestrator on` (default) and auto mode off.
-- [ ] **Step 3: Check** and screenshot: the plan report arrives and nothing starts before `/approve`; the epic issue with two sub-issues; story 2's worktree branches from story 1's branch; the runtime proof section in each PR body; PR 2's base is PR 1's branch; the dashboard shows the epic line, waves, rounds, `ORCH`; `lessons-learned.md` gets an entry after a review fail (force one with a brief that tells the code reviewer to treat a missing `/version` content-type header as a blocker); the orchestrator's `edit` attempt is blocked.
+- [ ] **Step 3: Check** and screenshot: the plan report arrives and nothing starts before `/approve`; the epic issue with two sub-issues; story 2's worktree branches from story 1's branch; the runtime proof section in each PR body; PR 2's base is PR 1's branch; the dashboard shows the epic line, waves, rounds, `ORCH`; `lessons-learned.md` gets an entry after a review fail (force one with a brief that tells the code reviewer to treat a missing `/version` content-type header as a blocker); the orchestrator's `edit` attempt is blocked. The plan approval comes through `ask_user` with a recommendation and a second opinion (with `PSTACK_SUBAGENT_MODEL` pinned to Haiku the duck runs on Haiku too; the cross-family check is covered by unit tests).
 - [ ] **Step 4: Clean up**: close the PRs and issues, delete the branches, and stop any podman containers.
 - [ ] **Step 5: Commit** any fixes found, then push the branch.
 

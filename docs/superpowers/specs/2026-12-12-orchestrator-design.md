@@ -159,6 +159,17 @@ When the orchestrator sizes a request as small, it makes one story from the requ
 - `/auto on` and `/auto off` set it for the session. The tab bar shows `AUTO` while it is on. A project can default it in config.
 - Auto mode skips the plan approval and the Curator's confirmation. It skips nothing else. It never merges, and it still stops when a review loop hits its limit.
 
+### Decisions go through a rubber duck (user requirement)
+
+Whenever the orchestrator needs a decision from the user, it brings a recommendation, and before it asks, it talks the decision through with a subagent from the other model family. This covers plan approval, stuck stories, a rejected harness case, and any other question to the user.
+
+- **Rubber Duck role.** It is a read-only worker. The orchestrator sends it the decision, the options, its recommendation and the facts behind it. The Rubber Duck questions the reasoning, names options or risks that were missed, and returns `agree`, `disagree` or `unsure`, with its concerns, missed options and, when it disagrees, the recommendation it would make.
+- **Other family, picked by the extension.** `workflow.json` maps the orchestrator's provider to a duck role: an `anthropic` orchestrator gets `rubber-duck-openai` (openai/gpt-6-sol, medium), and an `openai` orchestrator gets `rubber-duck-anthropic` (anthropic/claude-opus-5, medium). If the configured duck has the same provider as the orchestrator, the spawn fails with a message naming the fix.
+- **Enforced at `ask_user`.** In the main session, `ask_user` requires a `recommendation` for each question and the id of a finished Rubber Duck run that started after the previous question. Without one, the call is refused and tells the orchestrator to run the duck first. The extension appends the duck's verdict to what the user sees, for example "Second opinion (gpt-6-sol): disagrees. It would pick B, because ...", so a dissent is never hidden.
+- **The plan report is a decision.** At `awaiting approval`, the orchestrator runs the duck on the plan and asks through `ask_user` with the options Approve, Change and Re-plan, and its recommendation. `/approve` still works when the user types it directly.
+- **Auto mode** makes no plan decision, so it needs no duck for approval. Anything auto mode still has to ask the user, such as a stuck story it cannot route around, goes through the same rule.
+- Plain-text questions in a reply cannot be enforced. The orchestrator's instructions say to ask only through `ask_user`.
+
 ### Review loops
 
 - A reviewer ends its run by calling `submit_review` (a tool that exists only in reviewer roles) with `verdict` (`pass` or `fail`) and `findings`. Each finding has a title, a severity (`blocker` or `note`), `proven` (true or false), and evidence (the command it ran and the output).
@@ -217,6 +228,8 @@ You write the code for one story...
 | interrogator-a | reviewer | anthropic/claude-sonnet-5 | high |
 | interrogator-b | reviewer | openai/gpt-6-sol | high |
 | runtime-prover | worker | anthropic/claude-sonnet-5 | medium |
+| rubber-duck-openai | worker | openai/gpt-6-sol | medium |
+| rubber-duck-anthropic | worker | anthropic/claude-opus-5 | medium |
 | issue-writer | worker | anthropic/claude-haiku-4-5 | off |
 | curator | worker | anthropic/claude-sonnet-5 | medium |
 
