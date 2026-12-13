@@ -48,14 +48,23 @@ export function parseRole(text: string, source: string): Role | undefined {
 		if (!thinking) throw new RoleError(source, `unknown thinking "${String(data.thinking)}"`);
 	}
 
+	const readonly = data.readonly ?? false;
+	if (typeof readonly !== "boolean") {
+		throw new RoleError(source, `readonly must be true or false, got "${String(data.readonly)}"`);
+	}
+	const skills = data.skills ?? [];
+	if (!Array.isArray(skills)) {
+		throw new RoleError(source, `skills must be a list like [a, b], got "${String(data.skills)}"`);
+	}
+
 	return {
 		name,
 		description: asString(data.description) ?? "",
 		model,
 		thinking,
-		readonly: data.readonly === true,
+		readonly,
 		kind,
-		skills: Array.isArray(data.skills) ? data.skills : [],
+		skills,
 		instructions: body.trim(),
 		source,
 	};

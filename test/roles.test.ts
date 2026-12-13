@@ -66,3 +66,19 @@ test("first dir wins", () => {
 		fs.rmSync(b, { recursive: true, force: true });
 	}
 });
+
+test("rejects non-boolean readonly", () => {
+	const text = CODE_WRITER.replace("readonly: false", "readonly: yes");
+	assert.throws(
+		() => parseRole(text, "bad.md"),
+		(err) => err instanceof RoleError && err.message.includes("bad.md") && err.message.includes("readonly"),
+	);
+});
+
+test("rejects non-list skills", () => {
+	const text = CODE_WRITER.replace("skills: []", "skills: deslop");
+	assert.throws(
+		() => parseRole(text, "bad.md"),
+		(err) => err instanceof RoleError && err.message.includes("bad.md") && err.message.includes("skills"),
+	);
+});
