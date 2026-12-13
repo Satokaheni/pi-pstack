@@ -21,5 +21,15 @@
     "skills": [
       "./skills"
     ]
+  },
+  "scripts": {
+    "test": "node scripts/test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   }
 }
