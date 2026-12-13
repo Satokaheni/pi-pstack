@@ -25,7 +25,7 @@ The script is safe to run again. It installs:
 | Piece | What it does |
 | --- | --- |
 | [Pi](https://pi.dev) | The agent harness. Uses the official installer, which also installs Node.js 22.19+ if it's missing. |
-| pi-pstack (this repo) | 58 pstack skills, the `task` subagent tool, `todo`, `ask_user`, and the Chat / Agents dashboard. |
+| pi-pstack (this repo) | 58 pstack skills plus `orchestrate`, `deslop` and `thermo-nuclear-code-quality-review`, the orchestrator and its default roles, the `task` subagent tool, `todo`, `ask_user`, and the Chat / Agents dashboard. |
 | [pi-tuck](https://www.npmjs.com/package/pi-tuck) 1.18.1 | Compacts long sessions without calling a model. |
 | [pi-codegraph](https://www.npmjs.com/package/@henryqw/pi-codegraph) 0.10.0, with the CodeGraph CLI 1.6.7 | A code graph for each worktree, so agents find code without grepping. It asks before it indexes a repo. |
 | [agentmemory](https://www.npmjs.com/package/@agentmemory/agentmemory) 0.9.35 | Local memory across sessions. Runs on localhost and needs no API key. |
@@ -58,6 +58,55 @@ Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagen
 
 `/dashboard tabs|side|above` changes the layout. `side` is a panel at the top right, and `above` is rows above the input. `PSTACK_DASHBOARD` sets the default layout.
 
+## The orchestrator
+
+By default the main Pi agent is an orchestrator. When you ask for a code change, it sizes the work, plans it with role subagents, splits an epic into stories, orders them in waves, and runs each story through review loops. Each role runs on the model its role file names, so cheap models write the code and a model from another family reviews it. The orchestrator never edits code itself, and nothing in pstack ever merges a pull request. You merge.
+
+The flow:
+
+1. **Size.** Tiny work (a typo, a one-line value) goes straight to Code Writer and Code Reviewer. Small work is one story. An epic gets the full flow.
+2. **Spec.** Spec Planner and Spec Reviewer, up to 3 rounds. Then the Story Splitter returns stories and dependencies, and pstack orders them in waves.
+3. **Approval.** The orchestrator reports the plan and waits for `/approve`.
+4. **Issues.** An epic issue on GitHub, with one sub-issue per story.
+5. **Stories.** Each story runs in its own worktree, and the stories of a wave run in parallel: plan and review, failing tests and review, code and review, runtime proof, deslop, a thermonuclear code quality review, and two interrogators for risky stories. Each loop stops after 3 failing rounds. pstack runs the tests itself after every code change.
+6. **PR.** pstack pushes the branch and opens the PR with `Closes #<story issue>`. A story with one dependency stacks its PR on that story's PR.
+7. **Lessons.** Every failed review adds to `.pi/pstack/lessons-learned.md`, and later authors see those lessons. At the end the Curator proposes edits to role instructions.
+
+| Command | What it does |
+| --- | --- |
+| `/approve` | Approves the reported plan, so the stories start. |
+| `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else. The tab bar shows `AUTO`. |
+| `/orchestrator on\|off` | Orchestrator mode is on by default. Off gives you normal Pi, with `edit` and `write`, for this session. The tab bar shows `ORCH` while it is on. |
+| `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: accept it as it is, grant n more rounds (default 1), or drop it and block the stories that depend on it. |
+| `/story spec retry [n]\|pass` | The same for a stuck spec loop. |
+
+A story that hits its round limit is stuck. pstack opens a draft PR with the work so far, and the orchestrator tells you the open findings and these commands.
+
+**Runtime proof.** Each story's plan picks how to show that it runs: `local` (the project's existing way to run, as it is), `sandbox` (a target listed in `workflow.json`), or `none` with a reason. No agent builds a harness, such as a fake Slack server, unless the plan proves the existing run path and sandboxes cannot exercise the change and the reviewer accepts it. Unplanned harness code fails review.
+
+### Roles and workflow files
+
+Each role is a Markdown file in `agents/`. The frontmatter sets `model` (a full `provider/id`), `thinking`, `readonly`, `kind` and `skills`, and the body holds the instructions. `workflow.json` names the role for each stage and sets the round limits, `maxParallelStories`, the `autoMode` default, the test command, the allowed `sandboxes`, and the `trackIssues`, `interrogateRisky` and `curator` switches.
+
+pstack looks for each role, and for `workflow.json`, in three places. The first one found wins:
+
+1. `<repo>/.pi/pstack/`
+2. `~/.pi/agent/pstack/`
+3. this package
+
+To change a role's model, copy its file, such as `agents/code-writer.md`, to `~/.pi/agent/pstack/agents/code-writer.md` and edit `model:` and `thinking:`. If Pi cannot run that model, the spawn fails with a message naming the role and the model. It never falls back to another model. `PSTACK_SUBAGENT_MODEL` still overrides every role.
+
+| Role | Model | Thinking |
+| --- | --- | --- |
+| spec-planner, impl-planner | anthropic/claude-opus-5 | high |
+| spec-reviewer, impl-reviewer, interrogator-b | openai/gpt-6-sol | high |
+| test-writer, code-writer, issue-writer | anthropic/claude-haiku-4-5 | off |
+| test-reviewer, code-reviewer | openai/gpt-5.4-mini | medium |
+| thermonuclear-reviewer, interrogator-a | anthropic/claude-sonnet-5 | high |
+| story-splitter, runtime-prover, deslopper, curator | anthropic/claude-sonnet-5 | medium |
+
+Epic state and lessons live in `.pi/pstack/` in the main checkout. pstack adds that folder to `.git/info/exclude`, so it stays on your machine.
+
 ## Cheap test runs
 
 `PSTACK_SUBAGENT_MODEL` pins every subagent to one model, whatever the parent asks for. To try the whole flow for a few cents:
@@ -76,3 +125,5 @@ pi --model anthropic/claude-haiku-4-5 --thinking off
 ## Credit and license
 
 pstack is by Lauren Tan ([poteto](https://x.com/poteto)) and is MIT licensed. This port keeps that license (see [LICENSE](LICENSE)). The Pi extension in `extensions/pstack` and the setup scripts are additions made for this port.
+
+`skills/deslop` and `skills/thermo-nuclear-code-quality-review` are copied from Cursor's [cursor-team-kit](https://github.com/cursor/plugins/tree/main/cursor-team-kit) (MIT, Copyright (c) Cursor). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

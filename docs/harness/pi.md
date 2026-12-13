@@ -2,7 +2,7 @@
 
 pstack skills use Cursor names. In Pi, read this file once per session, then map each Cursor name in a skill with the tables below. `<pstack>` means the folder that holds `skills/`, `agents/` and `docs/`. The pstack extension names its absolute path in your system prompt. If a Cursor field has no row, drop it and say so. Never pass a field or value the tool schema rejects.
 
-The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user`, `todo`, and, inside subagents, `report_step`. Pi has no other subagent, question or todo tool.
+The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user`, `todo`, `epic` in the main session, and, inside subagents, `report_step` and, in role subagents, `submit_result`. Pi has no other subagent, question or todo tool.
 
 ## Tools
 
@@ -35,6 +35,8 @@ Each `task` call starts a separate `pi` process with its own context window. It 
 | `resume`, a message to a running agent | Spawn a new `task` and paste the earlier report into its brief. To stop one, use `task_control` with `action: "stop"`. |
 | `file_attachments` | List the paths in the brief. |
 
+While orchestrator mode is on, a `task` without `role` runs read-only. The `role` and `story` fields are in Orchestrator.
+
 ### Progress on the dashboard
 
 The user watches a dashboard. By default it is a Chat / Agents tab bar on the top line of the screen: `alt+a` or `/agents` opens the Agents tab, a full screen with each subagent's step, model, elapsed time, cost, branch and report headline. There the user can open a report (enter), stop a subagent (`s`) or clear finished ones (`c`); `esc` or `alt+a` goes back to Chat. `/dashboard side` shows it instead as a panel at the top right (rows above the input under 110 columns), and `/dashboard above` as rows above the input; `/dashboard` with no argument cycles through them and `PSTACK_DASHBOARD=tabs|side|above` sets the default. A subagent shows **PR ready** once that subagent opens a pull request and finishes; its PR link is a clickable OSC 8 link, and the dashboard polls the PR with `gh pr view` each minute to show **PR closed** or **PR merged** instead. Subagents feed it with `report_step`.
@@ -55,6 +57,26 @@ The user watches a dashboard. By default it is a Chat / Agents tab bar on the to
 When the environment variable `PSTACK_SUBAGENT_MODEL` is set, such as `anthropic/claude-haiku-4-5:off`, every subagent runs on that model whatever `model` says. Use it to cap cost while testing.
 
 Pi thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, clamped to what the model supports.
+
+## Orchestrator
+
+The main session is an orchestrator by default. It never edits code: the extension removes `edit` and `write` and blocks `bash` commands that write files. For any request that changes code, read `<pstack>/skills/orchestrate/SKILL.md` and follow it. Subagents are never in orchestrator mode.
+
+| Tool | Pi |
+| --- | --- |
+| `epic` | Main session only. Actions: `start` with `name` and `size` (`tiny`, `small` or `epic`), refused while another epic is active in the repository; `status`; `flag_risky` with `story` and `risky`. State lives in `<main checkout>/.pi/pstack/epics/<slug>/state.json`, so a restarted session picks it up. |
+| `task` `role` | A role name from `agents/`, such as `code-writer`. The role file sets the model, thinking, read-only flag and instructions. The call rejects `model`, `readonly` and `subagent_type` with it. The extension refuses a spawn that is out of order, over the round limit, or before approval, and a role whose model Pi cannot run fails with the role and the model named. |
+| `task` `story` | The story id for a per-story stage. The subagent runs in that story's worktree. Leave it out for epic-level stages: spec, spec review, split, issues, curator. |
+| `submit_result` | Only in role subagents. The role ends its run by calling it once. Its fields depend on the stage: a review gives `verdict` and `findings`, the Implementation Planner gives its plan and proof method, the Test Writer gives the test command. The result travels back with the subagent's report. |
+
+| Command | Pi |
+| --- | --- |
+| `/approve` | Approves the reported plan. Only the user can approve. |
+| `/auto on\|off` | Auto mode for this session: skips the plan approval and the Curator's confirmation, nothing else. The tab bar shows `AUTO`. |
+| `/orchestrator on\|off` | Orchestrator mode for this session. Off restores `edit`, `write` and writing `bash`. The tab bar shows `ORCH` while it is on. |
+| `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: continue as if the loop passed, grant n more rounds (default 1), or drop it and block its dependents. `/story spec retry [n]\|pass` does the same for the spec loop. |
+
+Roles and `workflow.json` are looked up in `<repo>/.pi/pstack/`, then `~/.pi/agent/pstack/`, then `<pstack>`. The first found wins.
 
 ## setup-pstack
 

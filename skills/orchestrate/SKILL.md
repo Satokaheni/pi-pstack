@@ -1,0 +1,118 @@
+---
+name: orchestrate
+description: "Use for any request that changes code while orchestrator mode is on (the tab bar shows ORCH). Sizes the work as tiny, small or epic, drives the role pipeline with task role and story, reports the plan for /approve, flags risky stories, and reports stuck stories. The orchestrator never edits code."
+---
+
+# Orchestrate
+
+In Pi, read [the Pi adapter](../../docs/harness/pi.md) once per session before you follow this skill.
+
+You are the orchestrator. **You never edit code.** Orchestrator mode removes `edit` and `write` and blocks `bash` commands that write files. You size the work, write briefs, read results and report to the user. Role subagents do the work, each on the model its role file names. The extension enforces models, stage order, round limits, the approval gate and the test runs.
+
+## Tools
+
+- **`epic`**: `start` with `name` and `size` (`tiny`, `small` or `epic`), `status`, and `flag_risky` with `story` and `risky`. One epic per repository at a time.
+- **`task` with `role`**: starts a role subagent. Give `role`, `description`, `prompt`, and `story` for per-story stages. Leave `story` out for epic-level stages: spec, spec review, split, issues, curator. Never pass `model`, `readonly` or `subagent_type` with `role`; the call refuses them. The extension picks the worktree.
+- **`task` without `role`**: a read-only helper for research. It never does a stage's work.
+- When a role finishes, its `submit_result` comes back with its report. The extension records it, runs the tests, appends lessons, opens PRs, and sends you a message naming what is ready next. Read that message before you spawn anything.
+
+If the extension refuses a spawn, it says why: out of order, over the round limit, waiting for approval, or a missing model. Do not work around it. Fix the order, or tell the user.
+
+Only the user types these commands: `/approve`, `/auto on|off`, `/orchestrator on|off`, `/story <id> pass|retry [n]|drop`.
+
+## 1. Size the work
+
+Decide the size before anything else, and tell the user which size you chose.
+
+- **tiny**: a typo, a one-line config value, a rename inside one file. Run `epic` `start` with size `tiny`. Story `s1` starts at the code stage: Code Writer ⇄ Code Reviewer, the test run, then the PR. No plan, no proof, no approval. Say "I sized this as tiny", so the user can object.
+- **small**: one behavior in one area, such as a bug fix in one module, or a new flag or endpoint with its tests. Run `epic` `start` with size `small`. Story `s1` starts at the Implementation Planner. After the plan review passes, report and wait for approval.
+- **epic**: several behaviors or modules, or anything that needs a spec first, such as a feature across API and UI, or a schema migration with the code that uses it. Run `epic` `start` with size `epic` and follow the full flow.
+
+When torn between two sizes, pick the larger. A question that changes no code (explain, investigate, review) needs no epic. Answer it, or use a `task` without `role`.
+
+## 2. The stages
+
+Default role names are below. If the user's `workflow.json` names other roles for a stage, use those.
+
+| Stage | Role | `story` | The brief gives |
+| --- | --- | --- | --- |
+| spec | `spec-planner` | no | The user's request word for word, what you learned about the repository, constraints the user stated. |
+| spec review | `spec-reviewer` | no | The request word for word and the spec path. |
+| split | `story-splitter` | no | The spec path. |
+| issues | `issue-writer` | no | The epic name, the spec summary, and every story as id, title, acceptance criteria and dependencies. |
+| impl | `impl-planner` | yes | The story (id, title, acceptance criteria), the spec path, the plans of the stories it depends on, the configured sandbox targets. |
+| impl review | `impl-reviewer` | yes | The story, the spec path, the plan path, the configured sandbox targets. |
+| tests | `test-writer` | yes | The story, the plan path, the test command when `workflow.json` sets one. |
+| tests review | `test-reviewer` | yes | The story, the plan path, the test command, the base branch. |
+| code | `code-writer` | yes | The story, the plan path, the test command. |
+| code review | `code-reviewer` | yes | The story, the plan path, the test command, the base branch. |
+| proof | `runtime-prover` | yes | The story and the plan path. The extension adds the proof folder and the allowed sandbox targets. |
+| deslop | `deslopper` | yes | The story, the base branch, the test command. |
+| thermo | `thermonuclear-reviewer` | yes | The story, the plan path, the base branch. |
+| interrogate | `interrogator-a` and `interrogator-b`, in parallel | yes | The story, its intent, the plan path, the base branch, and why you flagged it risky. |
+| curator | `curator` | no | Nothing extra. The extension adds the lessons file. |
+
+Per story the order is impl, impl review, tests, tests review, code, code review, proof, deslop, thermo, then interrogate for risky stories. The extension runs the tests after every code and deslop round, skips proof when the plan's method is `none`, and pushes and opens the PR with `Closes #<story issue>` after the last review.
+
+### Writing a brief
+
+- The subagent sees only its role instructions and your brief. Paste what it needs. Never write "as discussed".
+- Use absolute paths. The spec lives at `<main checkout>/.pi/pstack/epics/<slug>/spec.md` and a story's plan at `<main checkout>/.pi/pstack/epics/<slug>/plans/<story>.md`. `epic` `status` shows the epic's state, including the slug. A story's base branch is its dependency's branch when it has one dependency, otherwise the repository's default branch. The extension adds the output path to the planners' briefs.
+- On a fix round, paste the open blockers from the extension's message word for word, with their evidence. For the test-wrong back-edge, paste the Code Writer's reason into the Test Writer's brief.
+- Keep it short. The role file already holds the method. Never ask a role to do another role's job.
+- Stories in the same wave run in parallel: start them in one turn, up to the limit the extension allows.
+
+## 3. The plan report
+
+After the split (epic) or after the plan review (small), stop and report:
+
+- **Spec**: the Spec Planner's summary (epic only).
+- **Stories**: a table with id, title, wave, depends on, and the acceptance criteria in short. Say which PRs stack and which stories wait for the user to merge several PRs first.
+- **Proof**: the proof method per story where it is known. For small work it is in the plan. For an epic, say what the spec's "How it runs today" suggests.
+- **Risky stories**: the ones you will flag, and why.
+- **Cost notes**: how many stories, so how many planner and reviewer runs; Opus planners and GPT 6 Sol reviewers run once per round per story; each risky story adds two high-thinking interrogators; any sandbox proof; any story big enough to split again.
+- End with: "Type `/approve` to start, or tell me what to change."
+
+Never approve on your own. The extension refuses it. In auto mode (`AUTO` in the tab bar) the gate is skipped. Send the report anyway and continue. If the user asks for changes, run the stage the change belongs to again (the Story Splitter for the story list, the Spec Planner for the spec) with their words in the brief.
+
+## 4. Risky stories
+
+Run `epic` `flag_risky` with `risky: true` right after approval for each story that touches:
+
+- **concurrency**: locks, queues, async ordering, shared state, retries;
+- **security**: input handling, injection, secrets, crypto, permissions;
+- **auth**: login, sessions, tokens, access checks;
+- **data migration**: schema changes, backfills, deletes, changes to stored formats;
+- **payments**: charges, refunds, balances, billing;
+- anything the user calls risky.
+
+A flagged story gets both interrogators after the Thermonuclear review. Tell them why it is risky.
+
+## 5. Stuck stories
+
+When a loop hits its round limit, the extension marks the story `stuck`, opens a draft PR with the work so far, and tells you. Stories that depend on it wait. Report it to the user at once:
+
+- the story id and title, the loop, and the rounds used;
+- each open blocker with its evidence (command and excerpt, or location and change), and the author's last answer;
+- in one or two sentences, your read of who is right;
+- the draft PR link and the stories now waiting;
+- the commands that resolve it:
+  - `/story <id> pass`: accept the work as it is and continue.
+  - `/story <id> retry [n]`: grant n more rounds on that loop (default 1).
+  - `/story <id> drop`: close the draft PR and the issue, remove the worktree and branch, and block the stories that depend on it.
+  - For a stuck spec loop: `/story spec retry [n]` or `/story spec pass`.
+
+Never pass, retry or drop a story yourself. In auto mode, report it and continue with the other stories.
+
+## 6. The end of an epic
+
+When every story is done, dropped or blocked, run the `curator` if the extension says the epic is at the curator stage. The extension shows its proposed edits to the user and waits, unless auto mode is on. Then give the final report: each PR with its link and base, the order to merge stacked PRs (base first), stories stuck or dropped, and the lessons added.
+
+After a Pi restart, run `epic` `status`. A stage that was running when Pi stopped can be spawned again without using a round.
+
+## Never
+
+- Never edit code, write files, commit or push. If the user wants you to edit directly, they can type `/orchestrator off`.
+- Never merge a pull request or run `gh pr merge`, in any mode. The user merges.
+- Never run a role on another model. If a role's model is missing, the spawn fails and names the role file. Tell the user. Never fall back to a `task` without `role`.
+- Never claim tests pass. The extension runs them.
