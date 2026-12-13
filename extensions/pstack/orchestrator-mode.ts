@@ -6,6 +6,10 @@ const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const PACKAGE_WRITES = new Set(["install", "add", "remove", "i", "uninstall"]);
 const SCRIPT_RUNNERS = new Set(["python", "python3", "py", "node"]);
 const WRAPPERS = new Set(["sudo", "env", "command", "nohup", "time", "exec"]);
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"]);
+const SHELL_BODY_FLAGS = new Set(["-c", "-command", "/c", "/k"]);
+const XARGS_VALUE_OPTIONS = new Set(["-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"]);
+const FIND_EXEC = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 const NON_FILE_TARGETS = new Set(["/dev/null", "NUL", "nul", "&1", "&2"]);
 
 interface Segment {
@@ -113,6 +117,36 @@ function parseSegment(text: string): Segment {
 	return { words, redirectsToFile };
 }
 
+/** Bodies of $(...) and backtick substitutions (live in double quotes, literal in single quotes). */
+function substitutions(command: string): string[] {
+	const found: string[] = [];
+	let quote: string | null = null;
+	for (let i = 0; i < command.length; i++) {
+		const c = command[i];
+		if (c === "\\") i++;
+		else if (quote === "'") {
+			if (c === "'") quote = null;
+		} else if (c === "'" && !quote) quote = c;
+		else if (c === '"') quote = quote ? null : c;
+		else if (c === "$" && command[i + 1] === "(") {
+			let depth = 1;
+			let j = i + 2;
+			for (; j < command.length && depth > 0; j++) {
+				if (command[j] === "(") depth++;
+				else if (command[j] === ")") depth--;
+			}
+			found.push(command.slice(i + 2, depth === 0 ? j - 1 : j));
+			i = j - 1;
+		} else if (c === "`") {
+			const end = command.indexOf("`", i + 1);
+			found.push(command.slice(i + 1, end < 0 ? command.length : end));
+			if (end < 0) break;
+			i = end;
+		}
+	}
+	return found;
+}
+
 function baseName(word: string): string {
 	const name = word.split(/[\\/]/).pop() ?? word;
 	return name.replace(/\.exe$/i, "").toLowerCase();
@@ -135,7 +169,26 @@ function segmentWrites(segment: Segment): boolean {
 	const cmd = baseName(words[0]);
 	const args = words.slice(1);
 
-	if (SIMPLE_WRITERS.has(cmd)) return true;
+	if (SIMPLE_WRITERS.has(cmd) || cmd === "eval") return true;
+	if (SHELLS.has(cmd)) {
+		const flag = args.findIndex((a) => SHELL_BODY_FLAGS.has(a.toLowerCase()));
+		return flag >= 0 && isWriteCommand(args.slice(flag + 1).join(" "));
+	}
+	if (cmd === "xargs") {
+		let i = 0;
+		while (i < args.length && args[i].startsWith("-")) i += XARGS_VALUE_OPTIONS.has(args[i]) ? 2 : 1;
+		return segmentWrites({ words: args.slice(i), redirectsToFile: false });
+	}
+	if (cmd === "find") {
+		if (args.includes("-delete")) return true;
+		for (let i = 0; i < args.length; i++) {
+			if (!FIND_EXEC.has(args[i])) continue;
+			let end = i + 1;
+			while (end < args.length && args[end] !== ";" && args[end] !== "+") end++;
+			if (segmentWrites({ words: args.slice(i + 1, end), redirectsToFile: false })) return true;
+		}
+		return false;
+	}
 	if (cmd === "sed") return args.some((a) => a === "--in-place" || a.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(a));
 	if (cmd === "git") {
 		const sub = firstPositional(args, ["-C", "-c"]);
@@ -156,5 +209,7 @@ function segmentWrites(segment: Segment): boolean {
 
 /** True when the shell command may change files. Errs toward true when unsure. */
 export function isWriteCommand(command: string): boolean {
-	return splitSegments(command).some((text) => segmentWrites(parseSegment(text)));
+	return (
+		splitSegments(command).some((text) => segmentWrites(parseSegment(text))) || substitutions(command).some(isWriteCommand)
+	);
 }

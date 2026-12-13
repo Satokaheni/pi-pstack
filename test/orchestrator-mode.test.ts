@@ -43,6 +43,23 @@ const WRITES = [
 	"echo \"a\" > 'b c.txt'",
 	"rg \"a>b\" && rm f",
 	"echo 'a && b' ; rm f",
+	// nested shells, substitutions, eval, xargs, find
+	'bash -c "rm x"',
+	"sh -c 'echo a > f'",
+	'zsh -c "ls && touch f"',
+	'pwsh -Command "rm x"',
+	'powershell -c "rm x"',
+	"cmd /c rm x",
+	"echo $(rm x)",
+	'echo "a $(touch f) b"',
+	"echo `rm x`",
+	"echo $(echo $(rm x))",
+	"eval ls",
+	"xargs rm",
+	"ls | xargs -n1 rm",
+	"find . -delete",
+	"find . -name x -exec rm {} \;",
+	"find . -exec mv {} d +",
 ];
 
 const READS = [
@@ -72,6 +89,15 @@ const READS = [
 	"sudo ls",
 	"/bin/ls -la",
 	"cat a | grep b && ls",
+	'bash -c "ls -la"',
+	"cmd /c dir",
+	"echo $(date)",
+	"echo '$(rm x)'",
+	"echo `date`",
+	"xargs grep x",
+	"ls | xargs -n1 cat",
+	"find . -name x",
+	"find . -name x -exec grep y {} \;",
 ];
 
 for (const cmd of WRITES) {
