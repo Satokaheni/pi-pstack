@@ -1,0 +1,39 @@
+{
+	"roles": {
+		"spec": "spec-planner",
+		"spec-review": "spec-reviewer",
+		"split": "story-splitter",
+		"issues": "issue-writer",
+		"impl": "impl-planner",
+		"impl-review": "impl-reviewer",
+		"tests": "test-writer",
+		"tests-review": "test-reviewer",
+		"code": "code-writer",
+		"code-review": "code-reviewer",
+		"proof": "runtime-prover",
+		"deslop": "deslopper",
+		"thermo": "thermonuclear-reviewer",
+		"interrogate": [
+			"interrogator-a",
+			"interrogator-b"
+		],
+		"curator": "curator"
+	},
+	"maxRounds": {
+		"spec": 3,
+		"impl": 3,
+		"tests": 3,
+		"code": 3,
+		"proof": 3,
+		"thermo": 3,
+		"interrogate": 2
+	},
+	"maxParallelStories": 3,
+	"autoMode": false,
+	"testCommand": "detect",
+	"sandboxes": {},
+	"trackIssues": true,
+	"interrogateRisky": true,
+	"curator": true,
+	"lessonsPerBrief": 10
+}
