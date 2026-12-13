@@ -8,7 +8,49 @@ export function toolBlocked(toolName: string, command: string | undefined, allow
 }
 
 const SIMPLE_WRITERS = new Set(["tee", "rm", "rmdir", "mv", "cp", "mkdir", "touch", "chmod", "chown", "ln", "npx", "bunx"]);
-const GIT_WRITES = new Set(["add", "commit", "checkout", "switch", "reset", "restore", "apply", "stash", "merge", "rebase", "push", "cherry-pick", "am", "rm", "clean", "pull", "mv", "revert", "worktree"]);
+const GIT_WRITES = new Set([
+	"add", "commit", "checkout", "switch", "reset", "restore", "apply", "stash", "merge", "rebase", "push", "cherry-pick", "am", "rm", "clean", "pull", "mv", "revert",
+	"worktree", "update-ref", "symbolic-ref",
+]);
+/** git branch and tag: these options change refs. Without one, a name (and no listing option) creates a ref. */
+const REF_WRITE_OPTIONS = /^(-[dDmMcCfu]+|--(delete|move|copy|force|set-upstream-to|unset-upstream|edit-description|annotate|sign|local-user|message|file|create-reflog)(=.*)?|-[asmF]|-[mF].+)$/;
+const REF_LIST_OPTIONS = /^(-[lravn]+|-vv|--(list|all|remotes|verbose|show-current|contains|no-contains|merged|no-merged|points-at|sort|format|column|no-column|color|no-color|verify|ignore-case|abbrev)(=.*)?)$/;
+const REF_LIST_VALUE_OPTIONS = new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format", "-n"]);
+/** git config options and subcommands that change config, and those that read it. */
+const CONFIG_WRITES = /^(--(add|unset|unset-all|replace-all|rename-section|remove-section|edit)|-e|set|unset|rename-section|remove-section|edit)$/;
+const CONFIG_READS = /^(--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list)|-l|get|list)$/;
+const CONFIG_VALUE_OPTIONS = new Set(["-f", "--file", "--blob", "--type", "--default", "--comment"]);
+/** An interpreter one-liner that may change files. */
+const SCRIPT_WRITES =
+	/write|append|copy|unlink|rename|mkdir|makedirs|rmdir|\brm(Sync)?\b|remove|truncate|symlink|chmod|chown|shutil|\bopen\([^)]*,\s*(mode\s*=\s*)?['"][^'"]*[wax+]/i;
+
+/** True when `git branch` or `git tag` with these args changes refs. */
+function refWrites(args: string[]): boolean {
+	let listing = false;
+	let named = false;
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (REF_LIST_OPTIONS.test(a)) {
+			listing = true;
+			if (REF_LIST_VALUE_OPTIONS.has(a)) i++;
+		} else if (REF_WRITE_OPTIONS.test(a)) return true;
+		else if (!a.startsWith("-")) named = true;
+	}
+	return named && !listing;
+}
+
+/** True when `git config` with these args changes config: a write option, or a name and a value with no read option. */
+function configWrites(args: string[]): boolean {
+	const positional: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (CONFIG_WRITES.test(a) && (a.startsWith("-") || positional.length === 0)) return true;
+		if (CONFIG_READS.test(a) && (a.startsWith("-") || positional.length === 0)) return false;
+		if (CONFIG_VALUE_OPTIONS.has(a)) i++;
+		else if (!a.startsWith("-")) positional.push(a);
+	}
+	return positional.length >= 2;
+}
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 const PACKAGE_WRITES = new Set(["install", "add", "remove", "i", "uninstall", "ci", "update", "exec"]);
 const SCRIPT_RUNNERS = new Set(["python", "python3", "py", "node"]);
@@ -264,8 +306,15 @@ function segmentWrites(segment: Segment): boolean {
 	}
 	if (cmd === "sed") return args.some((a) => a === "--in-place" || a.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(a));
 	if (cmd === "git") {
-		const sub = firstPositional(args, ["-C", "-c"]);
-		return sub !== undefined && GIT_WRITES.has(sub);
+		let at = 0;
+		while (at < args.length && args[at].startsWith("-")) at += args[at] === "-C" || args[at] === "-c" ? 2 : 1;
+		const sub = args[at];
+		if (sub === undefined) return false;
+		const rest = args.slice(at + 1);
+		if (sub === "branch" || sub === "tag") return refWrites(rest);
+		if (sub === "config") return configWrites(rest);
+		if (sub === "notes") return !["list", "show", undefined].includes(rest.find((a) => !a.startsWith("-")));
+		return GIT_WRITES.has(sub);
 	}
 	if (PACKAGE_MANAGERS.has(cmd)) {
 		const sub = firstPositional(args);
@@ -275,7 +324,7 @@ function segmentWrites(segment: Segment): boolean {
 	if (SCRIPT_RUNNERS.has(cmd)) {
 		if (args[0] === "-m" && args[1] === "pip") return args[2] === "install";
 		const flag = args.findIndex((a) => a === "-c" || a === "-e" || a === "--eval" || a === "-p");
-		return flag >= 0 && /write/i.test(args.slice(flag + 1).join(" "));
+		return flag >= 0 && SCRIPT_WRITES.test(args.slice(flag + 1).join(" "));
 	}
 	return false;
 }

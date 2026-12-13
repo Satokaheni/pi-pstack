@@ -292,6 +292,27 @@ const WRITES = [
 	"npm update",
 	"npm exec foo",
 	"echo x > /dev/stdoutfile",
+	// M10
+	"git branch -D old",
+	"git branch new-branch",
+	"git branch -m a b",
+	"git tag v1",
+	"git tag -d v1",
+	"git config user.name x",
+	"git config --global core.editor vim",
+	"git update-ref refs/heads/x HEAD",
+	"git symbolic-ref HEAD refs/heads/x",
+	"git notes add -m x",
+	"node -e \"require('fs').appendFileSync('a','x')\"",
+	"node -e \"fs.copyFileSync('a','b')\"",
+	"node -e \"fs.unlinkSync('a')\"",
+	"node -e \"fs.renameSync('a','b')\"",
+	"node -e \"fs.mkdirSync('d')\"",
+	"node -e \"fs.rmSync('d')\"",
+	"python -c \"import shutil; shutil.copy('a','b')\"",
+	"python -c \"import os; os.remove('a')\"",
+	"python -c \"open('a','a')\"",
+	"python3 -c \"import pathlib; pathlib.Path('a').unlink()\"",
 ];
 
 const READS = [
@@ -341,6 +362,20 @@ const READS = [
 	"{ ls; }",
 	"! grep x f",
 	"ls & ls",
+	// M10
+	"git branch",
+	"git branch -a",
+	"git branch --list 'p*'",
+	"git branch -vv",
+	"git branch --show-current",
+	"git tag",
+	"git tag -l",
+	"git tag --list 'v*'",
+	"git config --get user.name",
+	"git config user.name",
+	"git config --list",
+	"git config -l",
+	"python -c \"print(open('a').read())\"",
 ];
 
 for (const cmd of WRITES) {
