@@ -92,8 +92,14 @@ test("workflowBrief lists the steps in order", () => {
 	const ids = lines.map((line) => line.split(" — ")[0]).filter((id) => [...SMALL.project, ...SMALL.story].some((step) => step.id === id));
 	assert.deepEqual(ids, ["approval", "plan", "code", "lint", "review", "proof", "pr"]);
 	assert.ok(lines.includes("plan — plan — planner — sizes: small, epic"), text);
-	const interrogate = workflowBrief(DEFAULT_STEPS).split("\n").find((line) => line.startsWith("interrogate "));
-	assert.equal(interrogate, "interrogate — review — interrogator-a and interrogator-b — on fail: code — sizes: small, epic — risky stories only");
+	assert.ok(lines.includes("code — write — coder — tested"), text);
+	const defaults = workflowBrief(DEFAULT_STEPS).split("\n");
+	const line = (id: string) => defaults.find((l) => l.startsWith(`${id} `));
+	assert.equal(line("interrogate"), "interrogate — review — interrogator-a and interrogator-b — on fail: code — sizes: small, epic — risky stories only");
+	assert.equal(line("tests"), "tests — write — test-writer — sizes: small, epic — purpose: tests");
+	assert.equal(line("code"), "code — write — code-writer — tested — sends back to: tests-review");
+	assert.equal(line("deslop"), "deslop — write — deslopper — on fail: code — sizes: small, epic — purpose: cleanup — tested");
+	assert.match(text, /For epic work, no story step runs before the plan is approved\. For small work, only the plan step and the reviews right after it run before approval\./);
 	assert.match(text, /merge/i);
 	assert.match(text, /rubber duck/);
 });

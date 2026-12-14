@@ -36,7 +36,7 @@ One duck run backs one `ask_user` call. The next question needs a new duck. Neve
 
 Decide the size before anything else, and tell the user which size you chose.
 
-- **tiny**: a typo, a one-line config value, a rename inside one file. Run `epic` `start` with size `tiny`. Story `s1` runs only the workflow's steps that apply to `tiny`: no plan, no proof, no approval. When no tests writer runs, the extension finds the test command itself (see The test command below). Say "I sized this as tiny", so the user can object.
+- **tiny**: a typo, a one-line config value, a rename inside one file. Run `epic` `start` with size `tiny`. Story `s1` runs only the steps that apply to `tiny` in the workflow. When no tests writer runs, the extension finds the test command itself (see The test command below). Say "I sized this as tiny", so the user can object.
 - **small**: one behavior in one area, such as a bug fix in one module, or a new flag or endpoint with its tests. Run `epic` `start` with size `small`. Story `s1` starts at the workflow's plan step. After the plan's reviews pass, report and wait for approval.
 - **epic**: several behaviors or modules, or anything that needs a spec first, such as a feature across API and UI, or a schema migration with the code that uses it. Run `epic` `start` with size `epic` and follow all of the workflow's steps.
 
@@ -78,7 +78,7 @@ If the extension reports "no test command", the story stops at its test run. Tel
 
 ## 3. The plan report
 
-After the split (epic) or after the plan review (small), stop and report:
+Once the epic reaches the workflow's approval step, stop and report:
 
 - **Spec**: the spec agent's summary (epic only).
 - **Stories**: a table with id, title, wave, depends on, and the acceptance criteria in short. Say which PRs stack and which stories wait for the user to merge several PRs first.

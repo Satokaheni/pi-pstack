@@ -127,12 +127,16 @@ function stepLine(step: WorkflowStep): string {
 	if (step.sizes !== undefined) parts.push(`sizes: ${step.sizes.join(", ")}`);
 	if (step.when === "risky") parts.push("risky stories only");
 	if (step.command !== undefined) parts.push(`runs: ${step.command}`);
+	if (step.purpose !== undefined && step.purpose !== "code") parts.push(`purpose: ${step.purpose}`);
+	if (step.tested === true) parts.push("tested");
+	if (step.sendBackTo !== undefined) parts.push(`sends back to: ${step.sendBackTo}`);
 	return parts.join(" — ");
 }
 
 const SAFETY_RULES =
 	"Safety rules, enforced in code whatever the file says: no step merges a PR; the user merges. " +
-	"For small and epic work, nothing past planning runs before the plan is approved, and a story runs a plan step and then a proof step before its PR. " +
+	"For epic work, no story step runs before the plan is approved. For small work, only the plan step and the reviews right after it run before approval. " +
+	"For small and epic work, a story runs a plan step and then a proof step before its PR. " +
 	"Cleanup runs only after the proof. " +
 	"No harness gets built unless the accepted plan makes the case for it. " +
 	"Only issues steps get the user's GitHub credentials. " +
@@ -145,7 +149,7 @@ export function workflowBrief(steps: Steps): string {
 	return [
 		"## This repository's workflow",
 		"",
-		`These are the steps from workflow.json, in order. The extension refuses a step out of order. Follow them. Never add, skip or reorder a step. A step with sizes runs only for those sizes. Each line reads: id — kind — agents ("the extension" when it runs the step itself) — then any of on fail, sizes, risky stories only, and the command a check runs.`,
+		`These are the workflow's steps, in order. The extension refuses a step out of order. Follow them. Never add, skip or reorder a step. A step with sizes runs only for those sizes. Each line reads: id — kind — agents ("the extension" when it runs the step itself) — then any of on fail, sizes, risky stories only, the command a check runs, a write step's purpose when it is not code, tested when the extension runs the tests after it, and the review a code writer sends a wrong test back to.`,
 		"",
 		"Project steps, once per epic:",
 		...list(steps.project),

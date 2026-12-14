@@ -599,3 +599,27 @@ test("a broken workflow is reported in the prompt", async () => {
 	assert.match(section, /Fix workflow\.json before starting an epic\./);
 	assert.doesNotMatch(section, /This repository's workflow/);
 });
+
+test("an active epic's prompt lists the steps it started with, not the file's", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true }, { steps: SMALL });
+	writeWorkflow(ONE_REVIEWER);
+	const { start, emit, ctx } = setup();
+	await start();
+	const section = await pstackSection(emit, ctx);
+	assert.match(section, /lint — check — the extension — on fail: code — runs: npm run lint/);
+	assert.doesNotMatch(section, /plan-review/);
+	assert.match(section, /the active epic started with/);
+	assert.doesNotMatch(section, /does not load/);
+});
+
+test("a broken workflow during an epic still lists the epic's steps and speaks of future epics", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true }, { steps: SMALL });
+	const { start, emit, ctx } = setup();
+	await start();
+	writeWorkflow({ story: DEFAULT_STEPS.story.filter((s) => s.kind !== "pr") });
+	const section = await pstackSection(emit, ctx);
+	assert.match(section, /lint — check — the extension — on fail: code — runs: npm run lint/);
+	assert.match(section, /exactly one pr step/);
+	assert.match(section, /Fix workflow\.json before starting another epic\./);
+	assert.doesNotMatch(section, /before starting an epic/);
+});

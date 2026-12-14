@@ -115,13 +115,25 @@ function replanDescription(home: string): string {
 	return `Send a plan awaiting approval back to a spec or split step: /replan ${targets.join(" | ") || "<step id>"}`;
 }
 
-/** The orchestrator's view of the workflow in the session's repository, or why it does not load. */
-function workflowSection(cwd: string, home: string): string {
+/**
+ * The orchestrator's view of the workflow. An active epic runs on the copy it started with, so its steps are shown;
+ * otherwise the repository's workflow.json. A file that does not load is reported either way.
+ */
+function workflowSection(cwd: string, home: string, epicSteps: Steps | undefined): string {
+	let steps: Steps | undefined;
+	let error: string | undefined;
 	try {
-		return workflowBrief(loadWorkflow(configDirs(mainCheckoutRoot(cwd), home, PKG_DIR)).steps);
-	} catch (error) {
-		return [`The workflow does not load: ${error instanceof Error ? error.message : String(error)}`, "Fix workflow.json before starting an epic."].join("\n");
+		steps = loadWorkflow(configDirs(mainCheckoutRoot(cwd), home, PKG_DIR)).steps;
+	} catch (caught) {
+		error = caught instanceof Error ? caught.message : String(caught);
 	}
+	if (epicSteps) {
+		const lines = [workflowBrief(epicSteps), "", "These are the steps the active epic started with. Edits to workflow.json apply to the next epic."];
+		if (error) lines.push(`workflow.json does not load: ${error}`, "Fix workflow.json before starting another epic.");
+		return lines.join("\n");
+	}
+	if (steps) return workflowBrief(steps);
+	return [`The workflow does not load: ${error}`, "Fix workflow.json before starting an epic."].join("\n");
 }
 
 /**
@@ -387,7 +399,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		if (helperTools) lines.push("", HELPER_REASON);
 		if (core) lines.push(...core.orchestrator.promptLines());
-		if (core?.orchestrator.mode) lines.push("", workflowSection(ctx.cwd, deps.home));
+		if (core?.orchestrator.mode) {
+			const epic = core.orchestrator.snapshot()?.state;
+			lines.push("", workflowSection(ctx.cwd, deps.home, epic && epic.phase !== "done" ? epic.steps : undefined));
+		}
 		event.systemPromptOptions.sections.pstack = lines.join("\n");
 	});
 
