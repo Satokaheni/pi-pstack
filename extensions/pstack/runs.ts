@@ -44,6 +44,7 @@ const STRINGS = ["id", "label", "agent", "cwd", "sessionFile"] as const;
 const OPTIONAL_STRINGS = ["model", "thinking", "worktree", "branch", "epic", "story", "stage", "origin", "lastTool"] as const;
 const BOOLEANS = ["readonly", "readonlyHelper", "background"] as const;
 const NUMBERS = ["startedAt", "lastActivity"] as const;
+const SAFE_ID = /^[A-Za-z0-9._-]+$/;
 
 const runsFile = (mainRoot: string): string => path.join(mainRoot, ".pi", "pstack", "runs.json");
 
@@ -58,9 +59,24 @@ function directlyInside(dir: string, file: string): boolean {
 	return rel !== "" && rel !== ".." && !rel.includes(path.sep) && !rel.includes("/");
 }
 
-function sessionFileAllowed(mainRoot: string, file: string): boolean {
-	if (path.posix.dirname(path.posix.normalize(file)) === SANDBOX_SESSIONS_DIR) return true;
-	return directlyInside(path.join(mainRoot, SESSIONS_DIR), file);
+/** A run id is a plain token, so `<id>.jsonl` can only name a file, never a path. */
+function safeId(id: string): boolean {
+	return SAFE_ID.test(id) && id !== "." && !id.includes("..");
+}
+
+/**
+ * The session file must be `<id>.jsonl` directly inside the sandbox sessions folder, or directly
+ * inside the host sessions folder given as an absolute path.
+ */
+function sessionFileAllowed(mainRoot: string, id: string, file: string): boolean {
+	const name = `${id}.jsonl`;
+	const sandbox = path.posix.normalize(file);
+	if (path.posix.dirname(sandbox) === SANDBOX_SESSIONS_DIR) return path.posix.basename(sandbox) === name;
+	return (
+		path.isAbsolute(file) &&
+		path.basename(path.resolve(file)) === name &&
+		directlyInside(path.join(mainRoot, SESSIONS_DIR), file)
+	);
 }
 
 function isRecord(e: Record<string, unknown>, mainRoot: string, knownAgents: Set<string>): boolean {
@@ -78,14 +94,15 @@ function isRecord(e: Record<string, unknown>, mainRoot: string, knownAgents: Set
 		STATES.has(e.state as string) &&
 		KINDS.has(e.kind as string) &&
 		knownAgents.has(e.agent as string) &&
-		sessionFileAllowed(mainRoot, e.sessionFile as string)
+		safeId(e.id as string) &&
+		sessionFileAllowed(mainRoot, e.id as string, e.sessionFile as string)
 	);
 }
 
 /**
  * Reads runs.json as untrusted data: an agent in the user's checkout could have edited it.
- * An entry with a wrong field, an unknown agent, state or kind, or a session file outside the
- * sessions folders is left out and named in `dropped` (its id, or `#<index>` when it has none).
+ * An entry with a wrong field, an unknown agent, state or kind, an id that is not a plain token,
+ * or a session file other than `<id>.jsonl` directly inside a sessions folder is left out and named in `dropped` (its id, or `#<index>` when it has none).
  * A file that is not a JSON array gives no runs and `dropped: ["runs.json"]`. Never writes.
  */
 export function loadRuns(mainRoot: string, knownAgents: Set<string>): { runs: RunRecord[]; dropped: string[] } {

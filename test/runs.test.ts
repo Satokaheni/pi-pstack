@@ -84,18 +84,39 @@ test("loadRuns drops a record whose session file is outside the sessions folders
 	writeRuns([
 		record("ok"),
 		record("passwd", { sessionFile: "/etc/passwd" }),
-		record("up", { sessionFile: `${root}/.pi/pstack/sessions/../x.jsonl` }),
-		record("sub", { sessionFile: join(root, ".pi", "pstack", "sessions", "deeper", "x.jsonl") }),
+		record("etc", { sessionFile: "/etc/etc.jsonl" }),
+		record("up", { sessionFile: `${root}/.pi/pstack/sessions/../up.jsonl` }),
+		record("sub", { sessionFile: join(root, ".pi", "pstack", "sessions", "deeper", "sub.jsonl") }),
 		record("folder", { sessionFile: join(root, ".pi", "pstack", "sessions") }),
-		record("sandbox-up", { sessionFile: `${SANDBOX_SESSIONS_DIR}/../x.jsonl` }),
-		record("sandbox-sub", { sessionFile: `${SANDBOX_SESSIONS_DIR}/deeper/x.jsonl` }),
+		record("relative", { sessionFile: ".pi/pstack/sessions/relative.jsonl" }),
+		record("sandbox-up", { sessionFile: `${SANDBOX_SESSIONS_DIR}/../sandbox-up.jsonl` }),
+		record("sandbox-sub", { sessionFile: `${SANDBOX_SESSIONS_DIR}/deeper/sandbox-sub.jsonl` }),
 	]);
 	const { runs, dropped } = loadRuns(root, agents);
 	assert.deepEqual(
 		runs.map((r) => r.id),
 		["ok"],
 	);
-	assert.deepEqual(dropped, ["passwd", "up", "sub", "folder", "sandbox-up", "sandbox-sub"]);
+	assert.deepEqual(dropped, ["passwd", "etc", "up", "sub", "folder", "relative", "sandbox-up", "sandbox-sub"]);
+});
+
+test("loadRuns drops a sandbox session file whose name holds backslashes", () => {
+	writeRuns([record("bs", { sessionFile: `${SANDBOX_SESSIONS_DIR}/..\\..\\..\\Users\\x\\bs.jsonl` })]);
+	assert.deepEqual(loadRuns(root, agents), { runs: [], dropped: ["bs"] });
+});
+
+test("loadRuns drops a session file not named after its id", () => {
+	writeRuns([
+		record("host", { sessionFile: hostSessionFile(root, "other") }),
+		record("sandbox", { sessionFile: `${SANDBOX_SESSIONS_DIR}/other.jsonl` }),
+	]);
+	assert.deepEqual(loadRuns(root, agents), { runs: [], dropped: ["host", "sandbox"] });
+});
+
+test("loadRuns drops an id that is not a plain token", () => {
+	const ids = ["..", ".", "a..b", "a/b", "a\\b", ""];
+	writeRuns(ids.map((id) => record(id, { sessionFile: `${SANDBOX_SESSIONS_DIR}/${id}.jsonl` })));
+	assert.deepEqual(loadRuns(root, agents), { runs: [], dropped: ids });
 });
 
 test("loadRuns drops an unknown agent and an unknown state", () => {
