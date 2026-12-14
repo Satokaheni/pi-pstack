@@ -103,6 +103,21 @@ export function counterFor(steps: Steps, id: string): string {
 	return stepOf(steps, id).afterFix === "return" ? id : failTarget(steps, id);
 }
 
+/**
+ * The story steps that may run while the epic awaits approval. For a small epic the approval report is the story's plan:
+ * the first plan step, and the review steps right after it that send work back to it. Every other size: none.
+ */
+export function preApprovalSteps(steps: Steps, size: EpicSize): string[] {
+	if (size !== "small") return [];
+	const story = steps.story.filter((step) => appliesTo(step, size, true));
+	const planAt = story.findIndex((step) => step.kind === "plan");
+	if (planAt < 0) return [];
+	const plan = story[planAt];
+	const reviews = story.slice(planAt + 1);
+	const end = reviews.findIndex((step) => step.kind !== "review" || step.onFail !== plan.id);
+	return [plan.id, ...reviews.slice(0, end < 0 ? reviews.length : end).map((step) => step.id)];
+}
+
 export function phaseOf(step: Step): string {
 	if (step.kind === "approval") return "awaiting-approval";
 	if (step.kind === "curate") return "curate";

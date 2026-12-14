@@ -9,7 +9,7 @@ import { Effects, type OrchestratorDeps } from "./effects.ts";
 import {
 	approve,
 	checkSpawn,
-	COMMIT_LOOPS,
+	commitsWork,
 	recordExit,
 	recordReview,
 	recordSpawn,
@@ -476,7 +476,7 @@ export class Orchestrator {
 		} else {
 			// An author's work must be committed before its tests, review, proof or push.
 			const s = story === undefined ? undefined : this.epic.stories[story];
-			const unchecked = story === undefined || !s || !COMMIT_LOOPS[stage] || result === undefined || !Value.Check(schemaForStage(stage), result);
+			const unchecked = story === undefined || !s || !commitsWork(this.epic, stage) || result === undefined || !Value.Check(schemaForStage(stage), result);
 			const problem = unchecked ? undefined : await this.effects.worktreeProblem(s);
 			step =
 				problem && story !== undefined
@@ -553,7 +553,7 @@ export class Orchestrator {
 		if (active) {
 			return `Refused: epic "${active.name}" (${active.slug}) is still active, at ${active.phase}. One epic per repository at a time: finish it, or ask the user to drop its stories.`;
 		}
-		const state = startEpic(params.name.trim(), params.size, this.deps.now());
+		const state = startEpic(params.name.trim(), params.size, this.deps.now(), this.config.steps);
 		if (existsSync(epicDir(root, state.slug))) return `Refused: an epic named ${state.slug} already exists in ${epicDir(root, state.slug)}. Pick another name.`;
 		ensureExcluded(root);
 		const notes = this.commit(state);

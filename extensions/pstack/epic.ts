@@ -2,7 +2,7 @@ import { Value } from "typebox/value";
 import { computeWaves, GraphError, type StorySpec } from "./graph.ts";
 import type { LessonEntry } from "./lessons.ts";
 import {
-	schemaForStage,
+	schemaForResult,
 	validatePlan,
 	type CodeResult,
 	type CuratorResult,
@@ -16,45 +16,38 @@ import {
 } from "./results.ts";
 import type { NormalizedReview } from "./review.ts";
 import { slugify } from "./runner.ts";
-import type { EpicSize } from "./steps.ts";
-import type { Loop, StageKey, WorkflowConfig } from "./workflow.ts";
+import {
+	agentsOf,
+	appliesTo,
+	counterFor,
+	failTarget,
+	findStep,
+	phaseOf,
+	preApprovalSteps,
+	resultKindOf,
+	roundsOf,
+	type EpicSize,
+	type Step as WorkflowStep,
+	type Steps,
+} from "./steps.ts";
+import type { WorkflowConfig } from "./workflow.ts";
 
 export type { EpicSize };
 
-export type EpicPhase = "spec" | "spec-review" | "split" | "awaiting-approval" | "issues" | "running" | "curate" | "done";
-
-export type StoryStage =
-	| "impl"
-	| "impl-review"
-	| "tests"
-	| "tests-review"
-	| "code"
-	| "code-review"
-	| "proof"
-	| "deslop"
-	| "thermo"
-	| "interrogate"
-	| "pr"
-	| "done"
-	| "stuck"
-	| "dropped"
-	| "blocked";
-
-/** Stages whose fail sends the story to the Code Writer and back to the stage after the fix's test run. */
-export type FixStage = "proof" | "thermo" | "interrogate";
-
-/** Round counters and active run ids, kept by the epic (spec loop) and by each story. */
+/** Round counters (keyed by counter step id) and active run ids, kept by the epic (project loops) and by each story. */
 interface Track {
-	rounds: Partial<Record<Loop, number>>;
-	extraRounds: Partial<Record<Loop, number>>;
+	rounds: Record<string, number>;
+	extraRounds: Record<string, number>;
 	running: string[];
 }
 
 export interface StoryState extends Track {
 	spec: StorySpec;
 	wave: number;
-	stage: StoryStage;
-	fixFor?: FixStage;
+	/** A story step id, or done, stuck, dropped or blocked. */
+	stage: string;
+	/** The step that failed with `afterFix: "return"`: once its fail target passes, the story goes straight back to it. */
+	fixFor?: string;
 	risky: boolean;
 	plan?: PlanResult;
 	proof?: ProofResult;
@@ -67,15 +60,15 @@ export interface StoryState extends Track {
 	issue?: number;
 	prUrl?: string;
 	draft?: boolean;
-	/** The interrogate results of the current round, one per reviewer role. */
+	/** The results of the current round of a panel review step, one per reviewer role. */
 	interrogateResults: { role: string; review: NormalizedReview }[];
 	stuckReason?: string;
 	/**
-	 * For a stuck story: the loop at its limit and the stage whose fail counted the last round.
+	 * For a stuck story: the counter at its limit and the step whose fail counted the last round.
 	 * `tests` marks a story stuck because no test command exists: retry runs the tests again.
 	 * `commit` marks an author that left its work uncommitted: retry runs that author again.
 	 */
-	stuckAt?: { loop: Loop; stage: StageKey; tests?: true; commit?: true; noResult?: true };
+	stuckAt?: { loop: string; stage: string; tests?: true; commit?: true; noResult?: true };
 	/** Runs of the current stage in a row that ended with no result. At NO_RESULT_LIMIT the story is stuck. */
 	noResults?: number;
 	/** Set when the first role is spawned for the story. */
@@ -84,13 +77,18 @@ export interface StoryState extends Track {
 	testWrongUsed?: boolean;
 	/** A run-tests effect is out and its result not recorded. It survives a restart, so the tests run again rather than the Code Writer. */
 	testsPending?: boolean;
+	/** The story entered a check step and a run-check effect is out, its result not recorded. */
+	checkPending?: boolean;
 }
 
 export interface EpicState extends Track {
 	slug: string;
 	name: string;
 	size: EpicSize;
-	phase: EpicPhase;
+	/** The workflow's steps when the epic started: editing workflow.json mid-epic affects only new epics. */
+	steps: Steps;
+	/** The phase of a project step, awaiting-approval, running, curate or done. */
+	phase: string;
 	approved: boolean;
 	stories: Record<string, StoryState>;
 	order: string[];
@@ -100,6 +98,7 @@ export interface EpicState extends Track {
 
 export type Effect =
 	| { type: "run-tests"; story: string }
+	| { type: "run-check"; story: string; step: string }
 	| { type: "open-pr"; story: string; draft: boolean }
 	| { type: "lessons"; entries: LessonEntry[] }
 	| { type: "notify"; text: string }
@@ -112,121 +111,57 @@ export interface Step {
 	effects: Effect[];
 }
 
-interface AdvanceContext {
-	config: WorkflowConfig;
-	story: string | undefined;
-	/** The schema-checked result data, or the NormalizedReview for a passing review. */
-	data: unknown;
-	now: number;
-}
-
-export interface LoopRule {
-	loop: Loop;
-	author: StageKey;
-	/** Story stages the fix returns to after its test run passes. */
-	fixFor?: FixStage;
-}
-
-interface StageRule {
-	/** Epic-level stages run in this phase. Without it the stage is a story stage: it runs while the epic is `running`, at the story stage of the same name. */
-	phase?: EpicPhase;
-	/** Refused before approval unless auto mode is on. */
-	gated: boolean;
-	/** Recorded with `recordReview`; every other stage goes through `recordExit`. */
-	review?: boolean;
-	/** A fail here counts a round of `loop` and sends the work back to `author`. */
-	fail?: LoopRule;
-	/** Story stages: where the story goes when this stage passes. */
-	next?: StoryStage;
-	/** Story stages whose result is followed by a test run; `next` applies once the run passes. */
-	tested?: boolean;
-	/** Story stages passed over on the way forward when this returns true. */
-	skip?: (state: EpicState, story: StoryState, config: WorkflowConfig) => boolean;
-	/** Applies a schema-checked result (or a passing review). Story stages without one pass to `next` (or start the test run). */
-	advance?: (draft: EpicState, ctx: AdvanceContext) => Effect[];
-}
-
-const tiny = (state: EpicState): boolean => state.size === "tiny";
-
 /** Runs of one story stage in a row that may end with no result before the story is stuck. */
 export const NO_RESULT_LIMIT = 3;
-
-/** The transition table: one entry per stage. */
-const STAGES: Record<StageKey, StageRule> = {
-	spec: {
-		phase: "spec",
-		gated: false,
-		advance: (draft) => {
-			draft.phase = "spec-review";
-			return [];
-		},
-	},
-	"spec-review": {
-		phase: "spec-review",
-		gated: false,
-		review: true,
-		fail: { loop: "spec", author: "spec" },
-		advance: (draft) => {
-			draft.phase = "split";
-			return [];
-		},
-	},
-	split: { phase: "split", gated: false, advance: (draft, ctx) => applySplit(draft, ctx.data as StoriesResult) },
-	issues: { phase: "issues", gated: true, advance: (draft, ctx) => applyIssues(draft, ctx.data as IssuesResult) },
-	curator: {
-		phase: "curate",
-		gated: false,
-		advance: (draft, ctx) => {
-			draft.phase = "done";
-			return [{ type: "curator-edits", edits: (ctx.data as CuratorResult).edits }];
-		},
-	},
-	impl: { gated: true, fail: { loop: "impl", author: "impl" }, next: "impl-review", advance: applyPlan },
-	"impl-review": { gated: true, review: true, fail: { loop: "impl", author: "impl" }, next: "tests", advance: passPlanReview },
-	tests: { gated: true, next: "tests-review", advance: applyTests },
-	"tests-review": { gated: true, review: true, fail: { loop: "tests", author: "tests" }, next: "code" },
-	code: { gated: true, fail: { loop: "code", author: "code" }, next: "code-review", tested: true, advance: applyCode },
-	"code-review": { gated: true, review: true, fail: { loop: "code", author: "code" }, next: "proof" },
-	proof: {
-		gated: true,
-		fail: { loop: "proof", author: "code", fixFor: "proof" },
-		next: "deslop",
-		// A tiny story has no plan. A none plan skips the proof only with its reason.
-		skip: (_state, s) => !s.plan || (s.plan.proofMethod === "none" && s.plan.proofDetail.trim() !== ""),
-		advance: applyProof,
-	},
-	deslop: { gated: true, fail: { loop: "code", author: "code" }, next: "thermo", tested: true, skip: tiny },
-	thermo: { gated: true, review: true, fail: { loop: "thermo", author: "code", fixFor: "thermo" }, next: "interrogate", skip: tiny },
-	interrogate: {
-		gated: true,
-		review: true,
-		fail: { loop: "interrogate", author: "code", fixFor: "interrogate" },
-		next: "pr",
-		skip: (state, s, config) => tiny(state) || !s.risky || !config.interrogateRisky || config.roles.interrogate.length === 0,
-	},
-};
 
 // Exported for epic-stories.ts only; not part of the module's public API.
 
 /** Story stages that hold no slot of `maxParallelStories`. */
-export const INACTIVE = new Set<StoryStage>(["done", "stuck", "dropped", "blocked"]);
+export const INACTIVE = new Set<string>(["done", "stuck", "dropped", "blocked"]);
 
 const isoDate = (now: number): string => new Date(now).toISOString().slice(0, 10);
 export const notify = (text: string): Effect => ({ type: "notify", text });
-export const isStageKey = (stage: string): stage is StageKey => Object.hasOwn(STAGES, stage);
-export const loopRule = (stage: StageKey): LoopRule => STAGES[stage].fail as LoopRule;
 
-function newStory(spec: StorySpec, wave: number, stage: StoryStage): StoryState {
+/** A step of the epic's own workflow. */
+export function stepOf(state: EpicState, id: string): WorkflowStep {
+	const step = findStep(state.steps, id);
+	if (!step) throw new Error(`${id} is not a step of this epic's workflow`);
+	return step;
+}
+
+const projectIndex = (state: EpicState, id: string): number => state.steps.project.findIndex((step) => step.id === id);
+const isProjectStep = (state: EpicState, id: string): boolean => projectIndex(state, id) >= 0;
+const approvalIndex = (state: EpicState): number => state.steps.project.findIndex((step) => step.kind === "approval");
+const isPanel = (step: WorkflowStep): boolean => agentsOf(step).length > 1;
+
+/** The phase after the project step at `index`: the next project step that applies to the epic and runs before the stories, or running. */
+export function phaseAfter(state: EpicState, index: number): string {
+	const next = state.steps.project.slice(index + 1).find((step) => step.kind !== "curate" && appliesTo(step, state.size, false));
+	return next ? phaseOf(next) : "running";
+}
+
+/** The project step whose agent runs in `phase`, if any. */
+export function stepForPhase(state: EpicState, phase: string): WorkflowStep | undefined {
+	return state.steps.project.find((step) => step.kind !== "approval" && phaseOf(step) === phase);
+}
+
+function newStory(spec: StorySpec, wave: number, stage: string): StoryState {
 	return { spec, wave, stage, rounds: {}, extraRounds: {}, risky: false, running: [], interrogateResults: [] };
 }
 
-export function startEpic(name: string, size: EpicSize, now: number): EpicState {
+/** Where a new story starts: the first story step that applies to the epic. */
+function firstStage(state: EpicState): string {
+	return (state.steps.story.find((step) => appliesTo(step, state.size, false)) as WorkflowStep).id;
+}
+
+export function startEpic(name: string, size: EpicSize, now: number, steps: Steps): EpicState {
 	const state: EpicState = {
 		slug: `${isoDate(now)}-${slugify(name)}`,
 		name,
 		size,
-		phase: size === "epic" ? "spec" : "awaiting-approval",
-		approved: size === "tiny",
+		steps: structuredClone(steps),
+		phase: "running",
+		approved: size === "tiny" || !steps.project.some((step) => step.kind === "approval" && appliesTo(step, size, false)),
 		rounds: {},
 		extraRounds: {},
 		stories: {},
@@ -234,51 +169,50 @@ export function startEpic(name: string, size: EpicSize, now: number): EpicState 
 		running: [],
 		createdAt: now,
 	};
-	if (size !== "epic") {
-		state.stories.s1 = newStory({ id: "s1", title: name, acceptance: [], dependsOn: [] }, 1, size === "tiny" ? "code" : "impl");
+	// With no project step before the stories, the epic waits at awaiting-approval, already approved (a tiny epic), and its first spawn moves it on.
+	const first = phaseAfter(state, -1);
+	state.phase = first === "running" ? "awaiting-approval" : first;
+	if (!steps.project.some((step) => step.kind === "split" && appliesTo(step, size, false))) {
+		state.stories.s1 = newStory({ id: "s1", title: name, acceptance: [], dependsOn: [] }, 1, firstStage(state));
 		state.order = ["s1"];
 	}
 	return state;
 }
 
-function roleName(config: WorkflowConfig, stage: StageKey): string {
-	const role = config.roles[stage];
-	return Array.isArray(role) ? role.join(", ") : role;
-}
+const roleName = (state: EpicState, id: string): string => agentsOf(stepOf(state, id)).join(", ");
 
-/** A stage as the orchestrator spawns it: "code-writer (code)". */
-export const who = (config: WorkflowConfig, stage: StageKey): string => `${roleName(config, stage)} (${stage})`;
+/** A step as the orchestrator spawns it: "code-writer (code)". */
+export const who = (state: EpicState, id: string): string => `${roleName(state, id)} (${id})`;
 
-export const limitOf = (config: WorkflowConfig, track: Track, loop: Loop): number =>
-	config.maxRounds[loop] + (track.extraRounds[loop] ?? 0);
+export const limitOf = (state: EpicState, track: Track, counter: string): number =>
+	roundsOf(stepOf(state, counter)) + (track.extraRounds[counter] ?? 0);
 
-function afterApproval(state: EpicState, config: WorkflowConfig): EpicPhase {
-	return config.trackIssues && state.size === "epic" ? "issues" : "running";
-}
+/** The step is an author's: its work must be committed before tests, review, proof or a push. */
+export const commitsWork = (state: EpicState, id: string): boolean => findStep(state.steps, id)?.kind === "write";
+
+const afterApproval = (state: EpicState): string => phaseAfter(state, approvalIndex(state));
 
 /** The phase spawns are checked against: approval (by the user, or auto mode) opens the phase after `awaiting-approval`. */
-function effectivePhase(state: EpicState, config: WorkflowConfig, auto: boolean): EpicPhase {
-	if (state.phase === "awaiting-approval" && (state.approved || auto)) return afterApproval(state, config);
+function effectivePhase(state: EpicState, auto: boolean): string {
+	if (state.phase === "awaiting-approval" && (state.approved || auto)) return afterApproval(state);
 	return state.phase;
 }
 
-/** A small epic's approval report is the story and its plan, so its planner and plan reviewer run before approval. */
-const preApproval = (state: EpicState, stage: StageKey): boolean =>
-	state.size === "small" && (stage === "impl" || stage === "impl-review");
+/** Story steps, and project steps after the approval step, wait for approval. */
+const gated = (state: EpicState, id: string): boolean => !isProjectStep(state, id) || projectIndex(state, id) > approvalIndex(state);
 
-function stageForPhase(phase: EpicPhase): StageKey | undefined {
-	return (Object.keys(STAGES) as StageKey[]).find((stage) => STAGES[stage].phase === phase);
-}
+/** A small epic's approval report is the story and its plan, so its plan step and that plan's reviews run before approval. */
+const preApproval = (state: EpicState, id: string): boolean => preApprovalSteps(state.steps, state.size).includes(id);
 
-function expectedStage(config: WorkflowConfig, phase: EpicPhase): string {
+export function expectedStage(state: EpicState, phase: string): string {
 	if (phase === "running") return "a story stage";
 	if (phase === "awaiting-approval") return "none until approval (/approve)";
-	const stage = stageForPhase(phase);
-	return stage ? who(config, stage) : "none (the epic is done)";
+	const step = stepForPhase(state, phase);
+	return step ? who(state, step.id) : "none (the epic is done)";
 }
 
 /** "the epic is at <phase>", noting when approval is taken as given. */
-function epicAt(state: EpicState, phase: EpicPhase): string {
+function epicAt(state: EpicState, phase: string): string {
 	if (phase === state.phase) return `the epic is at ${phase}`;
 	return `the epic is at ${state.phase} (${state.approved ? "approved" : "auto mode treats approval as given"})`;
 }
@@ -294,11 +228,15 @@ function trackOf(state: EpicState, story: string | undefined): Track | undefined
 export const activeCount = (state: EpicState): number =>
 	Object.values(state.stories).filter((s) => s.started && !INACTIVE.has(s.stage)).length;
 
-/** Why a story at pr, done, stuck, dropped or blocked runs no role. */
-function restingReason(s: StoryState, id: string): string | undefined {
-	switch (s.stage) {
+/** Why a story at a pr or check step, done, stuck, dropped or blocked runs no role. */
+function restingReason(state: EpicState, s: StoryState, id: string): string | undefined {
+	switch (findStep(state.steps, s.stage)?.kind) {
 		case "pr":
 			return `Story ${id} passed every stage: the extension opens its PR, and no role runs.`;
+		case "check":
+			return `Story ${id} is at the ${s.stage} check: the extension runs it, and no role runs.`;
+	}
+	switch (s.stage) {
 		case "done":
 			return `Story ${id} is done (PR ${s.prUrl ?? "unknown"}).`;
 		case "stuck":
@@ -312,16 +250,17 @@ function restingReason(s: StoryState, id: string): string | undefined {
 	}
 }
 
-/** Checks for a story stage once the stage itself matches. */
-function storySpawnProblem(state: EpicState, config: WorkflowConfig, stage: StageKey, id: string, s: StoryState): string | undefined {
+/** Checks for a story step once the stage itself matches. */
+function storySpawnProblem(state: EpicState, config: WorkflowConfig, step: WorkflowStep, id: string, s: StoryState): string | undefined {
 	if (s.testsPending) return `Story ${id} is waiting for its test run to finish.`;
-	const slots = stage === "interrogate" ? config.roles.interrogate.length - s.interrogateResults.length : 1;
-	if (s.running.length >= slots) return `Story ${id} already has ${stage} running (${s.running.join(", ")}).`;
+	const slots = isPanel(step) ? agentsOf(step).length - s.interrogateResults.length : 1;
+	if (s.running.length >= slots) return `Story ${id} already has ${step.id} running (${s.running.join(", ")}).`;
 
-	const loops = [STAGES[stage].fail?.loop, stage === "code" && s.fixFor ? STAGES[s.fixFor].fail?.loop : undefined];
-	for (const loop of loops) {
-		if (loop && (s.rounds[loop] ?? 0) >= limitOf(config, s, loop)) {
-			return `Story ${id}'s ${loop} loop is at its limit (${s.rounds[loop]} of ${limitOf(config, s, loop)} rounds). Report it to the user, who can run /story ${id} retry [n], /story ${id} pass or /story ${id} drop.`;
+	// After a fix, the work at the fail target also counts against the counter of the step that asked for it.
+	const counters = [counterFor(state.steps, step.id), s.fixFor && step.id === failTarget(state.steps, s.fixFor) ? counterFor(state.steps, s.fixFor) : undefined];
+	for (const counter of counters) {
+		if (counter && (s.rounds[counter] ?? 0) >= limitOf(state, s, counter)) {
+			return `Story ${id}'s ${counter} loop is at its limit (${s.rounds[counter]} of ${limitOf(state, s, counter)} rounds). Report it to the user, who can run /story ${id} retry [n], /story ${id} pass or /story ${id} drop.`;
 		}
 	}
 
@@ -333,64 +272,62 @@ function storySpawnProblem(state: EpicState, config: WorkflowConfig, stage: Stag
 		}
 	}
 
-	if (stage === "proof") {
+	if (step.kind === "proof") {
 		const ports = new Set(s.plan?.ports ?? []);
 		for (const other of state.order) {
 			const o = state.stories[other];
-			const shared = other === id || o.stage !== "proof" || o.running.length === 0 ? [] : (o.plan?.ports ?? []).filter((p) => ports.has(p));
+			const proving = other !== id && findStep(state.steps, o.stage)?.kind === "proof" && o.running.length > 0;
+			const shared = proving ? (o.plan?.ports ?? []).filter((p) => ports.has(p)) : [];
 			if (shared.length > 0) return `Story ${id}'s proof needs port ${shared.join(", ")}, which story ${other}'s proof is using. Wait for it to finish.`;
 		}
 	}
 	return undefined;
 }
 
-export function checkSpawn(
-	state: EpicState,
-	config: WorkflowConfig,
-	stage: StageKey,
-	story: string | undefined,
-	auto: boolean,
-): SpawnCheck {
+export function checkSpawn(state: EpicState, config: WorkflowConfig, stage: string, story: string | undefined, auto: boolean): SpawnCheck {
 	const refuse = (reason: string): SpawnCheck => ({ ok: false, reason });
-	const rule = STAGES[stage];
-	const role = who(config, stage);
-	const phase = effectivePhase(state, config, auto);
+	const step = findStep(state.steps, stage);
+	if (!step) return refuse(`${stage} is not a step of this epic's workflow.`);
+	const role = who(state, stage);
+	const phase = effectivePhase(state, auto);
 	const early = state.phase === "awaiting-approval" && preApproval(state, stage);
-	if (rule.gated && phase === "awaiting-approval" && !early) {
+	if (gated(state, stage) && phase === "awaiting-approval" && !early) {
 		return refuse(`${role} waits for approval: the epic is awaiting approval. Ask the user to run /approve, or turn on auto mode (/auto on).`);
 	}
 
-	if (rule.phase) {
+	if (isProjectStep(state, stage)) {
 		if (story !== undefined) return refuse(`${role} is an epic stage and takes no story.`);
-		const current = stageForPhase(phase);
-		const loop = current && STAGES[current].fail?.loop;
-		if (loop && (state.rounds[loop] ?? 0) >= limitOf(config, state, loop)) {
-			return refuse(`The ${loop} loop is stuck after ${state.rounds[loop]} failing rounds. Report the disagreement to the user, who can run /story ${loop} retry [n] or /story ${loop} pass.`);
+		const current = stepForPhase(state, phase);
+		const counter = current && counterFor(state.steps, current.id);
+		if (counter && (state.rounds[counter] ?? 0) >= limitOf(state, state, counter)) {
+			return refuse(`The ${counter} loop is stuck after ${state.rounds[counter]} failing rounds. Report the disagreement to the user, who can run /story ${counter} retry [n] or /story ${counter} pass.`);
 		}
-		if (rule.phase !== phase) return refuse(`${role} is out of order: ${epicAt(state, phase)}, so the next stage is ${expectedStage(config, phase)}.`);
+		if (phaseOf(step) !== phase) return refuse(`${role} is out of order: ${epicAt(state, phase)}, so the next stage is ${expectedStage(state, phase)}.`);
 		if (state.running.length > 0) return refuse(`${role} is already running (${state.running.join(", ")}).`);
 		return { ok: true };
 	}
 
 	if (phase !== "running" && !early) {
-		return refuse(`${role} is a story stage, but ${epicAt(state, phase)}, so the next stage is ${expectedStage(config, phase)}.`);
+		return refuse(`${role} is a story stage, but ${epicAt(state, phase)}, so the next stage is ${expectedStage(state, phase)}.`);
 	}
 	if (story === undefined) return refuse(`${role} needs a story id.`);
 	const s = storyOf(state, story);
 	if (!s) return refuse(`Unknown story ${story}. Stories: ${state.order.join(", ")}.`);
-	const resting = restingReason(s, story);
+	const resting = restingReason(state, s, story);
 	if (resting) return refuse(resting);
 	if (s.stage !== stage) {
-		return refuse(`${role} is out of order: story ${story} is at ${s.stage}, so spawn ${who(config, s.stage as StageKey)} next.`);
+		return refuse(`${role} is out of order: story ${story} is at ${s.stage}, so spawn ${who(state, s.stage)} next.`);
 	}
-	const problem = storySpawnProblem(state, config, stage, story, s);
+	const problem = storySpawnProblem(state, config, step, story, s);
 	return problem ? refuse(problem) : { ok: true };
 }
 
 /** Records a run that `checkSpawn` allowed. A spawn past `awaiting-approval` (auto mode, or a pre-approved tiny epic) moves the phase on. */
-export function recordSpawn(state: EpicState, stage: StageKey, story: string | undefined, runId: string): EpicState {
+export function recordSpawn(state: EpicState, stage: string, story: string | undefined, runId: string): EpicState {
 	const draft = structuredClone(state);
-	if (draft.phase === "awaiting-approval" && !preApproval(draft, stage)) draft.phase = STAGES[stage].phase ?? "running";
+	if (draft.phase === "awaiting-approval" && !preApproval(draft, stage)) {
+		draft.phase = isProjectStep(draft, stage) ? phaseOf(stepOf(draft, stage)) : "running";
+	}
 	const track = trackOf(draft, story);
 	if (!track) throw new Error(`Unknown story ${story}`);
 	track.running.push(runId);
@@ -410,45 +347,53 @@ function finishRun(state: EpicState, story: string | undefined, runId: string): 
 	return draft;
 }
 
-/** Why a result for this stage cannot be applied now, if it cannot. */
-function staleReason(state: EpicState, stage: StageKey, story: string | undefined): string | undefined {
-	const rule = STAGES[stage];
-	if (rule.phase) return rule.phase === state.phase ? undefined : `the epic is at ${state.phase}`;
+/** Why a result for this step cannot be applied now, if it cannot. */
+function staleReason(state: EpicState, stage: string, story: string | undefined): string | undefined {
+	if (isProjectStep(state, stage)) return phaseOf(stepOf(state, stage)) === state.phase ? undefined : `the epic is at ${state.phase}`;
 	const at = story === undefined ? undefined : storyOf(state, story)?.stage;
 	const open = state.phase === "running" || (state.phase === "awaiting-approval" && preApproval(state, stage));
 	return open && at === stage ? undefined : `story ${story} is at ${at ?? "nothing"} and the epic at ${state.phase}`;
 }
 
-/** Puts the epic (for an epic stage) or the story (for a story stage) at `stage`. */
-function moveTo(draft: EpicState, story: string | undefined, stage: StageKey): void {
-	const phase = STAGES[stage].phase;
-	if (phase) draft.phase = phase;
-	else draft.stories[story as string].stage = stage as StoryStage;
+/** Puts the epic (for a project step) or the story (for a story step) at step `id`. */
+function moveTo(draft: EpicState, story: string | undefined, id: string): void {
+	if (story === undefined) draft.phase = phaseOf(stepOf(draft, id));
+	else draft.stories[story].stage = id;
 }
 
-function label(stage: StageKey, story: string | undefined): string {
+function label(stage: string, story: string | undefined): string {
 	return story === undefined ? stage : `${stage} (story ${story})`;
 }
 
-/** Moves the story forward to `stage`, passing over stages whose `skip` holds. Reaching `pr` opens the PR. */
-function enter(draft: EpicState, config: WorkflowConfig, id: string, stage: StoryStage): Effect[] {
+/** A tiny story has no plan. A none plan skips the proof only with its reason. */
+const proofSkipped = (step: WorkflowStep, s: StoryState): boolean =>
+	step.kind === "proof" && (!s.plan || (s.plan.proofMethod === "none" && s.plan.proofDetail.trim() !== ""));
+
+/** Moves the story to the first story step from `index` on that runs for it. Reaching a check starts it; reaching the pr step opens the PR. */
+function enterFrom(draft: EpicState, id: string, index: number): Effect[] {
 	const s = draft.stories[id];
-	let at = stage;
-	while (isStageKey(at) && STAGES[at].skip?.(draft, s, config)) at = STAGES[at].next as StoryStage;
-	s.stage = at;
-	if (at === "interrogate") s.interrogateResults = [];
-	return at === "pr" ? [{ type: "open-pr", story: id, draft: false }] : [];
+	// The pr step runs for every story, so the walk always ends on a step.
+	const step = draft.steps.story.slice(index).find((st) => appliesTo(st, draft.size, s.risky) && !proofSkipped(st, s)) as WorkflowStep;
+	s.stage = step.id;
+	if (isPanel(step)) s.interrogateResults = [];
+	if (step.kind === "check") {
+		s.checkPending = true;
+		return [{ type: "run-check", story: id, step: step.id }];
+	}
+	return step.kind === "pr" ? [{ type: "open-pr", story: id, draft: false }] : [];
 }
 
-/** The story passed `stage`. After a fix, passing code (its test run) returns to the stage that asked for the fix. */
-export function passFrom(draft: EpicState, config: WorkflowConfig, id: string, stage: StageKey): Effect[] {
+const storyIndex = (state: EpicState, id: string): number => state.steps.story.findIndex((step) => step.id === id);
+
+/** The story passed `stage`. After a fix, passing the fail target (and its test run) returns to the step that asked for the fix. */
+export function passFrom(draft: EpicState, id: string, stage: string): Effect[] {
 	const s = draft.stories[id];
-	const back = stage === "code" ? s.fixFor : undefined;
-	if (back) {
+	const back = s.fixFor;
+	if (back && stage === failTarget(draft.steps, back)) {
 		delete s.fixFor;
-		return enter(draft, config, id, back);
+		return enterFrom(draft, id, storyIndex(draft, back));
 	}
-	return enter(draft, config, id, STAGES[stage].next as StoryStage);
+	return enterFrom(draft, id, storyIndex(draft, stage) + 1);
 }
 
 export function startTests(draft: EpicState, id: string): Effect[] {
@@ -456,35 +401,41 @@ export function startTests(draft: EpicState, id: string): Effect[] {
 	return [{ type: "run-tests", story: id }];
 }
 
+/** A write step's work is in: its tests run when it is tested, otherwise the story moves on. */
+export function afterWrite(draft: EpicState, id: string, stage: string): Effect[] {
+	return stepOf(draft, stage).tested ? startTests(draft, id) : passFrom(draft, id, stage);
+}
+
 /**
- * A failed round at `at`: counts a round of its loop, then sends the work back to the loop's author.
- * At the limit a story becomes stuck (draft PR plus a notify); the epic stays at the review stage.
+ * A failed round at step `at`: counts a round of `counterFor(at)`, then sends the work to `failTarget(at)`.
+ * At the limit a story becomes stuck (draft PR plus a notify); the epic stays at the review step.
  */
-function failRound(draft: EpicState, config: WorkflowConfig, story: string | undefined, at: StageKey, headline: string, entries: LessonEntry[] = []): Effect[] {
-	const { loop, author, fixFor } = STAGES[at].fail as LoopRule;
+function failRound(draft: EpicState, story: string | undefined, at: string, headline: string, entries: LessonEntry[] = []): Effect[] {
+	const target = failTarget(draft.steps, at);
+	const counter = counterFor(draft.steps, at);
 	const effects: Effect[] = entries.length > 0 ? [{ type: "lessons", entries }] : [];
 	const track = trackOf(draft, story) as Track;
-	const round = (track.rounds[loop] ?? 0) + 1;
-	track.rounds[loop] = round;
-	const limit = limitOf(config, track, loop);
+	const round = (track.rounds[counter] ?? 0) + 1;
+	track.rounds[counter] = round;
+	const limit = limitOf(draft, track, counter);
 	if (round < limit) {
-		moveTo(draft, story, author);
-		if (story !== undefined && fixFor) draft.stories[story].fixFor = fixFor;
-		effects.push(notify(`${headline} Round ${round} of ${limit}; spawn ${who(config, author)} with these findings.`));
+		moveTo(draft, story, target);
+		if (story !== undefined && stepOf(draft, at).afterFix === "return") draft.stories[story].fixFor = at;
+		effects.push(notify(`${headline} Round ${round} of ${limit}; spawn ${who(draft, target)} with these findings.`));
 		return effects;
 	}
 	if (story === undefined) {
 		effects.push(
 			notify(
-				`The ${loop} loop is stuck: ${headline} That was round ${round} of ${limit}; it stays at ${at}. Report the disagreement to the user, who can run /story ${loop} retry [n] or /story ${loop} pass.`,
+				`The ${counter} loop is stuck: ${headline} That was round ${round} of ${limit}; it stays at ${at}. Report the disagreement to the user, who can run /story ${counter} retry [n] or /story ${counter} pass.`,
 			),
 		);
 		return effects;
 	}
 	const s = draft.stories[story];
 	s.stage = "stuck";
-	s.stuckAt = { loop, stage: at };
-	s.stuckReason = `the ${loop} loop used ${round} of ${limit} rounds. ${headline}`;
+	s.stuckAt = { loop: counter, stage: at };
+	s.stuckReason = `the ${counter} loop used ${round} of ${limit} rounds. ${headline}`;
 	effects.push(
 		{ type: "open-pr", story, draft: true },
 		notify(
@@ -498,7 +449,7 @@ function failRound(draft: EpicState, config: WorkflowConfig, story: string | und
 export function recordExit(
 	state: EpicState,
 	config: WorkflowConfig,
-	stage: StageKey,
+	stage: string,
 	story: string | undefined,
 	runId: string,
 	result: StageResult | undefined,
@@ -507,74 +458,97 @@ export function recordExit(
 	const ignored = unknownRun(state, story, runId);
 	if (ignored) return ignored;
 	const data: unknown = structuredClone(result?.data);
-	const rule = STAGES[stage];
+	const step = stepOf(state, stage);
 	const draft = finishRun(state, story, runId);
 	const what = label(stage, story);
 	const s = story === undefined ? undefined : storyOf(draft, story);
 	if (!result) {
 		if (s?.stage === stage) {
 			s.noResults = (s.noResults ?? 0) + 1;
-			if (s.noResults >= NO_RESULT_LIMIT) return { state: draft, effects: stuckNoResult(draft, config, story as string, stage) };
+			if (s.noResults >= NO_RESULT_LIMIT) return { state: draft, effects: stuckNoResult(draft, story as string, stage) };
 		}
 		const count = s?.noResults ? ` (${s.noResults} of ${NO_RESULT_LIMIT} in a row before the story is stuck)` : "";
-		const text = `${what} ended with no result${count}. It stays at ${stage} and no round was used; spawn ${roleName(config, stage)} again.`;
+		const text = `${what} ended with no result${count}. It stays at ${stage} and no round was used; spawn ${roleName(draft, stage)} again.`;
 		return { state: draft, effects: [notify(text)] };
 	}
 	if (s) delete s.noResults;
-	if (rule.review) throw new Error(`${stage} is a review stage: record it with recordReview`);
+	const kind = resultKindOf(step);
+	if (kind === "review") throw new Error(`${stage} is a review stage: record it with recordReview`);
+	if (kind === undefined) throw new Error(`${stage} is a ${step.kind} step: no role submits a result for it`);
 	const stale = staleReason(draft, stage, story);
 	if (stale) return { state: draft, effects: [notify(`Ignored the ${what} result: ${stale}.`)] };
 	if (result.stage !== stage) {
 		return { state: draft, effects: [notify(`Ignored the ${what} result: it was submitted for stage ${result.stage}.`)] };
 	}
-	if (!Value.Check(schemaForStage(stage), data)) {
-		const first = Value.Errors(schemaForStage(stage), data)[0];
+	const schema = schemaForResult(kind);
+	if (!Value.Check(schema, data)) {
+		const first = Value.Errors(schema, data)[0];
 		const text = `Ignored the ${what} result: it does not match the ${stage} schema at ${first?.instancePath || "/"} (${first?.message}). No round was used; spawn it again.`;
 		return { state: draft, effects: [notify(text)] };
 	}
-	if (rule.advance) return { state: draft, effects: rule.advance(draft, { config, story, data, now }) };
-	const id = story as string;
-	return { state: draft, effects: rule.tested ? startTests(draft, id) : passFrom(draft, config, id, stage) };
+	return { state: draft, effects: applyResult(draft, config, step, story as string, data) };
 }
 
-/** Author stages whose work must be committed before tests, review, proof or a push, and the loop a redo counts against. */
-export const COMMIT_LOOPS: Partial<Record<StageKey, Loop>> = { tests: "tests", code: "code", deslop: "code" };
+/** Applies a schema-checked result by the step's kind. `id` is the story, for story steps. */
+function applyResult(draft: EpicState, config: WorkflowConfig, step: WorkflowStep, id: string, data: unknown): Effect[] {
+	switch (step.kind) {
+		case "split":
+			return applySplit(draft, step, data as StoriesResult);
+		case "issues":
+			return applyIssues(draft, step, data as IssuesResult);
+		case "curate":
+			draft.phase = "done";
+			return [{ type: "curator-edits", edits: (data as CuratorResult).edits }];
+		case "plan":
+			return applyPlan(draft, config, step, id, data as PlanResult);
+		case "write":
+			if (step.purpose === "tests") draft.stories[id].testCommand = (data as TestsResult).command;
+			if ((step.purpose ?? "code") === "code") return applyCode(draft, step, id, (data as CodeResult).testWrong?.trim());
+			return afterWrite(draft, id, step.id);
+		case "proof":
+			return applyProof(draft, step, id, data as ProofResult);
+		default:
+			// A spec step (review, approval, check and pr results never get here): the epic moves to its next project step.
+			draft.phase = phaseAfter(draft, projectIndex(draft, step.id));
+			return [];
+	}
+}
 
 /**
  * An author run ended with its work uncommitted, or with no commit beyond the story's start (`detail` says which).
- * The same author runs again to commit it, which counts a round of its loop. At the limit the story is stuck, with no draft PR.
+ * The same author runs again to commit it, which counts a round of its counter. At the limit the story is stuck, with no draft PR.
  */
-export function recordUncommitted(state: EpicState, config: WorkflowConfig, stage: StageKey, story: string, runId: string, detail: string): Step {
+export function recordUncommitted(state: EpicState, config: WorkflowConfig, stage: string, story: string, runId: string, detail: string): Step {
 	const ignored = unknownRun(state, story, runId);
 	if (ignored) return ignored;
-	const loop = COMMIT_LOOPS[stage];
-	if (!loop) throw new Error(`${stage} is not an author stage that commits`);
+	if (!commitsWork(state, stage)) throw new Error(`${stage} is not an author stage that commits`);
+	const counter = counterFor(state.steps, stage);
 	const draft = finishRun(state, story, runId);
 	const stale = staleReason(draft, stage, story);
 	if (stale) return { state: draft, effects: [notify(`Ignored the ${label(stage, story)} result: ${stale}.`)] };
 	const s = draft.stories[story];
 	delete s.noResults;
-	const round = (s.rounds[loop] ?? 0) + 1;
-	s.rounds[loop] = round;
-	const limit = limitOf(config, s, loop);
-	const what = `${roleName(config, stage)} left ${detail} in story ${story}`;
+	const round = (s.rounds[counter] ?? 0) + 1;
+	s.rounds[counter] = round;
+	const limit = limitOf(draft, s, counter);
+	const what = `${roleName(draft, stage)} left ${detail} in story ${story}`;
 	if (round < limit) {
-		return { state: draft, effects: [notify(`${what}. Round ${round} of ${limit}; spawn ${who(config, stage)} again with: commit your work, and delete build or test output or add it to .gitignore: ${detail}.`)] };
+		return { state: draft, effects: [notify(`${what}. Round ${round} of ${limit}; spawn ${who(draft, stage)} again with: commit your work, and delete build or test output or add it to .gitignore: ${detail}.`)] };
 	}
 	s.stage = "stuck";
-	s.stuckAt = { loop, stage, commit: true };
-	s.stuckReason = `the ${loop} loop used ${round} of ${limit} rounds. ${what}.`;
+	s.stuckAt = { loop: counter, stage, commit: true };
+	s.stuckReason = `the ${counter} loop used ${round} of ${limit} rounds. ${what}.`;
 	const text = `Story ${story} is stuck: ${s.stuckReason} No draft PR opens from an uncommitted tree. Report it to the user, who can run /story ${story} retry [n], /story ${story} pass or /story ${story} drop.`;
 	return { state: draft, effects: [notify(text)] };
 }
 
 /** The story's runs at `stage` ended with no result NO_RESULT_LIMIT times in a row: it is stuck, with no draft PR. */
-function stuckNoResult(draft: EpicState, config: WorkflowConfig, id: string, stage: StageKey): Effect[] {
+function stuckNoResult(draft: EpicState, id: string, stage: string): Effect[] {
 	const s = draft.stories[id];
 	delete s.noResults;
 	s.stage = "stuck";
-	s.stuckAt = { loop: STAGES[stage].fail?.loop ?? COMMIT_LOOPS[stage] ?? "code", stage, noResult: true };
-	s.stuckReason = `${roleName(config, stage)} ended with no result ${NO_RESULT_LIMIT} times in a row at ${stage}`;
+	s.stuckAt = { loop: counterFor(draft.steps, stage), stage, noResult: true };
+	s.stuckReason = `${roleName(draft, stage)} ended with no result ${NO_RESULT_LIMIT} times in a row at ${stage}`;
 	return [
 		notify(
 			`Story ${id} is stuck: ${s.stuckReason}, so it never called submit_result. Report it to the user, who can run /story ${id} retry (runs it again), /story ${id} pass or /story ${id} drop.`,
@@ -587,8 +561,8 @@ function evidence(f: Finding): string {
 	return `${f.location ?? "?"}: ${f.change ?? "?"}`;
 }
 
-function lessonsFor(draft: EpicState, config: WorkflowConfig, story: string | undefined, stage: StageKey, reviewer: string, blockers: Finding[], now: number): LessonEntry[] {
-	const author = roleName(config, (STAGES[stage].fail as LoopRule).author);
+function lessonsFor(draft: EpicState, story: string | undefined, stage: string, reviewer: string, blockers: Finding[], now: number): LessonEntry[] {
+	const author = roleName(draft, failTarget(draft.steps, stage));
 	return blockers.map((b) => ({
 		date: isoDate(now),
 		epic: draft.name,
@@ -602,22 +576,33 @@ function lessonsFor(draft: EpicState, config: WorkflowConfig, story: string | un
 
 const titles = (blockers: Finding[]): string => blockers.map((b) => b.title).join("; ");
 
+/** The story passed a step. When that finishes a small epic's plan while the epic awaits approval, the plan goes to the user. */
+function passStory(draft: EpicState, id: string, stage: string): Effect[] {
+	const effects = passFrom(draft, id, stage);
+	const early = preApprovalSteps(draft.steps, draft.size);
+	if (draft.phase === "awaiting-approval" && early.includes(stage) && !early.includes(draft.stories[id].stage)) {
+		const ready = stepOf(draft, stage).kind === "review" ? "passed review" : "is ready";
+		effects.push(notify(`The plan for story ${id} ${ready}. Report the story and its plan summary to the user and wait for approval unless auto mode is on.`));
+	}
+	return effects;
+}
+
 /**
- * Records a review after normalization. A fail sends the work back to its author, counts a round and emits lessons.
- * `role` names the reviewer; interrogate needs it, since its roles run in parallel and the stage decides once each has reported.
+ * Records a review after normalization. A fail sends the work to its fail target, counts a round and emits lessons.
+ * `role` names the reviewer; a panel step needs it, since its roles run in parallel and the step decides once each has reported.
  */
 export function recordReview(
 	state: EpicState,
 	config: WorkflowConfig,
-	stage: StageKey,
+	stage: string,
 	story: string | undefined,
 	runId: string,
 	normalized: NormalizedReview,
 	now: number,
 	role?: string,
 ): Step {
-	const rule = STAGES[stage];
-	if (!rule.review) throw new Error(`${stage} is not a review stage: record it with recordExit`);
+	const step = stepOf(state, stage);
+	if (step.kind !== "review") throw new Error(`${stage} is not a review stage: record it with recordExit`);
 	const ignored = unknownRun(state, story, runId);
 	if (ignored) return ignored;
 	const review = structuredClone(normalized);
@@ -631,35 +616,36 @@ export function recordReview(
 	if (review.downgraded.length > 0) {
 		effects.push(notify(`${what}: recorded as notes, not blockers, because they were not proven: ${review.downgraded.join("; ")}.`));
 	}
-	if (stage === "interrogate") {
-		effects.push(...recordInterrogation(draft, config, story as string, review, role, now));
+	if (isPanel(step) && story !== undefined) {
+		effects.push(...recordPanel(draft, step, story, review, role, now));
 		return { state: draft, effects };
 	}
 	if (review.verdict === "pass") {
-		effects.push(...(rule.advance ? rule.advance(draft, { config, story, data: review, now }) : passFrom(draft, config, story as string, stage)));
+		if (story === undefined) draft.phase = phaseAfter(draft, projectIndex(draft, stage));
+		else effects.push(...passStory(draft, story, stage));
 		return { state: draft, effects };
 	}
-	const entries = lessonsFor(draft, config, story, stage, roleName(config, stage), review.blockers, now);
-	effects.push(...failRound(draft, config, story, stage, `${what} failed. Blockers: ${titles(review.blockers)}.`, entries));
+	const entries = lessonsFor(draft, story, stage, roleName(draft, stage), review.blockers, now);
+	effects.push(...failRound(draft, story, stage, `${what} failed. Blockers: ${titles(review.blockers)}.`, entries));
 	return { state: draft, effects };
 }
 
-/** Keeps one interrogate result per role and decides once every role has reported: any fail fails the stage. */
-function recordInterrogation(draft: EpicState, config: WorkflowConfig, id: string, review: NormalizedReview, role: string | undefined, now: number): Effect[] {
-	const roles = config.roles.interrogate;
+/** Keeps one result per panel role and decides once every role has reported: any fail fails the step. */
+function recordPanel(draft: EpicState, step: WorkflowStep, id: string, review: NormalizedReview, role: string | undefined, now: number): Effect[] {
+	const roles = agentsOf(step);
 	if (role === undefined || !roles.includes(role)) {
-		throw new Error(`An interrogate review needs its reviewer role, one of ${roles.join(", ")} (got ${role ?? "none"})`);
+		throw new Error(`The ${step.id} review needs its reviewer role, one of ${roles.join(", ")} (got ${role ?? "none"})`);
 	}
 	const s = draft.stories[id];
 	s.interrogateResults = [...s.interrogateResults.filter((r) => r.role !== role), { role, review }];
 	const missing = roles.filter((r) => !s.interrogateResults.some((x) => x.role === r));
-	if (missing.length > 0) return [notify(`interrogate (story ${id}): ${role} gave ${review.verdict}. Waiting for ${missing.join(", ")}.`)];
+	if (missing.length > 0) return [notify(`${step.id} (story ${id}): ${role} gave ${review.verdict}. Waiting for ${missing.join(", ")}.`)];
 
 	const fails = s.interrogateResults.filter((r) => r.review.verdict === "fail");
-	if (fails.length === 0) return passFrom(draft, config, id, "interrogate");
-	const entries = fails.flatMap((r) => lessonsFor(draft, config, id, "interrogate", r.role, r.review.blockers, now));
+	if (fails.length === 0) return passStory(draft, id, step.id);
+	const entries = fails.flatMap((r) => lessonsFor(draft, id, step.id, r.role, r.review.blockers, now));
 	const blockers = fails.map((r) => `${r.role}: ${titles(r.review.blockers)}`).join("; ");
-	return failRound(draft, config, id, "interrogate", `interrogate (story ${id}) failed. Blockers: ${blockers}.`, entries);
+	return failRound(draft, id, step.id, `${step.id} (story ${id}) failed. Blockers: ${blockers}.`, entries);
 }
 
 /** The command the extension runs for a story: the configured one, unless it is "detect", then the Test Writer's. */
@@ -668,7 +654,7 @@ export function storyTestCommand(story: StoryState, config: WorkflowConfig): str
 }
 
 /**
- * Records the extension's test run for a story at code or deslop. A fail counts a Code Writer round.
+ * Records the extension's test run for a story at a tested write step. A fail fails at that step.
  * `refused` says why the test command was not run (the remote guard): the story is stuck, as with no test command.
  */
 export function recordTests(state: EpicState, config: WorkflowConfig, id: string, passed: boolean, output: string, refused?: string): Step {
@@ -679,57 +665,44 @@ export function recordTests(state: EpicState, config: WorkflowConfig, id: string
 	}
 	delete s.testsPending;
 	const at = s.stage;
-	if (!isStageKey(at) || !STAGES[at].tested) {
+	const step = findStep(draft.steps, at);
+	if (step?.kind !== "write" || !step.tested) {
 		return { state: draft, effects: [notify(`Ignored a test result for story ${id}: it is at ${at} now.`)] };
 	}
-	if (passed && !refused) return { state: draft, effects: passFrom(draft, config, id, at) };
+	if (passed && !refused) return { state: draft, effects: passFrom(draft, id, at) };
 	if (refused || !storyTestCommand(s, config)) {
 		s.stage = "stuck";
-		s.stuckAt = { loop: "code", stage: at, tests: true };
+		s.stuckAt = { loop: counterFor(draft.steps, at), stage: at, tests: true };
 		s.stuckReason = `${refused ?? "no test command"}: set testCommand in workflow.json, then /story ${id} retry`;
 		const text = `Story ${id} is stuck: ${s.stuckReason}. Its tests could not run, and no round was used. Report it to the user.`;
 		return { state: draft, effects: [notify(text)] };
 	}
 	const tail = output.trim().slice(-600);
-	return { state: draft, effects: failRound(draft, config, id, at, `The tests failed after ${at} (story ${id}). Output: ${tail}`) };
+	return { state: draft, effects: failRound(draft, id, at, `The tests failed after ${at} (story ${id}). Output: ${tail}`) };
 }
 
-function applyPlan(draft: EpicState, ctx: AdvanceContext): Effect[] {
-	const id = ctx.story as string;
-	const plan = ctx.data as PlanResult;
+function applyPlan(draft: EpicState, config: WorkflowConfig, step: WorkflowStep, id: string, plan: PlanResult): Effect[] {
 	draft.stories[id].plan = plan;
-	const problems = validatePlan(plan, ctx.config);
-	if (problems.length === 0) return passFrom(draft, ctx.config, id, "impl");
-	return failRound(draft, ctx.config, id, "impl", `The plan for story ${id} is invalid: ${problems.join("; ")}.`);
+	const problems = validatePlan(plan, config);
+	if (problems.length === 0) return passStory(draft, id, step.id);
+	return failRound(draft, id, step.id, `The plan for story ${id} is invalid: ${problems.join("; ")}.`);
 }
 
-function passPlanReview(draft: EpicState, ctx: AdvanceContext): Effect[] {
-	const id = ctx.story as string;
-	const effects = passFrom(draft, ctx.config, id, "impl-review");
-	if (draft.phase === "awaiting-approval") {
-		effects.push(notify(`The plan for story ${id} passed review. Report the story and its plan summary to the user and wait for approval unless auto mode is on.`));
-	}
-	return effects;
-}
-
-function applyTests(draft: EpicState, ctx: AdvanceContext): Effect[] {
-	const id = ctx.story as string;
-	draft.stories[id].testCommand = (ctx.data as TestsResult).command;
-	return passFrom(draft, ctx.config, id, "tests");
-}
-
-/** The Code Writer may send the story back to the tests once, when it reports a wrong test. */
-function applyCode(draft: EpicState, ctx: AdvanceContext): Effect[] {
-	const id = ctx.story as string;
+/** A code writer may send the story back once, through its `sendBackTo` review, when it reports a wrong test. */
+function applyCode(draft: EpicState, step: WorkflowStep, id: string, testWrong: string | undefined): Effect[] {
 	const s = draft.stories[id];
-	const testWrong = (ctx.data as CodeResult).testWrong?.trim();
-	if (!testWrong) return startTests(draft, id);
+	const back = step.sendBackTo;
+	if (!testWrong || !back) return afterWrite(draft, id, step.id);
+	if (!appliesTo(stepOf(draft, back), draft.size, true)) {
+		const text = `Story ${id}: the Code Writer says a test is wrong (${testWrong}), but ${back} doesn't run for a ${draft.size} epic, so the tests run as they are.`;
+		return [notify(text), ...afterWrite(draft, id, step.id)];
+	}
 	if (s.testWrongUsed) {
-		const text = `Story ${id}: the Code Writer says a test is wrong (${testWrong}), but its one send-back to the Test Writer is used, so the tests run as they are and a fail counts a code round.`;
-		return [notify(text), ...startTests(draft, id)];
+		const text = `Story ${id}: the Code Writer says a test is wrong (${testWrong}), but its one send-back to the Test Writer is used, so the tests run as they are and a fail counts a ${counterFor(draft.steps, step.id)} round.`;
+		return [notify(text), ...afterWrite(draft, id, step.id)];
 	}
 	s.testWrongUsed = true;
-	return failRound(draft, ctx.config, id, "tests-review", `Story ${id} goes back to the tests: the Code Writer says a test is wrong: ${testWrong}.`);
+	return failRound(draft, id, back, `Story ${id} goes back to the ${failTarget(draft.steps, back)}: the Code Writer says a test is wrong: ${testWrong}.`);
 }
 
 /** Why an `ok` proof does not count: it ran nothing, or not the plan's method. */
@@ -740,74 +713,78 @@ function proofGap(proof: ProofResult, plan: PlanResult | undefined): string | un
 	return undefined;
 }
 
-function applyProof(draft: EpicState, ctx: AdvanceContext): Effect[] {
-	const id = ctx.story as string;
-	const proof = ctx.data as ProofResult;
+function applyProof(draft: EpicState, step: WorkflowStep, id: string, proof: ProofResult): Effect[] {
 	const gap = proof.ok ? proofGap(proof, draft.stories[id].plan) : undefined;
 	if (proof.ok && !gap) {
 		draft.stories[id].proof = proof;
-		return passFrom(draft, ctx.config, id, "proof");
+		return passFrom(draft, id, step.id);
 	}
 	const why = gap ? `it does not count: ${gap}` : `failed: ${proof.behavior}`;
-	return failRound(draft, ctx.config, id, "proof", `The runtime proof for story ${id} ${why}.`);
+	return failRound(draft, id, step.id, `The runtime proof for story ${id} ${why}.`);
 }
 
-function applySplit(draft: EpicState, result: StoriesResult): Effect[] {
-	if (result.stories.length === 0) {
-		return [notify("The story split returned no stories. The epic stays at split; spawn split again.")];
-	}
-	if (result.stories.some((s) => s.id === "spec")) {
-		return [notify("The story split was rejected: the story id spec is reserved for the spec loop (/story spec). The epic stays at split; spawn split again.")];
+function applySplit(draft: EpicState, step: WorkflowStep, result: StoriesResult): Effect[] {
+	const again = `The epic stays at ${step.id}; spawn ${step.id} again.`;
+	if (result.stories.length === 0) return [notify(`The story split returned no stories. ${again}`)];
+	const taken = result.stories.find((s) => isProjectStep(draft, s.id));
+	if (taken) {
+		return [notify(`The story split was rejected: the story id ${taken.id} is taken by a project step of the workflow (/story ${taken.id}). ${again}`)];
 	}
 	let waves: string[][];
 	try {
 		waves = computeWaves(result.stories);
 	} catch (err) {
 		if (!(err instanceof GraphError)) throw err;
-		return [notify(`The story split was rejected: ${err.message}. The epic stays at split; spawn split again.`)];
+		return [notify(`The story split was rejected: ${err.message}. ${again}`)];
 	}
 	const specs = new Map(result.stories.map((s) => [s.id, s]));
+	const first = firstStage(draft);
 	draft.stories = {};
 	waves.forEach((ids, i) => {
-		for (const id of ids) draft.stories[id] = newStory(specs.get(id) as StorySpec, i + 1, "impl");
+		for (const id of ids) draft.stories[id] = newStory(specs.get(id) as StorySpec, i + 1, first);
 	});
 	draft.order = waves.flat();
-	draft.phase = "awaiting-approval";
+	draft.phase = phaseAfter(draft, projectIndex(draft, step.id));
 	const summary = waves.map((ids, i) => `wave ${i + 1}: ${ids.join(", ")}`).join("; ");
 	return [notify(`Split into ${draft.order.length} stories (${summary}). Report them to the user and wait for approval unless auto mode is on.`)];
 }
 
-function applyIssues(draft: EpicState, result: IssuesResult): Effect[] {
+function applyIssues(draft: EpicState, step: WorkflowStep, result: IssuesResult): Effect[] {
 	const missing = draft.order.filter((id) => !Object.hasOwn(result.stories, id));
 	if (missing.length > 0) {
-		return [notify(`The issue writer gave no issue for stories ${missing.join(", ")}. The epic stays at issues; spawn issues again.`)];
+		return [notify(`The issue writer gave no issue for stories ${missing.join(", ")}. The epic stays at ${step.id}; spawn ${step.id} again.`)];
 	}
 	draft.epicIssue = result.epic;
 	for (const id of draft.order) draft.stories[id].issue = result.stories[id];
-	draft.phase = "running";
+	draft.phase = phaseAfter(draft, projectIndex(draft, step.id));
 	return [];
 }
 
-/** The user's OK on the split. Allowed only while the epic awaits approval. */
+/** The user's OK on the plan. Allowed only while the epic awaits approval. */
 export function approve(state: EpicState, config: WorkflowConfig): EpicState {
 	if (state.phase !== "awaiting-approval") throw new Error(`Nothing awaits approval: the epic is at ${state.phase}.`);
 	const draft = structuredClone(state);
 	draft.approved = true;
-	draft.phase = afterApproval(draft, config);
+	draft.phase = afterApproval(draft);
 	return draft;
 }
 
-/** Sends an epic awaiting approval back to the spec or the split. The stories are cleared; the split makes new ones. */
-export function replan(state: EpicState, to: "spec" | "split"): EpicState {
+/** Sends an epic awaiting approval back to a spec or split step before approval. The stories are cleared; the split makes new ones. */
+export function replan(state: EpicState, to: string): EpicState {
 	if (state.phase !== "awaiting-approval") throw new Error(`Only a plan awaiting approval can be re-planned: the epic is at ${state.phase}.`);
-	if (state.size !== "epic") throw new Error(`A ${state.size} change has no spec or split to go back to; start a new epic instead.`);
+	const index = projectIndex(state, to);
+	const step = state.steps.project[index];
+	if (!step || (step.kind !== "spec" && step.kind !== "split") || index > approvalIndex(state)) {
+		throw new Error(`${to} is not a spec or split step before approval, so the plan cannot go back to it.`);
+	}
+	if (!appliesTo(step, state.size, false)) throw new Error(`A ${state.size} change has no ${to} to go back to; start a new epic instead.`);
 	const draft = structuredClone(state);
-	draft.phase = to;
+	draft.phase = phaseOf(step);
 	draft.approved = false;
 	draft.stories = {};
 	draft.order = [];
-	delete draft.rounds.spec;
-	delete draft.extraRounds.spec;
+	draft.rounds = {};
+	draft.extraRounds = {};
 	return draft;
 }
 

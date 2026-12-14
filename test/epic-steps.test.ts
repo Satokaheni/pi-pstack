@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+	approve,
+	checkSpawn,
+	recordExit,
+	recordReview,
+	recordSpawn,
+	recordTests,
+	setRisky,
+	startEpic,
+	type Effect,
+	type EpicState,
+	type Step,
+} from "../extensions/pstack/epic.ts";
+import type { PlanResult } from "../extensions/pstack/results.ts";
+import type { NormalizedReview } from "../extensions/pstack/review.ts";
+import { DEFAULT_STEPS, preApprovalSteps } from "../extensions/pstack/steps.ts";
+import { DEFAULT_WORKFLOW, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
+import { SMALL, withoutStep, withSteps } from "./workflow-helpers.ts";
+
+const NOW = Date.UTC(2026, 11, 13, 9, 30);
+const small: WorkflowConfig = withSteps(DEFAULT_WORKFLOW, SMALL);
+const cfg: WorkflowConfig = withoutStep(DEFAULT_WORKFLOW, "issues");
+
+const passed: NormalizedReview = { verdict: "pass", blockers: [], notes: [], downgraded: [] };
+const failed: NormalizedReview = {
+	verdict: "fail",
+	blockers: [{ title: "Off by one", severity: "blocker", proven: true, location: "src/a.ts:3", change: "use <" }],
+	notes: [],
+	downgraded: [],
+};
+const localPlan: PlanResult = { summary: "add the flag", proofMethod: "local", proofDetail: "npm start", ports: [] };
+const brokenProof = { ok: false, method: "local", steps: [{ command: "npm start", output: "crash" }], behavior: "it crashes", artifacts: [] };
+
+const notices = (effects: Effect[]): string[] => effects.flatMap((e) => (e.type === "notify" ? [e.text] : []));
+
+let runs = 0;
+
+function exit(state: EpicState, stage: string, story: string | undefined, data: unknown, config: WorkflowConfig): Step {
+	assert.deepEqual(checkSpawn(state, config, stage, story, false), { ok: true }, `${stage} should be allowed`);
+	const id = `r${++runs}`;
+	return recordExit(recordSpawn(state, stage, story, id), config, stage, story, id, { stage, data }, NOW);
+}
+
+function review(state: EpicState, stage: string, story: string | undefined, normalized: NormalizedReview, config: WorkflowConfig): Step {
+	assert.deepEqual(checkSpawn(state, config, stage, story, false), { ok: true }, `${stage} should be allowed`);
+	const id = `r${++runs}`;
+	return recordReview(recordSpawn(state, stage, story, id), config, stage, story, id, normalized, NOW);
+}
+
+/** An approved small epic on `steps`, with story s1 planned and placed at `stage`. */
+function smallAt(stage: string, steps = SMALL, config = small): EpicState {
+	const state = approve(startEpic("Add a flag", "small", NOW, steps), config);
+	state.stories.s1.plan = localPlan;
+	state.stories.s1.stage = stage;
+	return state;
+}
+
+test("a small epic walks plan to pr", () => {
+	let state = startEpic("Add a flag", "small", NOW, SMALL);
+	assert.equal(state.phase, "awaiting-approval");
+	assert.equal(state.approved, false);
+	assert.equal(state.stories.s1.stage, "plan");
+	assert.deepEqual(state.steps, SMALL);
+
+	const plan = exit(state, "plan", "s1", localPlan, small);
+	state = plan.state;
+	assert.equal(state.stories.s1.stage, "code");
+	assert.equal(state.phase, "awaiting-approval");
+	assert.ok(notices(plan.effects).some((t) => t.includes("approval")), JSON.stringify(plan.effects));
+	const gated = checkSpawn(state, small, "code", "s1", false);
+	assert.ok(!gated.ok && gated.reason.includes("approval"), JSON.stringify(gated));
+
+	state = approve(state, small);
+	assert.equal(state.phase, "running");
+	const code = exit(state, "code", "s1", {}, small);
+	assert.deepEqual(code.effects, [{ type: "run-tests", story: "s1" }]);
+	const tests = recordTests(code.state, small, "s1", true, "ok");
+	assert.equal(tests.state.stories.s1.stage, "lint");
+	assert.equal(tests.state.stories.s1.checkPending, true);
+	assert.deepEqual(tests.effects, [{ type: "run-check", story: "s1", step: "lint" }]);
+});
+
+test("a review fail charges the target's counter", () => {
+	const out = review(smallAt("review"), "review", "s1", failed, small);
+	assert.equal(out.state.stories.s1.stage, "code");
+	assert.equal(out.state.stories.s1.rounds.code, 1);
+	assert.equal(out.state.stories.s1.rounds.review, undefined);
+	assert.equal(out.state.stories.s1.fixFor, undefined);
+	assert.ok(notices(out.effects).some((t) => t.includes("Round 1 of 3") && t.includes("coder (code)")), JSON.stringify(out.effects));
+});
+
+test("afterFix return skips straight back", () => {
+	const out = exit(smallAt("proof"), "proof", "s1", brokenProof, small);
+	assert.equal(out.state.stories.s1.stage, "code");
+	assert.equal(out.state.stories.s1.fixFor, "proof");
+	assert.equal(out.state.stories.s1.rounds.proof, 1);
+	assert.equal(out.state.stories.s1.rounds.code, undefined);
+
+	const code = exit(out.state, "code", "s1", {}, small);
+	const tests = recordTests(code.state, small, "s1", true, "ok");
+	assert.equal(tests.state.stories.s1.stage, "proof");
+	assert.equal(tests.state.stories.s1.fixFor, undefined);
+	assert.equal(tests.state.stories.s1.checkPending, undefined);
+});
+
+test("a risky-only step is skipped for a story that isn't risky", () => {
+	const state = smallAt("thermo", DEFAULT_STEPS, cfg);
+	assert.equal(review(state, "thermo", "s1", passed, cfg).state.stories.s1.stage, "pr");
+	const risky = review(setRisky(state, "s1", true), "thermo", "s1", passed, cfg);
+	assert.equal(risky.state.stories.s1.stage, "interrogate");
+	assert.ok(!risky.effects.some((e) => e.type === "open-pr"));
+});
+
+test("a size-limited step is skipped", () => {
+	let state = startEpic("Fix a typo", "tiny", NOW, DEFAULT_STEPS);
+	assert.equal(state.stories.s1.stage, "code");
+	state = exit(state, "code", "s1", {}, cfg).state;
+	state = recordTests(state, cfg, "s1", true, "ok").state;
+	assert.equal(state.stories.s1.stage, "code-review");
+	const out = review(state, "code-review", "s1", passed, cfg);
+	assert.equal(out.state.stories.s1.stage, "pr");
+	assert.deepEqual(out.effects, [{ type: "open-pr", story: "s1", draft: false }]);
+});
+
+test("the epic keeps its own steps", () => {
+	// workflow.json lost its lint step mid-epic: the epic still runs the list it started with.
+	const edited = withoutStep(small, "lint");
+	assert.equal(edited.steps.story.some((s) => s.id === "lint"), false);
+	const code = exit(smallAt("code", SMALL, edited), "code", "s1", {}, edited);
+	const tests = recordTests(code.state, edited, "s1", true, "ok");
+	assert.equal(tests.state.stories.s1.stage, "lint");
+	assert.deepEqual(tests.effects, [{ type: "run-check", story: "s1", step: "lint" }]);
+});
+
+test("send-back to a step that doesn't run", () => {
+	const out = exit(startEpic("Fix a typo", "tiny", NOW, DEFAULT_STEPS), "code", "s1", { testWrong: "x" }, cfg);
+	const said = notices(out.effects);
+	assert.equal(said.length, 1);
+	assert.ok(said[0].includes("doesn't run for a tiny epic"), said[0]);
+	assert.ok(out.effects.some((e) => e.type === "run-tests"));
+	assert.equal(out.state.stories.s1.stage, "code");
+	assert.equal(out.state.stories.s1.testsPending, true);
+	assert.equal(out.state.stories.s1.rounds["tests-review"], undefined);
+	assert.equal(out.state.stories.s1.rounds.tests, undefined);
+});
+
+test("split refuses a story id that is a project step id", () => {
+	let state = startEpic("Add login", "epic", NOW, DEFAULT_STEPS);
+	state = exit(state, "spec", undefined, { summary: "spec written" }, cfg).state;
+	state = review(state, "spec-review", undefined, passed, cfg).state;
+	assert.equal(state.phase, "split");
+	const out = exit(state, "split", undefined, { stories: [{ id: "spec-review", title: "X", acceptance: [], dependsOn: [] }] }, cfg);
+	assert.equal(out.state.phase, "split");
+	assert.deepEqual(out.state.stories, {});
+	assert.ok(notices(out.effects).some((t) => t.includes("spec-review")), JSON.stringify(out.effects));
+});
+
+test("only a small epic's plan and its reviews run before approval", () => {
+	assert.deepEqual(preApprovalSteps(DEFAULT_STEPS, "small"), ["impl", "impl-review"]);
+	assert.deepEqual(preApprovalSteps(SMALL, "small"), ["plan"]);
+	assert.deepEqual(preApprovalSteps(DEFAULT_STEPS, "epic"), []);
+	assert.deepEqual(preApprovalSteps(DEFAULT_STEPS, "tiny"), []);
+});

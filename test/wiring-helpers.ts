@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
+import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import pstack, { type PstackDeps } from "../extensions/pstack/index.ts";
 import type { CommandResult, OpenPrOptions } from "../extensions/pstack/mechanics.ts";
 import { SubagentManager, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
@@ -235,7 +236,7 @@ export const story = (over: Partial<StoryState>): StoryState => ({
 });
 
 export function saveSmall(over: Partial<StoryState>, epic: Partial<EpicState> = {}): EpicState {
-	const state: EpicState = { ...startEpic("Version endpoint", "small", Date.UTC(2026, 11, 12)), phase: "running", approved: true, ...epic };
+	const state: EpicState = { ...startEpic("Version endpoint", "small", Date.UTC(2026, 11, 12), DEFAULT_STEPS), phase: "running", approved: true, ...epic };
 	state.stories = { s1: story(over) };
 	saveEpic(dirs.repo, state);
 	return state;

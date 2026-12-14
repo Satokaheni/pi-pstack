@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
+import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { ALL_MODELS, dirs, FakeManager, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
@@ -16,7 +17,7 @@ const OK = { code: 0, output: "ok", timedOut: false };
 
 /** Saves an epic-size epic, running and approved, with these stories. */
 function saveStories(stories: Record<string, Partial<StoryState>>): EpicState {
-	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12)), phase: "running", approved: true };
+	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12), DEFAULT_STEPS), phase: "running", approved: true };
 	state.stories = {};
 	for (const [id, over] of Object.entries(stories)) {
 		const base = story({});
@@ -283,7 +284,7 @@ test("the issue writer's bash runs only its gh commands; its read tools stay", a
 });
 
 test("the issue writer is the one role spawned with the user's GitHub credentials", async () => {
-	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12)), phase: "issues", approved: true };
+	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12), DEFAULT_STEPS), phase: "issues", approved: true };
 	state.stories = { s1: story({}) };
 	state.order = ["s1"];
 	saveEpic(dirs.repo, state);

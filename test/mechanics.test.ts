@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { EpicState, StoryState } from "../extensions/pstack/epic.ts";
 import { prBody, runCommand } from "../extensions/pstack/mechanics.ts";
+import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 
 const story = (over: Partial<StoryState> = {}): StoryState => ({
 	spec: { id: "s1", title: "Add Slack alerts", acceptance: ["posts a message", "retries once"], dependsOn: [] },
@@ -18,6 +19,7 @@ const epic = (): EpicState => ({
 	slug: "2026-12-12-alerts",
 	name: "Alerts",
 	size: "epic",
+	steps: DEFAULT_STEPS,
 	phase: "running",
 	approved: true,
 	rounds: {},

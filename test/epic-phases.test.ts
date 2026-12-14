@@ -12,6 +12,7 @@ import {
 } from "../extensions/pstack/epic.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
 import { DEFAULT_WORKFLOW, type StageKey, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
+import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import { withoutStep } from "./workflow-helpers.ts";
 
 const NOW = Date.UTC(2026, 11, 12, 9, 30);
@@ -55,14 +56,14 @@ const twoStories = {
 
 /** An epic that has passed spec review and been split into stories a and b. */
 function atApproval(): EpicState {
-	let state = startEpic("Add login", "epic", NOW);
+	let state = startEpic("Add login", "epic", NOW, DEFAULT_STEPS);
 	state = run(state, "spec", { summary: "spec written" }).state;
 	state = review(state, "spec-review", passed).state;
 	return run(state, "split", twoStories).state;
 }
 
 test("epic walks spec to approval", () => {
-	let state = startEpic("Add login", "epic", NOW);
+	let state = startEpic("Add login", "epic", NOW, DEFAULT_STEPS);
 	assert.equal(state.phase, "spec");
 	assert.equal(state.approved, false);
 	state = run(state, "spec", { summary: "spec written" }).state;
@@ -89,7 +90,7 @@ test("story roles refused before approval", () => {
 
 test("auto mode skips the wait", () => {
 	const state = atApproval();
-	assert.deepEqual(checkSpawn(state, noIssues, "impl", "a", true), { ok: true });
+	assert.deepEqual(checkSpawn({ ...state, steps: noIssues.steps }, noIssues, "impl", "a", true), { ok: true });
 	// With issue tracking on, auto mode lets the issue writer go first and story roles wait for it.
 	assert.deepEqual(checkSpawn(state, cfg, "issues", undefined, true), { ok: true });
 	const impl = checkSpawn(state, cfg, "impl", "a", true);
@@ -98,7 +99,7 @@ test("auto mode skips the wait", () => {
 });
 
 test("spec review fail loops and stops at limit", () => {
-	let state = startEpic("Add login", "epic", NOW);
+	let state = startEpic("Add login", "epic", NOW, DEFAULT_STEPS);
 	const effects: Effect[] = [];
 	for (let i = 1; i <= 3; i++) {
 		state = run(state, "spec", { summary: `draft ${i}` }).state;
@@ -128,7 +129,7 @@ test("spec review fail loops and stops at limit", () => {
 });
 
 test("missing result does not consume a round", () => {
-	const start = startEpic("Add login", "epic", NOW);
+	const start = startEpic("Add login", "epic", NOW, DEFAULT_STEPS);
 	const out = recordExit(recordSpawn(start, "spec", undefined, "r1"), cfg, "spec", undefined, "r1", undefined, NOW);
 	assert.equal(out.state.phase, "spec");
 	assert.equal(out.state.rounds.spec, undefined);
@@ -144,14 +145,14 @@ test("missing result does not consume a round", () => {
 });
 
 test("a result that does not match its schema changes nothing", () => {
-	const start = recordSpawn(startEpic("Add login", "epic", NOW), "spec", undefined, "r1");
+	const start = recordSpawn(startEpic("Add login", "epic", NOW, DEFAULT_STEPS), "spec", undefined, "r1");
 	const out = recordExit(start, cfg, "spec", undefined, "r1", { stage: "spec", data: { nope: 1 } }, NOW);
 	assert.equal(out.state.phase, "spec");
 	assert.ok(notices(out.effects).length > 0);
 });
 
 test("tiny starts pre-approved at code", () => {
-	const tiny = startEpic("Fix typo in README", "tiny", NOW);
+	const tiny = startEpic("Fix typo in README", "tiny", NOW, DEFAULT_STEPS);
 	assert.equal(tiny.phase, "awaiting-approval");
 	assert.equal(tiny.approved, true);
 	assert.deepEqual(tiny.order, ["s1"]);
@@ -161,7 +162,7 @@ test("tiny starts pre-approved at code", () => {
 	assert.deepEqual(checkSpawn(tiny, cfg, "code", "s1", false), { ok: true });
 	assert.equal(recordSpawn(tiny, "code", "s1", "r1").phase, "running");
 
-	const small = startEpic("Add a flag", "small", NOW);
+	const small = startEpic("Add a flag", "small", NOW, DEFAULT_STEPS);
 	assert.equal(small.phase, "awaiting-approval");
 	assert.equal(small.approved, false);
 	assert.equal(small.stories.s1.stage, "impl");
@@ -173,7 +174,7 @@ test("tiny starts pre-approved at code", () => {
 });
 
 test("cycle keeps phase split", () => {
-	let state = startEpic("Add login", "epic", NOW);
+	let state = startEpic("Add login", "epic", NOW, DEFAULT_STEPS);
 	state = run(state, "spec", { summary: "spec written" }).state;
 	state = review(state, "spec-review", passed).state;
 	const out = run(state, "split", {
@@ -193,7 +194,7 @@ test("approval goes to issues, issues fill numbers, then running", () => {
 	const approved = approve(state, cfg);
 	assert.equal(approved.approved, true);
 	assert.equal(approved.phase, "issues");
-	assert.equal(approve(state, noIssues).phase, "running");
+	assert.equal(approve({ ...state, steps: noIssues.steps }, noIssues).phase, "running");
 	assert.throws(() => approve(approved, cfg), /approval/);
 
 	const out = run(approved, "issues", { epic: 10, stories: { a: 11, b: 12 } });
@@ -215,7 +216,7 @@ test("curate emits curator edits and finishes", () => {
 });
 
 test("a stage that does not match the phase is refused naming the expected stage", () => {
-	const state = run(startEpic("Add login", "epic", NOW), "spec", { summary: "spec written" }).state;
+	const state = run(startEpic("Add login", "epic", NOW, DEFAULT_STEPS), "spec", { summary: "spec written" }).state;
 	const check = checkSpawn(state, cfg, "split", undefined, false);
 	assert.ok(!check.ok && check.reason.includes("spec-review"), JSON.stringify(check));
 	const busy = recordSpawn(state, "spec-review", undefined, "r1");
@@ -227,7 +228,7 @@ test("functions do not mutate their input", () => {
 	const snapshot = structuredClone(state);
 	recordSpawn(state, "issues", undefined, "x");
 	approve(state, cfg);
-	const atSpec = startEpic("Add login", "epic", NOW);
+	const atSpec = startEpic("Add login", "epic", NOW, DEFAULT_STEPS);
 	const specSnapshot = structuredClone(atSpec);
 	recordExit(atSpec, cfg, "spec", undefined, "r1", { stage: "spec", data: { summary: "s" } }, NOW);
 	assert.deepEqual(state, snapshot);

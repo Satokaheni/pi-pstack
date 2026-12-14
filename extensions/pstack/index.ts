@@ -38,7 +38,7 @@ import { schemaForStage } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
-import { DEFAULT_WORKFLOW, DUCK_STAGE, type Loop, loadWorkflow, type ResultStage } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, DUCK_STAGE, loadWorkflow, type ResultStage } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
@@ -97,7 +97,7 @@ const isEffort = (value: string | undefined): value is Effort => EFFORTS.include
 
 const isStage = (value: string | undefined): value is ResultStage => value === DUCK_STAGE || (value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value));
 
-const STAGE_LOOPS: Partial<Record<string, Loop>> = {
+const STAGE_LOOPS: Partial<Record<string, string>> = {
 	impl: "impl",
 	"impl-review": "impl",
 	tests: "tests",
@@ -135,7 +135,7 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 			if (unmerged) return { id, title: s.spec.title, detail: `waiting on merge ${unmerged.map((u) => (u.startsWith("story ") ? u : prNumber(u))).join(", ")}`, stuck };
 			const loop = STAGE_LOOPS[stuck ? s.stuckAt?.stage ?? s.stage : s.stage];
 			const stage = (stuck ? s.stuckAt?.stage : s.stage) ?? s.stage;
-			const rounds = loop === undefined ? "" : ` ${Math.min(limitOf(config, s, loop), (s.rounds[loop] ?? 0) + (stuck ? 0 : 1))}/${limitOf(config, s, loop)}`;
+			const rounds = loop === undefined ? "" : ` ${Math.min(limitOf(state, s, loop), (s.rounds[loop] ?? 0) + (stuck ? 0 : 1))}/${limitOf(state, s, loop)}`;
 			const label = stuck ? `stuck at ${stage.replace(/-/g, " ")}` : s.stage.replace(/-/g, " ");
 			return { id, title: s.spec.title, detail: `wave ${s.wave} · ${label}${rounds}`, stuck };
 		}),

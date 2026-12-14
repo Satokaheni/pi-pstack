@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before as beforeAll, test } from "node:test";
-import { approve, checkSpawn, recordSpawn, startEpic } from "../extensions/pstack/epic.ts";
+import { approve, checkSpawn, recordSpawn, startEpic, type EpicState } from "../extensions/pstack/epic.ts";
+import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import {
 	ensureExcluded,
 	epicDir,
@@ -63,9 +64,9 @@ test("paths live under the main checkout", () => {
 });
 
 test("save and load active epic", () => {
-	const old = startEpic("old one", "small", Date.UTC(2026, 0, 1));
-	const newer = startEpic("newer one", "small", Date.UTC(2026, 5, 1));
-	const done = { ...startEpic("finished", "small", Date.UTC(2026, 10, 1)), phase: "done" as const };
+	const old = startEpic("old one", "small", Date.UTC(2026, 0, 1), DEFAULT_STEPS);
+	const newer = startEpic("newer one", "small", Date.UTC(2026, 5, 1), DEFAULT_STEPS);
+	const done = { ...startEpic("finished", "small", Date.UTC(2026, 10, 1), DEFAULT_STEPS), phase: "done" as const };
 	saveEpic(repo, old);
 	saveEpic(repo, newer);
 	saveEpic(repo, done);
@@ -81,7 +82,7 @@ test("save and load active epic", () => {
 });
 
 test("saving again overwrites the existing state.json", () => {
-	const first = startEpic("overwrite me", "small", Date.UTC(2026, 6, 1));
+	const first = startEpic("overwrite me", "small", Date.UTC(2026, 6, 1), DEFAULT_STEPS);
 	saveEpic(repo, first);
 	const second = { ...first, approved: true, name: "renamed" };
 	saveEpic(repo, second);
@@ -89,9 +90,16 @@ test("saving again overwrites the existing state.json", () => {
 	assert.deepEqual(readdirSync(epicDir(repo, first.slug)), ["state.json"]);
 });
 
+test("an epic saved without steps loads with the default steps", () => {
+	const { steps: _, ...old } = startEpic("before steps", "small", Date.UTC(2026, 8, 1), DEFAULT_STEPS);
+	const dir = join(base, "old-epic");
+	saveEpic(dir, old as EpicState);
+	assert.deepEqual(loadActiveEpic(dir).epic?.steps, DEFAULT_STEPS);
+});
+
 test("recover clears running but keeps stage", () => {
 	// Built through the public API, then the story is moved to code-review directly.
-	let state = approve(startEpic("recover me", "tiny", Date.UTC(2026, 11, 12)), DEFAULT_WORKFLOW);
+	let state = approve(startEpic("recover me", "tiny", Date.UTC(2026, 11, 12), DEFAULT_STEPS), DEFAULT_WORKFLOW);
 	state.stories.s1.stage = "code-review";
 	state.stories.s1.rounds = { code: 1 };
 	state = recordSpawn(state, "code-review", "s1", "a3");

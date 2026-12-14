@@ -4,6 +4,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { AgentsView, formatCost, mountDashboard, tabBar, type EpicView } from "../extensions/pstack/dashboard.ts";
 import { epicView } from "../extensions/pstack/index.ts";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
+import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
 import type { SubagentManager, SubagentRun } from "../extensions/pstack/runner.ts";
 
@@ -83,7 +84,7 @@ function story(id: string, wave: number, over: Partial<StoryState> = {}, depends
 
 test("epicView builds the line, details and stuck flag from the epic state", () => {
 	const state: EpicState = {
-		...startEpic("checkout flow", "epic", Date.UTC(2026, 11, 12)),
+		...startEpic("checkout flow", "epic", Date.UTC(2026, 11, 12), DEFAULT_STEPS),
 		phase: "running",
 		approved: true,
 		order: ["a", "b", "c", "d"],

@@ -1,30 +1,35 @@
 // Story scheduling and the user's story commands. epic.ts re-exports the public functions, so import them from there.
+import { appliesTo, counterFor, failTarget, findStep, phaseOf } from "./steps.ts";
 import {
 	activeCount,
+	afterWrite,
 	checkSpawn,
+	commitsWork,
+	expectedStage,
 	INACTIVE,
-	isStageKey,
 	limitOf,
-	loopRule,
 	notify,
 	passFrom,
+	phaseAfter,
 	startTests,
+	stepForPhase,
+	stepOf,
 	storyOf,
 	who,
 	type Effect,
 	type EpicState,
 	type Step,
-	type StoryStage,
 	type StoryState,
 } from "./epic.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
 /** Every story is done, dropped or blocked: the epic moves to the curator, or ends. */
-function finishIfComplete(draft: EpicState, config: WorkflowConfig): Effect[] {
+function finishIfComplete(draft: EpicState): Effect[] {
 	const settled = (id: string) => ["done", "dropped", "blocked"].includes(draft.stories[id].stage);
 	if (draft.phase !== "running" || !draft.order.every(settled)) return [];
-	draft.phase = config.curator ? "curate" : "done";
-	const next = config.curator ? `Spawn ${who(config, "curator")} next.` : "The epic is done.";
+	const curate = draft.steps.project.find((step) => step.kind === "curate" && appliesTo(step, draft.size, false));
+	draft.phase = curate ? phaseOf(curate) : "done";
+	const next = curate ? `Spawn ${who(draft, curate.id)} next.` : "The epic is done.";
 	return [notify(`Every story is done, dropped or blocked. ${next}`)];
 }
 
@@ -56,8 +61,9 @@ export function readyStories(
 	let free = config.maxParallelStories - activeCount(state);
 	for (const id of state.order) {
 		const s = state.stories[id];
-		if (!isStageKey(s.stage) || !checkSpawn(state, config, s.stage, id, auto).ok) continue;
-		const ports = s.stage === "proof" ? (s.plan?.ports ?? []) : [];
+		const step = findStep(state.steps, s.stage);
+		if (!step || !checkSpawn(state, config, s.stage, id, auto).ok) continue;
+		const ports = step.kind === "proof" ? (s.plan?.ports ?? []) : [];
 		if (ports.some((p) => held.has(p))) continue;
 		if (!s.started) {
 			if (free <= 0 || unmergedDeps(state, s, mergedPrs).length > 0) continue;
@@ -101,32 +107,38 @@ function blockDependents(draft: EpicState): string[] {
 	return marked;
 }
 
-function specCommand(state: EpicState, config: WorkflowConfig, action: "pass" | "retry" | "drop", n: number): Step {
-	if (action === "drop") throw new Error("The spec loop cannot be dropped. Use /story spec retry [n] or /story spec pass.");
-	const rounds = state.rounds.spec ?? 0;
-	const limit = limitOf(config, state, "spec");
-	if (!["spec", "spec-review"].includes(state.phase) || rounds < limit) {
-		throw new Error(`The spec loop is not stuck (the epic is at ${state.phase}, ${rounds} of ${limit} rounds used).`);
+/** The project counters /story takes in place of a story id: the steps a project review sends its work back to. */
+const projectCounters = (state: EpicState): string[] =>
+	state.steps.project.filter((step) => step.kind === "review").map((step) => counterFor(state.steps, step.id));
+
+function loopCommand(state: EpicState, counter: string, action: "pass" | "retry" | "drop", n: number): Step {
+	if (action === "drop") throw new Error(`The ${counter} loop cannot be dropped. Use /story ${counter} retry [n] or /story ${counter} pass.`);
+	const rounds = state.rounds[counter] ?? 0;
+	const limit = limitOf(state, state, counter);
+	const at = stepForPhase(state, state.phase);
+	if (!at || (at.id !== counter && counterFor(state.steps, at.id) !== counter) || rounds < limit) {
+		throw new Error(`The ${counter} loop is not stuck (the epic is at ${state.phase}, ${rounds} of ${limit} rounds used).`);
 	}
 	const draft = structuredClone(state);
 	if (action === "pass") {
-		draft.phase = "split";
-		return { state: draft, effects: [notify(`The user accepted the spec. Spawn ${who(config, "split")}.`)] };
+		draft.phase = phaseAfter(draft, state.steps.project.indexOf(at));
+		return { state: draft, effects: [notify(`The user accepted the ${counter}. The next stage is ${expectedStage(draft, draft.phase)}.`)] };
 	}
-	draft.extraRounds.spec = (draft.extraRounds.spec ?? 0) + n;
-	draft.phase = "spec";
-	return { state: draft, effects: [notify(`The spec loop has ${n} more round(s). Spawn ${who(config, "spec")} with the open findings.`)] };
+	draft.extraRounds[counter] = (draft.extraRounds[counter] ?? 0) + n;
+	draft.phase = phaseOf(stepOf(draft, counter));
+	return { state: draft, effects: [notify(`The ${counter} loop has ${n} more round(s). Spawn ${who(draft, counter)} with the open findings.`)] };
 }
 
 /**
- * The user's `/story <id> pass|retry [n]|drop`. `pass` and `retry` resolve a stuck story (or, with id `spec`, a stuck spec loop):
- * `pass` moves on as if the stage that got stuck had passed and clears that loop's rounds, `retry` grants `n` more rounds
- * and returns to the loop's author (or, for a story stuck without a test command, runs the tests again).
+ * The user's `/story <id> pass|retry [n]|drop`. `pass` and `retry` resolve a stuck story (or, with the id of a project
+ * counter such as `spec`, a stuck project loop): `pass` moves on as if the step that got stuck had passed and clears that
+ * counter's rounds, `retry` grants `n` more rounds and returns to the failed step's fail target (or, for a story stuck
+ * without a test command, runs the tests again).
  * `drop` drops a story that is not done and blocks the stories that depend on it.
  */
 export function storyCommand(state: EpicState, config: WorkflowConfig, id: string, action: "pass" | "retry" | "drop", n = 1): Step {
 	if (!Number.isInteger(n) || n < 1) throw new Error(`The number of rounds must be a whole number of at least 1 (got ${n}).`);
-	if (id === "spec") return specCommand(state, config, action, n);
+	if (projectCounters(state).includes(id)) return loopCommand(state, id, action, n);
 	if (!storyOf(state, id)) throw new Error(`Unknown story ${id}. Stories: ${state.order.join(", ")}.`);
 	const draft = structuredClone(state);
 	const s = draft.stories[id];
@@ -138,7 +150,7 @@ export function storyCommand(state: EpicState, config: WorkflowConfig, id: strin
 		delete s.testsPending;
 		const blocked = blockDependents(draft);
 		const also = blocked.length > 0 ? ` Blocked until dropped or re-planned: ${blocked.join(", ")}.` : "";
-		return { state: draft, effects: [notify(`Story ${id} was dropped.${also}`), ...finishIfComplete(draft, config)] };
+		return { state: draft, effects: [notify(`Story ${id} was dropped.${also}`), ...finishIfComplete(draft)] };
 	}
 
 	if (s.stage !== "stuck" || !s.stuckAt) {
@@ -148,43 +160,44 @@ export function storyCommand(state: EpicState, config: WorkflowConfig, id: strin
 	delete s.stuckAt;
 	delete s.stuckReason;
 	if (action === "retry" && tests) {
-		s.stage = stage as StoryStage;
+		s.stage = stage;
 		return { state: draft, effects: [notify(`Story ${id}: running its tests again.`), ...startTests(draft, id)] };
 	}
 	if (noResult && action === "retry") {
-		s.stage = stage as StoryStage;
-		return { state: draft, effects: [notify(`Story ${id} is back at ${stage}. Spawn ${who(config, stage)}.`)] };
+		s.stage = stage;
+		return { state: draft, effects: [notify(`Story ${id} is back at ${stage}. Spawn ${who(draft, stage)}.`)] };
 	}
 	if (commit || noResult) {
 		// The author left its work uncommitted (or a run never gave a result): retry runs it again, pass takes the work as it is.
-		s.stage = stage as StoryStage;
+		s.stage = stage;
 		if (action === "retry") {
 			s.extraRounds[loop] = (s.extraRounds[loop] ?? 0) + n;
-			const text = `Story ${id} has ${n} more ${loop} round(s), ${limitOf(config, s, loop)} in all. Spawn ${who(config, stage)} to commit its work.`;
+			const text = `Story ${id} has ${n} more ${loop} round(s), ${limitOf(draft, s, loop)} in all. Spawn ${who(draft, stage)} to commit its work.`;
 			return { state: draft, effects: [notify(text)] };
 		}
 		s.rounds[loop] = 0;
-		// Code and deslop work still gets its test run.
-		const effects = stage === "code" || stage === "deslop" ? startTests(draft, id) : passFrom(draft, config, id, stage);
+		// Work from a tested write step still gets its test run.
+		const effects = commitsWork(draft, stage) ? afterWrite(draft, id, stage) : passFrom(draft, id, stage);
 		return { state: draft, effects: [...effects, notify(`The user passed story ${id} at ${stage}; it is now at ${s.stage}.`)] };
 	}
-	const rule = loopRule(stage);
+	const target = failTarget(draft.steps, stage);
+	const returns = stepOf(draft, stage).afterFix === "return";
 	if (action === "retry") {
 		s.extraRounds[loop] = (s.extraRounds[loop] ?? 0) + n;
-		s.stage = rule.author as StoryStage;
-		if (rule.fixFor) s.fixFor = rule.fixFor;
-		const text = `Story ${id} has ${n} more ${loop} round(s), ${limitOf(config, s, loop)} in all. Spawn ${who(config, rule.author)}.`;
+		s.stage = target;
+		if (returns) s.fixFor = stage;
+		const text = `Story ${id} has ${n} more ${loop} round(s), ${limitOf(draft, s, loop)} in all. Spawn ${who(draft, target)}.`;
 		return { state: draft, effects: [notify(text)] };
 	}
 	// The user accepted this loop's work, so its rounds start over: a later stage counting the same loop is not stuck.
 	s.rounds[loop] = 0;
-	if (rule.fixFor === stage) delete s.fixFor;
-	s.stage = stage as StoryStage;
-	const effects = passFrom(draft, config, id, stage);
+	if (returns) delete s.fixFor;
+	s.stage = stage;
+	const effects = passFrom(draft, id, stage);
 	return { state: draft, effects: [...effects, notify(`The user passed story ${id} at ${stage}; it is now at ${s.stage}.`)] };
 }
 
-/** Flags a story for the interrogate stage (or clears the flag). */
+/** Flags a story for the steps with `when: "risky"` (or clears the flag). */
 export function setRisky(state: EpicState, id: string, risky: boolean): EpicState {
 	if (!storyOf(state, id)) throw new Error(`Unknown story ${id}. Stories: ${state.order.join(", ")}.`);
 	const draft = structuredClone(state);
@@ -207,5 +220,5 @@ export function recordPr(state: EpicState, config: WorkflowConfig, id: string, u
 	story.draft = draft;
 	if (draft) return { state: next, effects: [] };
 	story.stage = "done";
-	return { state: next, effects: finishIfComplete(next, config) };
+	return { state: next, effects: finishIfComplete(next) };
 }

@@ -1,5 +1,6 @@
 import { Type, type Static, type TSchema } from "typebox";
-import type { ResultStage, StageKey, WorkflowConfig } from "./workflow.ts";
+import type { ResultKind } from "./steps.ts";
+import type { ResultStage, WorkflowConfig } from "./workflow.ts";
 
 export const FindingSchema = Type.Object({
 	title: Type.String(),
@@ -85,7 +86,33 @@ export const DuckResultSchema = Type.Object({
 });
 export type DuckResult = Static<typeof DuckResultSchema>;
 
-export type StageResult = { stage: StageKey; data: unknown };
+/** A role's result for a step of the epic, by step id. */
+export type StageResult = { stage: string; data: unknown };
+
+export function schemaForResult(kind: ResultKind): TSchema {
+	switch (kind) {
+		case "done":
+			return DoneResultSchema;
+		case "review":
+			return ReviewResultSchema;
+		case "stories":
+			return StoriesResultSchema;
+		case "issues":
+			return IssuesResultSchema;
+		case "plan":
+			return PlanResultSchema;
+		case "tests":
+			return TestsResultSchema;
+		case "code":
+			return CodeResultSchema;
+		case "proof":
+			return ProofResultSchema;
+		case "curator":
+			return CuratorResultSchema;
+		case "duck":
+			return DuckResultSchema;
+	}
+}
 
 export function schemaForStage(stage: ResultStage): TSchema {
 	switch (stage) {

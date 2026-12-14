@@ -27,8 +27,6 @@ export const DUCK_STAGE = "duck";
 /** Every stage a role subagent can submit a result for: the epic's stages and the rubber duck. */
 export type ResultStage = StageKey | typeof DUCK_STAGE;
 
-export type Loop = "spec" | "impl" | "tests" | "code" | "proof" | "thermo" | "interrogate";
-
 const Size = Type.Union([Type.Literal("tiny"), Type.Literal("small"), Type.Literal("epic")]);
 
 const StepSchema = Type.Object({

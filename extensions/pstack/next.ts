@@ -1,5 +1,5 @@
 // What the orchestrator can spawn now, and the spawn refusals beyond checkSpawn. Pure: reads the epic and the live role runs.
-import { checkSpawn, readyStories, waitingOnMerge, type EpicPhase, type EpicState } from "./epic.ts";
+import { checkSpawn, readyStories, waitingOnMerge, type EpicState } from "./epic.ts";
 import type { StageKey, WorkflowConfig } from "./workflow.ts";
 
 /** A live role run, by run id. */
@@ -18,7 +18,7 @@ export interface Board {
 	roleRuns: ReadonlyMap<string, RoleRun>;
 }
 
-const EPIC_STAGE: Partial<Record<EpicPhase, StageKey>> = {
+const EPIC_STAGE: Partial<Record<string, StageKey>> = {
 	spec: "spec",
 	"spec-review": "spec-review",
 	split: "split",

@@ -63,7 +63,7 @@ function review(state: EpicState, stage: StageKey, story: string | undefined, no
 
 /** A running epic (approved, no issue tracking) with the given stories. */
 function running(stories: { id: string; dependsOn?: string[] }[], config = cfg): EpicState {
-	let state = startEpic("Add login", "epic", NOW);
+	let state = startEpic("Add login", "epic", NOW, config.steps);
 	state = exit(state, "spec", undefined, { summary: "spec written" }, config).state;
 	state = review(state, "spec-review", undefined, passed, config).state;
 	const specs = stories.map((s) => ({ id: s.id, title: `Story ${s.id}`, acceptance: ["works"], dependsOn: s.dependsOn ?? [] }));
@@ -132,7 +132,8 @@ test("happy path reaches pr", () => {
 	assert.equal(done.state.stories.a.prUrl, "https://github.com/o/r/pull/7");
 	assert.equal(done.state.phase, "curate");
 	assert.ok(notices(done.effects).some((t) => t.includes("curator")), JSON.stringify(done.effects));
-	const ended = recordPr(state, withoutStep(cfg, "curator"), "a", "u", false);
+	const noCurator = withoutStep(cfg, "curator");
+	const ended = recordPr({ ...state, steps: noCurator.steps }, noCurator, "a", "u", false);
 	assert.equal(ended.state.phase, "done");
 	assert.ok(notices(ended.effects).some((t) => t.includes("epic is done")), JSON.stringify(ended.effects));
 });
@@ -290,7 +291,7 @@ test("failed test runs count code rounds", () => {
 });
 
 test("no test command blocks without a round", () => {
-	let state = startEpic("Fix typo in README", "tiny", NOW);
+	let state = startEpic("Fix typo in README", "tiny", NOW, cfg.steps);
 	state = exit(state, "code", "s1", {}).state;
 	assert.equal(state.stories.s1.testsPending, true);
 	const out = recordTests(state, cfg, "s1", false, "no test command");
@@ -310,7 +311,7 @@ test("no test command blocks without a round", () => {
 	assert.equal(recordTests(retried.state, cfg, "s1", true, "ok").state.stories.s1.stage, "code-review");
 
 	// A tiny story goes code, code-review, then the PR: no planners, proof, deslop or thermo.
-	const tiny = passUntil(setRisky(startEpic("Fix typo", "tiny", NOW), "s1", true), "s1", "pr");
+	const tiny = passUntil(setRisky(startEpic("Fix typo", "tiny", NOW, cfg.steps), "s1", true), "s1", "pr");
 	assert.deepEqual(tiny.seen, ["code", "code-review"]);
 });
 
@@ -431,7 +432,7 @@ test("a stuck proof retries through the code writer back to proof", () => {
 });
 
 test("spec loop: retry sends the planner back, pass goes to split, drop is refused", () => {
-	let state = startEpic("Add login", "epic", NOW);
+	let state = startEpic("Add login", "epic", NOW, cfg.steps);
 	assert.throws(() => storyCommand(state, cfg, "spec", "retry"), /not stuck/);
 	for (let i = 1; i <= 3; i++) {
 		state = exit(state, "spec", undefined, { summary: `draft ${i}` }).state;
@@ -449,7 +450,7 @@ test("spec loop: retry sends the planner back, pass goes to split, drop is refus
 });
 
 test("small epic plans before approval; the gate holds from tests on", () => {
-	let state = startEpic("Add a flag", "small", NOW);
+	let state = startEpic("Add a flag", "small", NOW, cfg.steps);
 	state = exit(state, "impl", "s1", localPlan).state;
 	assert.equal(state.phase, "awaiting-approval");
 	const out = review(state, "impl-review", "s1", passed);
@@ -474,7 +475,7 @@ test("refusals name the role and the next step", () => {
 	const done = checkSpawn(recordPr(atPr, cfg, "a", "u", false).state, cfg, "code", "a", false);
 	assert.ok(!done.ok && done.reason.includes("done"), JSON.stringify(done));
 
-	const auto = startEpic("Add login", "epic", NOW);
+	const auto = startEpic("Add login", "epic", NOW, cfg.steps);
 	const early = checkSpawn(auto, cfg, "split", undefined, true);
 	assert.ok(!early.ok && early.reason.includes("spec-planner"), JSON.stringify(early));
 });
@@ -502,7 +503,7 @@ test("unknown run ids are ignored and results are not shared", () => {
 });
 
 test("story ids must be plain and spec is reserved", () => {
-	let state = startEpic("Add login", "epic", NOW);
+	let state = startEpic("Add login", "epic", NOW, cfg.steps);
 	state = exit(state, "spec", undefined, { summary: "s" }).state;
 	state = review(state, "spec-review", undefined, passed).state;
 	const bad = exit(state, "split", undefined, { stories: [{ id: "../x", title: "X", acceptance: [], dependsOn: [] }] });
@@ -518,7 +519,7 @@ test("story ids must be plain and spec is reserved", () => {
 test("replan goes back to spec or split from approval", () => {
 	const state = running([{ id: "a" }]);
 	assert.throws(() => replan(state, "split"), /approval/);
-	let atApproval = startEpic("Add login", "epic", NOW);
+	let atApproval = startEpic("Add login", "epic", NOW, cfg.steps);
 	atApproval = exit(atApproval, "spec", undefined, { summary: "s" }).state;
 	atApproval = review(atApproval, "spec-review", undefined, passed).state;
 	atApproval = exit(atApproval, "split", undefined, { stories: [{ id: "a", title: "A", acceptance: [], dependsOn: [] }] }).state;
@@ -529,7 +530,7 @@ test("replan goes back to spec or split from approval", () => {
 	assert.equal(replan(atApproval, "spec").phase, "spec");
 	const respec = replan({ ...atApproval, rounds: { spec: 2 }, extraRounds: { spec: 1 } }, "spec");
 	assert.deepEqual([respec.rounds, respec.extraRounds], [{}, {}]);
-	assert.throws(() => replan(startEpic("Add a flag", "small", NOW), "spec"), /epic/);
+	assert.throws(() => replan(startEpic("Add a flag", "small", NOW, cfg.steps), "spec"), /epic/);
 });
 
 // ---- uncommitted author work (I3) ----

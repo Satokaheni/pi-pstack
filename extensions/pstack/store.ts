@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { EpicState } from "./epic.ts";
+import { DEFAULT_STEPS } from "./steps.ts";
 
 const EXCLUDE_LINE = ".pi/pstack/";
 
@@ -82,7 +83,7 @@ export function saveEpic(mainRoot: string, state: EpicState): void {
 
 /**
  * The newest (largest createdAt) epic that is not done. `skipped` lists slugs whose state.json
- * could not be read or parsed, or lacks the fields recovery needs.
+ * could not be read or parsed, or lacks the fields recovery needs. An epic file without `steps` loads with the default steps.
  */
 export function loadActiveEpic(mainRoot: string): { epic: EpicState | undefined; skipped: string[] } {
 	const root = join(mainRoot, ".pi", "pstack", "epics");
@@ -106,6 +107,8 @@ export function loadActiveEpic(mainRoot: string): { epic: EpicState | undefined;
 				continue;
 			}
 			if (state.phase === "done") continue;
+			// An epic saved before epics kept their own steps ran the default workflow.
+			state.steps ??= structuredClone(DEFAULT_STEPS);
 			if (!epic || state.createdAt > epic.createdAt) epic = state;
 		} catch {
 			skipped.push(slug);
