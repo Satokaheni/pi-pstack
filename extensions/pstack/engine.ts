@@ -78,6 +78,44 @@ export const defaultExec: ExecLike = (file, args, timeoutMs, opts) =>
 		}
 	});
 
+/** `opts.env` is merged over the host environment. stderr goes to `onStderr` when given, else to `onData`. */
+export type StreamExecLike = (
+	file: string,
+	args: string[],
+	opts: { env?: Record<string, string>; onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal },
+) => Promise<{ code: number | null }>;
+
+// Never rejects: a missing program, or a kill by the signal, is a null code. No shell, and stdin is closed.
+export const streamExec: StreamExecLike = (file, args, opts) =>
+	new Promise((resolve) => {
+		let settled = false;
+		let kill = () => {};
+		const onAbort = () => kill();
+		const finish = (code: number | null) => {
+			if (settled) return;
+			settled = true;
+			opts.signal?.removeEventListener("abort", onAbort);
+			resolve({ code });
+		};
+		try {
+			const env = opts.env ? { ...process.env, ...opts.env } : undefined;
+			const child = spawn(file, args, { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+			kill = () => {
+				child.kill();
+				// A descendant can hold the pipes open after the kill; do not wait for close forever.
+				setTimeout(() => finish(null), 2000).unref();
+			};
+			child.stdout.on("data", opts.onData);
+			child.stderr.on("data", opts.onStderr ?? opts.onData);
+			child.on("error", () => finish(null));
+			child.on("close", (code) => finish(code));
+			if (opts.signal?.aborted) kill();
+			else opts.signal?.addEventListener("abort", onAbort, { once: true });
+		} catch {
+			finish(null);
+		}
+	});
+
 function mdIn(dir: string): string[] {
 	try {
 		return readdirSync(dir)

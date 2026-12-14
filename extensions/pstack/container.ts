@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { pathProblem } from "../../sandbox/export-files.mjs";
 import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
-import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT } from "./engine.ts";
+import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT, type StreamExecLike, streamExec } from "./engine.ts";
 import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
 import { slugify } from "./runner.ts";
@@ -62,6 +62,8 @@ const GIT_TIMEOUT_MS = 120_000;
 const EPIC_COPY_TIMEOUT_MS = 120_000;
 // stop-agent.sh waits up to 5 s between TERM and KILL.
 const STOP_TIMEOUT_MS = 20_000;
+// A file tool's command (a read, a listing): long enough for a large tree, short of hanging the session.
+const TOOL_TIMEOUT_MS = 120_000;
 // An engine restart removes the container, so a start is trusted this long and then checked again.
 const RECHECK_MS = 10_000;
 const SHUT_DOWN = "the sandbox is shut down";
@@ -219,6 +221,8 @@ export class ContainerSandbox implements Sandbox {
 		private readonly home: string = homedir(),
 		/** The host's own git, with the trusted config and checks: it fetches exported bundles into the host repo. */
 		private readonly hostExec: (file: string, args: string[], cwd: string) => Promise<ToolOutput> = runTool,
+		/** The engine client with its output as it comes: the main session's bash and grep. */
+		private readonly runStream: StreamExecLike = streamExec,
 	) {}
 
 	status(): string {
@@ -346,6 +350,67 @@ export class ContainerSandbox implements Sandbox {
 		if (out.code === null) await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);
 		const timedOut = out.timedOut === true;
 		return { code: timedOut ? null : out.code, output: `${out.stdout}${out.stderr ?? ""}`.slice(-MAX_OUTPUT), timedOut };
+	}
+
+	/** A file tool's command, as argv with no shell and no environment. A failed exit is a result; a lost engine throws SandboxPaused. */
+	async exec(command: string[], dir = "/"): Promise<{ code: number | null; stdout: string; stderr: string }> {
+		await this.ready();
+		const out = await this.engineCall(execArgs(this.c, { dir, env: {}, interactive: false }, command), TOOL_TIMEOUT_MS);
+		return { code: out.code, stdout: out.stdout, stderr: out.stderr ?? "" };
+	}
+
+	/**
+	 * A command whose output streams to `onData` (stderr to `onStderr` when given), run through run-agent.sh so an abort
+	 * or the timeout stops its whole group in the container. A failed exit is confirmed by an inspect, as engineCall does.
+	 */
+	async stream(
+		command: string[],
+		dir: string,
+		o: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeoutMs?: number },
+	): Promise<{ code: number | null; aborted: boolean; timedOut: boolean }> {
+		await this.ready();
+		const runId = `tool-${randomBytes(8).toString("hex")}`;
+		// The main session's commands call no model, so they get no API key; nothing else of the host's environment goes in.
+		const env = sandboxEnv(process.env, {});
+		const stop = new AbortController();
+		let timedOut = false;
+		const onAbort = () => stop.abort();
+		if (o.signal?.aborted) stop.abort();
+		else o.signal?.addEventListener("abort", onAbort, { once: true });
+		const timer =
+			o.timeoutMs === undefined
+				? undefined
+				: setTimeout(() => {
+						timedOut = true;
+						stop.abort();
+					}, o.timeoutMs);
+		let out: { code: number | null };
+		try {
+			out = await this.runStream(this.c.enginePath, execArgs(this.c, { dir, env, interactive: false }, [RUN_AGENT, runId, ...command]), {
+				env,
+				onData: o.onData,
+				onStderr: o.onStderr,
+				signal: stop.signal,
+			});
+		} catch (error) {
+			throw this.paused(firstLine((error as Error).message));
+		} finally {
+			clearTimeout(timer);
+			o.signal?.removeEventListener("abort", onAbort);
+		}
+		// Killing the engine client leaves the command running in the container.
+		if (stop.signal.aborted) {
+			try {
+				await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);
+			} catch {
+				// The engine is gone, and the run with it: the inspect below says so.
+			}
+		}
+		if (out.code !== 0) {
+			const down = await this.containerDown();
+			if (down !== undefined) throw this.paused(down);
+		}
+		return { code: out.code, aborted: stop.signal.aborted && !timedOut, timedOut };
 	}
 
 	async git(args: string[], dir: string): Promise<ToolOutput> {

@@ -1,8 +1,10 @@
 // Shared by the wiring tests: a fake Pi, a manager that starts no process, temp repositories and the extension set up with fakes.
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type ContainerConfig, ContainerSandbox } from "../extensions/pstack/container.ts";
+import type { ExecLike, StreamExecLike } from "../extensions/pstack/engine.ts";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
 import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import pstack, { type PstackDeps } from "../extensions/pstack/index.ts";
@@ -247,3 +249,101 @@ export function saveSmall(over: Partial<StoryState>, epic: Partial<EpicState> = 
 
 export const readState = (slug: string): EpicState => JSON.parse(readFileSync(join(epicDir(dirs.repo, slug), "state.json"), "utf8"));
 
+
+export const CONTAINER = "pstack-0123456789ab-42";
+
+/** One command the fake engine ran in the container: its argv after the container name, its -w folder and -e names. */
+export interface ContainerCall {
+	command: string[];
+	dir: string;
+	envNames: string[];
+	/** The values the engine client got for those names, from its own environment. */
+	env?: Record<string, string>;
+}
+
+/** What a streamed command does: writes, then exits with a code; "hang" runs until it is stopped. */
+export type StreamReply = { stdout?: string; stderr?: string; code: number | null } | "hang";
+
+/**
+ * A ContainerSandbox over a fake engine. /src is `mainRoot` on the host, read for real (node runs the listing script on
+ * it); /work is `volume`. rg and streamed commands answer from `rg` and `stream`. `alive` says whether the container
+ * still runs when an inspect asks; every engine call is in `calls`, every command in the container in `commands`.
+ */
+export function fakeContainer(o: {
+	mainRoot: string;
+	volume?: Record<string, string | Buffer>;
+	rg?: (call: ContainerCall) => { code: number | null; stdout: string; stderr?: string };
+	stream?: (call: ContainerCall) => StreamReply;
+	alive?: () => boolean;
+}) {
+	const calls: string[][] = [];
+	const commands: ContainerCall[] = [];
+	const volume = o.volume ?? {};
+	const parse = (args: string[], env?: Record<string, string>): ContainerCall => {
+		const at = args.indexOf(CONTAINER);
+		const envNames = args.slice(0, at).flatMap((a, i, all) => (all[i - 1] === "-e" ? [a] : []));
+		return { command: args.slice(at + 1), dir: args[args.indexOf("-w") + 1], envNames, env };
+	};
+	const onHost = (p: string): string | undefined => (p === "/src" || p.startsWith("/src/") ? join(o.mainRoot, ...p.slice(4).split("/").filter(Boolean)) : undefined);
+	const kind = (p: string): "file" | "dir" | undefined => {
+		const host = onHost(p);
+		if (host) return existsSync(host) ? (statSync(host).isDirectory() ? "dir" : "file") : undefined;
+		if (Object.hasOwn(volume, p)) return "file";
+		return Object.keys(volume).some((k) => k.startsWith(`${p}/`)) ? "dir" : undefined;
+	};
+	const bytes = (p: string): Buffer => {
+		const host = onHost(p);
+		return host ? readFileSync(host) : Buffer.from(volume[p]);
+	};
+	const answer = (call: ContainerCall): { code: number | null; stdout: string; stderr?: string } => {
+		const [cmd, ...rest] = call.command;
+		const target = rest.at(-1) as string;
+		if (cmd === "test") return { code: kind(target) && (rest[0] !== "-d" || kind(target) === "dir") ? 0 : 1, stdout: "" };
+		if (cmd === "base64") return kind(target) === "file" ? { code: 0, stdout: bytes(target).toString("base64") } : { code: 1, stdout: "", stderr: `base64: ${target}: No such file or directory\n` };
+		if (cmd === "stat") return kind(target) ? { code: 0, stdout: kind(target) === "dir" ? "directory\n" : "regular file\n" } : { code: 1, stdout: "", stderr: "stat: cannot statx\n" };
+		if (cmd === "node") {
+			const out = spawnSync(process.execPath, [rest[0], rest[1], rest[2], onHost(target) ?? target], { encoding: "utf8" });
+			return { code: out.status, stdout: out.stdout, stderr: out.stderr };
+		}
+		if (cmd === "rg" && o.rg) return o.rg(call);
+		return { code: 127, stdout: "", stderr: `${cmd}: not found\n` };
+	};
+	const run: ExecLike = async (_file, args, _timeoutMs, opts) => {
+		calls.push(args);
+		// A down engine fails every call with exit 1, the inspect included.
+		if (!(o.alive?.() ?? true)) return { code: 1, stdout: "", stderr: "error during connect: the engine is gone\n" };
+		if (args[1] === "inspect") return { code: 0, stdout: "true\n" };
+		if (args[0] === "exec" && args[1] === CONTAINER) return { code: 0, stdout: "" };
+		const call = parse(args, opts?.env);
+		commands.push(call);
+		return answer(call);
+	};
+	const stream: StreamExecLike = async (_file, args, opts) => {
+		calls.push(args);
+		const call = parse(args, opts.env);
+		commands.push(call);
+		const reply = o.stream?.(call) ?? { code: 0 };
+		if (reply === "hang") {
+			await new Promise<void>((resolve) => (opts.signal?.aborted ? resolve() : opts.signal?.addEventListener("abort", () => resolve(), { once: true })));
+			return { code: null };
+		}
+		if (reply.stdout) opts.onData(Buffer.from(reply.stdout));
+		if (reply.stderr) (opts.onStderr ?? opts.onData)(Buffer.from(reply.stderr));
+		return { code: reply.code };
+	};
+	const config: ContainerConfig = {
+		engine: "docker",
+		enginePath: "/usr/bin/docker",
+		image: "pstack-agent:abc",
+		name: CONTAINER,
+		repoHash: "0123456789ab",
+		mainRoot: o.mainRoot,
+		outbox: join(o.mainRoot, "..", "outbox"),
+		briefs: join(o.mainRoot, "..", "briefs"),
+		readOnly: [],
+		keys: { ANTHROPIC_API_KEY: "sk-ant-secret-value" },
+		outside: [],
+	};
+	const sandbox = new ContainerSandbox(config, run, Date.now, join(o.mainRoot, ".."), undefined, stream);
+	return { sandbox, calls, commands };
+}

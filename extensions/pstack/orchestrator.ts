@@ -189,6 +189,18 @@ export class Orchestrator {
 		return sessionSandboxProblem(this.chosen, this.config.requireIsolation) ?? this.chosen.sandbox;
 	}
 
+	/**
+	 * Where the main session's own tools (bash, read, grep, find, ls) run now: a container sandbox, undefined for the host,
+	 * or why they cannot run. Asked per call, since a pause or /isolation changes it. Only orchestrator mode off, or a plain
+	 * epic and session without requireIsolation, leaves them on the host; a paused container epic refuses them.
+	 */
+	async toolSandbox(): Promise<Sandbox | string | undefined> {
+		if (!this.mode) return undefined;
+		const own = await this.ownSandbox();
+		if (this.epic && this.epic.phase !== "done" && this.epic.isolation === "container") return this.sandboxProblem() ?? this.sandbox();
+		return typeof own === "string" || own.mode === "container" ? own : undefined;
+	}
+
 	/** The session's isolation status line. */
 	isolationStatus(): string {
 		this.noticeLost();

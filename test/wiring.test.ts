@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
@@ -11,7 +12,7 @@ import { type PiLaunch, PlainSandbox, type Sandbox, SandboxPaused, type Tree } f
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
-import { ALL_MODELS, dirs, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
+import { ALL_MODELS, dirs, fakeContainer, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
 import { SMALL } from "./workflow-helpers.ts";
 
 beforeEach(freshDirs);
@@ -1248,4 +1249,124 @@ test("a lost engine stops worktree creation, the branch export, the push and the
 	const shown = [...w.calls.notes, ...w.messages].join("\n");
 	assert.ok(shown.includes(`Could not remove worktree /work/trees/s1-a1: ${PAUSED}`), shown);
 	assert.equal(readState(state.slug).stories.s1.stage, "dropped");
+});
+
+// ---- the main session's own tools while it orchestrates ----
+
+const README = "hello from the checkout\n";
+
+test("orchestrator-mode bash runs in the container", async () => {
+	const box = fakeContainer({ mainRoot: dirs.repo, stream: () => ({ stdout: "ran in the container\n", code: 0 }) });
+	const { start, tool } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	assert.match(await tool("bash", { command: "cat ~/.claude/.env" }), /ran in the container/);
+	assert.equal(box.commands.length, 1);
+	assert.equal(box.commands[0].dir, "/src");
+	assert.deepEqual(box.commands[0].command.slice(2), ["bash", "-c", "cat ~/.claude/.env"]);
+	assert.equal(box.commands[0].command[0], "/opt/pstack/sandbox/run-agent.sh");
+});
+
+test("read and ls map host paths under the checkout to /src", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	const box = fakeContainer({ mainRoot: dirs.repo, rg: () => ({ code: 0, stdout: "./README.md\n" }) });
+	const { start, tool } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	assert.equal(await tool("read", { path: "README.md" }), README);
+	assert.equal(await tool("read", { path: join(dirs.repo, "README.md") }), README);
+	assert.match(await tool("ls", {}), /(^|\n)README\.md(\n|$)/);
+	assert.equal(await tool("find", { pattern: "*.md" }), "README.md");
+	assert.deepEqual(
+		box.commands.map((c) => c.command.at(-1)),
+		["/src/README.md", "/src/README.md", "/src/README.md", "/src/README.md", "/src", "/src", "."],
+	);
+});
+
+test("a path outside the checkout is refused", async () => {
+	writeFileSync(join(dirs.home, "outside.txt"), "a host file\n");
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const { start, tool } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	const env = join(homedir(), ".claude", ".env");
+	await assert.rejects(tool("read", { path: "~/.claude/.env" }), { message: `${env} is outside the sandbox` });
+	await assert.rejects(tool("grep", { pattern: "TOKEN", path: "~/.claude/.env" }), { message: `${env} is outside the sandbox` });
+	await assert.rejects(tool("ls", { path: "~/.claude" }), { message: `${join(homedir(), ".claude")} is outside the sandbox` });
+	await assert.rejects(tool("read", { path: join(dirs.home, "outside.txt") }), { message: `${join(dirs.home, "outside.txt")} is outside the sandbox` });
+	await assert.rejects(tool("read", { path: "../outside.txt" }), /is outside the sandbox/);
+	assert.deepEqual(box.calls, []);
+});
+
+test("with orchestrator mode off the tools stay local", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	writeFileSync(join(dirs.home, "outside.txt"), "a host file\n");
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const { start, tool, command } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	await command("orchestrator", "off");
+	assert.equal(await tool("read", { path: "README.md" }), README);
+	assert.equal(await tool("read", { path: join(dirs.home, "outside.txt") }), "a host file\n");
+	assert.match(await tool("ls", {}), /README\.md/);
+	assert.deepEqual(box.calls, [], "the container was never asked");
+});
+
+test("a paused container epic refuses the tools with its pause text, never the host, until /isolation finds a container", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	saveSmall({ stage: "code", ...CONTAINER_STORY }, { isolation: "container", engine: "docker" });
+	const box = fakeContainer({ mainRoot: dirs.repo, stream: () => ({ stdout: "in the container\n", code: 0 }) });
+	const answers: Chosen[] = [{ sandbox: recordingPlain([]), status: NO_ENGINE }, DOCKER(box.sandbox)];
+	const { start, tool, command } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => answers.shift() as Chosen } });
+	await start();
+	for (const [name, params] of [
+		["read", { path: "README.md" }],
+		["ls", {}],
+		["grep", { pattern: "hello" }],
+		["find", { pattern: "*" }],
+		["bash", { command: "cat README.md" }],
+	] as const) {
+		await assert.rejects(tool(name, params), { message: PAUSED }, name);
+	}
+	// Each call asks again: once /isolation finds a container, the same tools run in it.
+	await command("isolation", "");
+	assert.equal(await tool("read", { path: "README.md" }), README);
+	assert.match(await tool("bash", { command: "cat README.md" }), /in the container/);
+	assert.ok(box.commands.length > 0);
+});
+
+test("under requireIsolation with no container, the tools refuse with its text", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"requireIsolation":true}');
+	const { start, tool } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => ({ sandbox: recordingPlain([]), status: NO_ENGINE }) } });
+	await start();
+	const refusal = `requireIsolation is on in workflow.json and agents are not isolated (${NO_ENGINE}).`;
+	await assert.rejects(tool("read", { path: "README.md" }), { message: refusal });
+	await assert.rejects(tool("bash", { command: "ls" }), { message: refusal });
+});
+
+test("an engine lost mid-call is the tool's error, and a container epic's next call is refused", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	saveSmall({ stage: "code", ...CONTAINER_STORY }, { isolation: "container", engine: "docker" });
+	let alive = true;
+	const box = fakeContainer({ mainRoot: dirs.repo, alive: () => alive });
+	const { start, tool } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	assert.equal(await tool("read", { path: "README.md" }), README);
+	alive = false;
+	await assert.rejects(tool("read", { path: "README.md" }), (error: Error) => /^the docker engine stopped answering \(error during connect/.test(error.message));
+	await assert.rejects(tool("read", { path: "README.md" }), { message: PAUSED }, "never the host");
+});
+
+test("in an isolated session powershell is refused for bash, and edit and write are not available", async () => {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"orchestratorAllowTools":["powershell","edit","write"]}');
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const { start, tool, emit, ctx, command } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	await assert.rejects(tool("powershell", { command: "Get-Content README.md" }), { message: "use bash: in an isolated session the shell runs in a Linux container" });
+	for (const toolName of ["edit", "write"]) {
+		const call = { type: "tool_call", toolName, toolCallId: "t1", input: { path: "README.md" } };
+		assert.deepEqual(await emit("tool_call", call, ctx), { block: true, reason: `${toolName} is not available in an isolated session` });
+	}
+	await command("orchestrator", "off");
+	assert.equal(await emit("tool_call", { type: "tool_call", toolName: "edit", toolCallId: "t2", input: { path: "README.md" } }, ctx), undefined);
+	assert.deepEqual(box.calls, []);
 });

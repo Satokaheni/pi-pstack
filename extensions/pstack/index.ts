@@ -6,7 +6,11 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type BashSpawnContext,
 	createBashToolDefinition,
+	createFindToolDefinition,
+	createGrepToolDefinition,
+	createLsToolDefinition,
 	createPowerShellToolDefinition,
+	createReadToolDefinition,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -24,6 +28,7 @@ import {
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
 import { workflowBrief } from "./briefs.ts";
+import { ContainerSandbox } from "./container.ts";
 import { captureUserConfig, emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
@@ -40,6 +45,7 @@ import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 import { PlainSandbox, type Sandbox } from "./sandbox.ts";
+import { bashOperations, containerGrep, findOperations, lsOperations, readOperations } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
@@ -55,6 +61,9 @@ const REPORT_CAP = 48 * 1024;
 const REMOTE_REASON = "pstack never merges PRs or deletes remote branches; the user does that.";
 const ROLE_HELPER_REASON =
 	"A role subagent's task starts only a read-only helper, in this worktree, on the role's own model: it takes no model, role or worktree. Do the writing yourself.";
+const POWERSHELL_REASON = "use bash: in an isolated session the shell runs in a Linux container";
+/** Tools that would write the host's files: refused while the session is isolated, since nothing runs them in the container. */
+const HOST_WRITERS = new Set(["edit", "write"]);
 const HELPER_REASON =
 	"You are a read-only helper: you keep only read-only tools, and bash cannot change files. Report what you found; the orchestrator delegates changes.";
 
@@ -341,20 +350,40 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
 			return toolBlocked(event.toolName, command, helperTools) ? { block: true, reason: HELPER_REASON } : undefined;
 		}
-		return core?.orchestrator.toolCall(event);
+		const blocked = core?.orchestrator.toolCall(event);
+		if (blocked) return blocked;
+		// A core made by an older pstack (before a /reload) has no toolSandbox.
+		if (HOST_WRITERS.has(event.toolName) && (await core?.orchestrator.toolSandbox?.()) !== undefined) {
+			return { block: true, reason: `${event.toolName} is not available in an isolated session` };
+		}
+		return undefined;
 	});
 
 	if (!subagentId) {
 		// The main session's shells run without GitHub credentials while it orchestrates. Subagents start without them.
 		const spawnHook = (context: BashSpawnContext): BashSpawnContext =>
 			core?.orchestrator.mode ? { ...context, env: withoutCredentials(context.env, emptyGhConfigDir(deps.home)) } : context;
+		// In orchestrator mode the tools run where the epic's (or the session's) container is, asked at each call: undefined
+		// is the host. A pause, or requireIsolation with no container, refuses the call; it never falls back to the host.
+		const container = async (tool: string): Promise<ContainerSandbox | undefined> => {
+			// A core made by an older pstack (before a /reload) has no toolSandbox.
+			const where = await core?.orchestrator.toolSandbox?.();
+			if (where === undefined) return undefined;
+			if (typeof where === "string") throw new Error(where);
+			if (where instanceof ContainerSandbox) return where;
+			throw new Error(`${tool} cannot run in this session's sandbox (${where.status()})`);
+		};
 		const bash = createBashToolDefinition(process.cwd());
 		pi.registerTool({
 			...bash,
 			defaultActive: false,
-			execute: (id, params, signal, onUpdate, ctx) => {
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("bash");
 				const settings = pi.getSettings?.();
-				const live = createBashToolDefinition(ctx.cwd, { shellPath: settings?.shellPath, commandPrefix: settings?.shellCommandPrefix, spawnHook });
+				// The host's shell settings and Pi's session variables are the host's: neither goes into the container.
+				const live = sandbox
+					? createBashToolDefinition(ctx.cwd, { operations: bashOperations(sandbox), exposeSessionEnvironment: false, spawnHook })
+					: createBashToolDefinition(ctx.cwd, { shellPath: settings?.shellPath, commandPrefix: settings?.shellCommandPrefix, spawnHook });
 				return live.execute(id, params, signal, onUpdate, ctx);
 			},
 		});
@@ -362,7 +391,49 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerTool({
 			...powershell,
 			defaultActive: false,
-			execute: (id, params, signal, onUpdate, ctx) => createPowerShellToolDefinition(ctx.cwd, { spawnHook }).execute(id, params, signal, onUpdate, ctx),
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				if (await container("powershell")) throw new Error(POWERSHELL_REASON);
+				return createPowerShellToolDefinition(ctx.cwd, { spawnHook }).execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const read = createReadToolDefinition(process.cwd());
+		pi.registerTool({
+			...read,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("read");
+				const autoResizeImages = pi.getSettings?.()?.images?.autoResize ?? true;
+				const live = createReadToolDefinition(ctx.cwd, { autoResizeImages, operations: sandbox ? readOperations(sandbox) : undefined });
+				return live.execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const grep = createGrepToolDefinition(process.cwd());
+		pi.registerTool({
+			...grep,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("grep");
+				if (sandbox) return containerGrep(sandbox)(id, params, signal, onUpdate, ctx);
+				return createGrepToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const find = createFindToolDefinition(process.cwd());
+		pi.registerTool({
+			...find,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("find");
+				return createFindToolDefinition(ctx.cwd, sandbox ? { operations: findOperations(sandbox) } : undefined).execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const ls = createLsToolDefinition(process.cwd());
+		pi.registerTool({
+			...ls,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("ls");
+				return createLsToolDefinition(ctx.cwd, sandbox ? { operations: lsOperations(sandbox) } : undefined).execute(id, params, signal, onUpdate, ctx);
+			},
 		});
 	}
 
