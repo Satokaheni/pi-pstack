@@ -393,6 +393,13 @@ function enterFrom(draft: EpicState, id: string, index: number): Effect[] {
 	return step.kind === "pr" ? [{ type: "open-pr", story: id, draft: false }] : [];
 }
 
+/** A story saved at its proof step whose plan was gated to none: it moves past the proof as it would on entry. */
+export function skipGatedProof(draft: EpicState, id: string): void {
+	const s = draft.stories[id];
+	const step = findStep(draft.steps, s.stage);
+	if (step && proofSkipped(step, s)) passFrom(draft, id, step.id);
+}
+
 const storyIndex = (state: EpicState, id: string): number => state.steps.story.findIndex((step) => step.id === id);
 
 /** The story passed `stage`. After a fix, passing the fail target (and its test run) returns to the step that asked for the fix. */

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Value } from "typebox/value";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
-import { schemaForResult, validatePlan, type PlanResult } from "../extensions/pstack/results.ts";
+import { CONTAINER_PROOF, schemaForResult, validatePlan, type PlanResult } from "../extensions/pstack/results.ts";
 
 const harness = { what: "w", simulates: "s", evidence: "e", whyNotNone: "n", size: "small", location: "test/h.ts" };
 const local: PlanResult = { summary: "s", proofMethod: "local", proofDetail: "npm test", ports: [] };
@@ -65,4 +65,14 @@ test("in a plain epic nothing changes", () => {
 	assert.deepEqual(validatePlan(compose, config, "plain"), { plan: compose, problems: [] });
 	const sandbox = { ...local, proofMethod: "sandbox" as const, proofDetail: "job", sandboxTarget: "dev-sandbox" };
 	assert.deepEqual(validatePlan(sandbox, config, "plain"), { plan: sandbox, problems: [] });
+});
+
+test("CONTAINER_PROOF matches proofs that start a container and not a compose() function", () => {
+	for (const yes of ["Docker Compose up", "docker-compose up", "podman-compose run", "Podman run", "a Dockerfile build", "testcontainers", "kind create cluster", "kubectl apply", "compose.yaml"]) {
+		assert.match(yes, CONTAINER_PROOF);
+	}
+	for (const no of ["run the compose() unit test", "lodash compose", "compose the request body", "be kind to users"]) {
+		assert.doesNotMatch(no, CONTAINER_PROOF);
+	}
+	assert.equal(validatePlan({ ...local, proofDetail: "Docker Compose up" }, config, "container").plan.proofMethod, "none");
 });

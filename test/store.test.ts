@@ -126,5 +126,7 @@ test("a plan stored before the gate loads as none in a container epic only", () 
 		const loaded = loadActiveEpic(dir).epic;
 		assert.equal(loaded?.stories.s1.plan?.proofMethod, method);
 		if (mode === "container") assert.equal(loaded?.stories.s1.plan?.proofDetail, "needs a container engine, which isolated agents do not have");
+		// A container story saved at its proof step moves past it; a plain one stays for its prover.
+		assert.equal(loaded?.stories.s1.stage === "proof", mode === "plain", `${mode}: ${loaded?.stories.s1.stage}`);
 	}
 });

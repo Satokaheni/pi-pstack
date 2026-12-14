@@ -119,12 +119,16 @@ export function schemaForResult(kind: ResultKind): TSchema {
 	}
 }
 
+/** A local proof that starts a container or a cluster. Bare "compose" is left out: it is a common function name. */
+export const CONTAINER_PROOF =
+	/\b(docker|podman|nerdctl|buildah)|\b(docker|podman)[- ]compose\b|\bcompose\s+(up|run|exec|build|-f)\b|\bcompose\.ya?ml\b|\btestcontainers?\b|\bminikube\b|\bkubectl\b|\bkind\s+(create|load)\b/i;
+
 const NO_ENGINE = "needs a container engine, which isolated agents do not have";
 
 /** In a container epic a sandbox proof, or a local one that starts a container, cannot run: it becomes none with the fixed reason. */
 export function gatePlan(plan: PlanResult, mode: SandboxMode): PlanResult {
 	if (mode !== "container") return plan;
-	const needsEngine = plan.proofMethod === "sandbox" || (plan.proofMethod === "local" && /\b(docker|podman)\b|\bcompose\b/.test(plan.proofDetail));
+	const needsEngine = plan.proofMethod === "sandbox" || (plan.proofMethod === "local" && CONTAINER_PROOF.test(plan.proofDetail));
 	return needsEngine ? { ...plan, proofMethod: "none", proofDetail: NO_ENGINE, sandboxTarget: undefined } : plan;
 }
 

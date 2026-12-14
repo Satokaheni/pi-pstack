@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { EpicState } from "./epic.ts";
+import { skipGatedProof, type EpicState } from "./epic.ts";
 import { gatePlan } from "./results.ts";
 import { DEFAULT_STEPS } from "./steps.ts";
 
@@ -113,7 +113,14 @@ export function loadActiveEpic(mainRoot: string): { epic: EpicState | undefined;
 			// An epic saved before isolation ran its agents on the host.
 			state.isolation ??= "plain";
 			// A plan stored before the proof gate must not reach a prover in a container epic.
-			for (const story of Object.values(state.stories)) if (story.plan) story.plan = gatePlan(story.plan, state.isolation);
+			for (const [id, story] of Object.entries(state.stories)) {
+				if (!story.plan) continue;
+				const gated = gatePlan(story.plan, state.isolation);
+				if (gated === story.plan) continue;
+				story.plan = gated;
+				// A story already at its proof step must not get a prover: it moves on, and a resume redoes the check or PR it reaches.
+				skipGatedProof(state, id);
+			}
 			if (!epic || state.createdAt > epic.createdAt) epic = state;
 		} catch {
 			skipped.push(slug);
