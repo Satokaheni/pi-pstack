@@ -7,6 +7,8 @@ import {
 	type ExecLike,
 	type IsolationRecord,
 	type Mention,
+	MAX_EXEC_OUTPUT,
+	defaultExec,
 	engineAnswers,
 	findMentions,
 	harnessFiles,
@@ -214,4 +216,24 @@ test("resolveEngine rediscovers instead of running a bogus recorded engine", asy
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
+});
+
+test("the default exec passes env over the host's, and returns stderr and a timeout", async () => {
+	const script = "process.stdout.write(process.env.PSTACK_T + ':' + (process.env.PATH ? 'path' : 'none')); process.stderr.write('warn')";
+	assert.deepEqual(await defaultExec(process.execPath, ["-e", script], 10_000, { env: { PSTACK_T: "v" } }), { code: 0, stdout: "v:path", stderr: "warn", timedOut: false });
+	const slow = await defaultExec(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], 200);
+	assert.equal(slow.timedOut, true);
+	assert.equal(slow.code, null);
+	const missing = await defaultExec("pstack-no-such-program", [], 5000);
+	assert.equal(missing.code, null);
+	assert.equal(missing.timedOut, false);
+});
+
+test("the default exec keeps the tail of an output over the cap and does not kill the program", async () => {
+	const script = `process.stdout.write("a".repeat(${MAX_EXEC_OUTPUT + 1024 * 1024}) + "END", () => process.exit(0))`;
+	const out = await defaultExec(process.execPath, ["-e", script], 60_000);
+	assert.equal(out.code, 0);
+	assert.equal(out.timedOut, false);
+	assert.equal(out.stdout.length, MAX_EXEC_OUTPUT);
+	assert.ok(out.stdout.endsWith("aEND"));
 });

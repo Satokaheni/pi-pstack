@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import * as path from "node:path";
 import { type Engine, type ExecLike, defaultExec } from "./engine.ts";
-import type { CommandResult, ToolOutput } from "./mechanics.ts";
+import { type CommandResult, MAX_OUTPUT, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
 import type { PiLaunch, Sandbox, Tree } from "./sandbox.ts";
 
@@ -27,12 +27,13 @@ export interface ContainerConfig {
 const RUN_AGENT = "/opt/pstack/sandbox/run-agent.sh";
 const STOP_AGENT = "/opt/pstack/sandbox/stop-agent.sh";
 const KEY_NAMES = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
-const MAX_OUTPUT = 64 * 1024;
 const ENGINE_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 120_000;
 const GIT_TIMEOUT_MS = 120_000;
 // stop-agent.sh waits up to 5 s between TERM and KILL.
 const STOP_TIMEOUT_MS = 20_000;
+// An engine restart removes the container, so a start is trusted this long and then checked again.
+const RECHECK_MS = 10_000;
 
 export function repoHash(mainRoot: string): string {
 	return createHash("sha256").update(realpathSync(mainRoot)).digest("hex").slice(0, 12);
@@ -46,7 +47,15 @@ function bind(src: string, dst: string, readonly: boolean): string {
 	return `type=bind,src=${src},dst=${dst}${readonly ? ",readonly" : ""}`;
 }
 
+// Both go on the engine's command line as values, so they must not read as a flag or carry a separator.
+function checkName(value: string): string {
+	if (!/^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$/.test(value)) throw new Error(`${value} is not a valid image or container name`);
+	return value;
+}
+
 export function runArgs(c: ContainerConfig): string[] {
+	checkName(c.image);
+	checkName(c.name);
 	return [
 		"run", "-d", "--name", c.name,
 		"--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -63,6 +72,7 @@ export function runArgs(c: ContainerConfig): string[] {
 
 /** Names only: the engine client copies each value from its own environment, so no value shows in the host's process list. */
 export function execArgs(c: ContainerConfig, o: { dir: string; env: Record<string, string>; interactive: boolean }, command: string[]): string[] {
+	checkName(c.name);
 	return ["exec", ...(o.interactive ? ["-i"] : []), "-w", o.dir, ...Object.keys(o.env).flatMap((name) => ["-e", name]), c.name, ...command];
 }
 
@@ -87,44 +97,58 @@ function under(root: string, mount: string, inside: string): string | undefined 
 export class ContainerSandbox implements Sandbox {
 	readonly mode = "container";
 	private starting: Promise<void> | undefined;
+	private startedAt: number | undefined;
 
 	constructor(
 		private readonly c: ContainerConfig,
 		private readonly run: ExecLike = defaultExec,
+		private readonly now: () => number = Date.now,
 	) {}
 
 	status(): string {
 		return probeStatus(this.c.engine, [], this.c.outside);
 	}
 
-	/** Starts the session's container unless it is running. Concurrent callers share one start; a failed one is retried. */
+	/** Starts the session's container unless it is running, checked at most every 10 s. Concurrent callers share one check. */
 	ensureStarted(): Promise<void> {
-		this.starting ??= this.start().catch((error) => {
-			this.starting = undefined;
-			throw error;
-		});
+		if (this.startedAt !== undefined && this.now() - this.startedAt < RECHECK_MS) return Promise.resolve();
+		this.starting ??= this.start()
+			.then(() => {
+				this.startedAt = this.now();
+			})
+			.finally(() => {
+				this.starting = undefined;
+			});
 		return this.starting;
 	}
 
 	private async start(): Promise<void> {
 		const { enginePath, name } = this.c;
+		// Built first, so a bad name or image fails before any engine call.
+		const args = runArgs(this.c);
 		const inspect = await this.run(enginePath, ["container", "inspect", "-f", "{{.State.Running}}", name], ENGINE_TIMEOUT_MS);
 		if (inspect.code === 0 && inspect.stdout.trim() === "true") return;
 		// A stopped container with this name would make `run` fail on the name.
 		if (inspect.code === 0) await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
-		const started = await this.run(enginePath, runArgs(this.c), START_TIMEOUT_MS);
+		const started = await this.run(enginePath, args, START_TIMEOUT_MS);
 		if (started.code !== 0) throw new Error(`Could not start container ${name}: ${`${started.stderr ?? ""}${started.stdout}`.trim()}`);
 	}
 
 	/** Removes the container; its volumes stay. */
 	async shutdown(): Promise<void> {
-		this.starting = undefined;
-		const removed = await this.run(this.c.enginePath, ["rm", "-f", this.c.name], ENGINE_TIMEOUT_MS);
+		this.startedAt = undefined;
+		const removed = await this.run(this.c.enginePath, ["rm", "-f", checkName(this.c.name)], ENGINE_TIMEOUT_MS);
 		const output = `${removed.stderr ?? ""}${removed.stdout}`.trim();
 		if (removed.code !== 0 && !/no such container/i.test(output)) throw new Error(`Could not remove container ${this.c.name}: ${output}`);
 	}
 
+	/** Never rejects, as the host's runCommand: a container that cannot start is a failed command with the reason. */
 	async runCommand(command: string, dir: string, timeoutMs: number): Promise<CommandResult> {
+		try {
+			await this.ensureStarted();
+		} catch (error) {
+			return { code: null, output: (error as Error).message, timedOut: false };
+		}
 		// A fresh id per call names the process group run-agent.sh records, so a timeout can stop all of it.
 		const runId = `cmd-${randomBytes(8).toString("hex")}`;
 		const env = sandboxEnv(process.env, this.c.keys);
@@ -136,6 +160,11 @@ export class ContainerSandbox implements Sandbox {
 	}
 
 	async git(args: string[], dir: string): Promise<ToolOutput> {
+		try {
+			await this.ensureStarted();
+		} catch (error) {
+			return { stdout: "", stderr: "", error: error as Error };
+		}
 		const out = await this.run(this.c.enginePath, execArgs(this.c, { dir, env: {}, interactive: false }, ["git", "-c", "safe.directory=*", ...args]), GIT_TIMEOUT_MS);
 		const result: ToolOutput = { stdout: out.stdout, stderr: out.stderr ?? "" };
 		if (out.code !== 0) result.error = new Error(`git ${args.join(" ")} failed in the container (exit ${out.code ?? "none"})`);

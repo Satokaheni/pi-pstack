@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -41,16 +41,41 @@ const ENGINES: Engine[] = ["docker", "podman"];
 const INFO_TIMEOUT_MS = 10_000;
 const MENTION = /(?:^|[\s`$(;|&])(?:rtk\s+)?(docker|podman)(?=\s+[a-z])/gm;
 
+/** Each stream keeps its last 16 MiB: a long output is cut, never a reason to kill the program. */
+export const MAX_EXEC_OUTPUT = 16 * 1024 * 1024;
+
 // Never rejects: a missing program or a timeout is just "did not answer".
 export const defaultExec: ExecLike = (file, args, timeoutMs, opts) =>
 	new Promise((resolve) => {
-		const env = opts?.env ? { ...process.env, ...opts.env } : undefined;
-		execFile(file, args, { timeout: timeoutMs, env, maxBuffer: 16 * 1024 * 1024, windowsHide: true, encoding: "utf8" }, (error, stdout, stderr) => {
-			const code = error ? (typeof error.code === "number" ? error.code : null) : 0;
-			// execFile also kills the child for an output over maxBuffer; only the timer's kill is a timeout.
-			const timedOut = !!error?.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
-			resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), timedOut });
-		});
+		let stdout = "";
+		let stderr = "";
+		let timedOut = false;
+		let settled = false;
+		let timer: NodeJS.Timeout | undefined;
+		const finish = (code: number | null) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve({ code: timedOut ? null : code, stdout: stdout.slice(-MAX_EXEC_OUTPUT), stderr: stderr.slice(-MAX_EXEC_OUTPUT), timedOut });
+		};
+		// Rolling: memory stays under twice the cap however much the program writes.
+		const roll = (text: string) => (text.length > MAX_EXEC_OUTPUT * 2 ? text.slice(-MAX_EXEC_OUTPUT) : text);
+		try {
+			const env = opts?.env ? { ...process.env, ...opts.env } : undefined;
+			const child = spawn(file, args, { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+			child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout = roll(stdout + chunk)));
+			child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr = roll(stderr + chunk)));
+			child.on("error", () => finish(null));
+			child.on("close", (code) => finish(code));
+			timer = setTimeout(() => {
+				timedOut = true;
+				child.kill();
+				// A descendant can hold the pipes open after the kill; do not wait for close forever.
+				setTimeout(() => finish(null), 2000).unref();
+			}, timeoutMs);
+		} catch {
+			finish(null);
+		}
 	});
 
 function mdIn(dir: string): string[] {

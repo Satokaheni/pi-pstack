@@ -6,7 +6,7 @@ import { BASE_BRANCHES, type PushContext } from "./orchestrator-mode.ts";
 import { credentialedCallProblem, emptyGhConfigDir, trustedEnv, trustedGitArgs, plantedHooksProblem, USER_ENV, withHooksDir, withoutCredentials } from "./credentials.ts";
 import type { EpicState, StoryState } from "./epic.ts";
 
-const MAX_OUTPUT = 64 * 1024;
+export const MAX_OUTPUT = 64 * 1024;
 
 export interface CommandResult {
 	code: number | null;

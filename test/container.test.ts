@@ -38,6 +38,14 @@ function fakeRun(reply: (call: Call) => Reply, calls: Call[]): ExecLike {
 	};
 }
 
+// A container that is already running: the inspect answers "true" and is not recorded.
+const running = (reply: (call: Call) => Reply, calls: Call[]): ExecLike =>
+	fakeRun((call) => {
+		if (call.args[1] === "inspect") return { code: 0, stdout: "true\n" };
+		calls.push(call);
+		return reply(call);
+	}, []);
+
 // The value following each occurrence of `flag`.
 const valuesOf = (args: string[], flag: string) => args.flatMap((a, i) => (a === flag ? [args[i + 1]] : []));
 
@@ -120,7 +128,7 @@ test("execArgs names the environment but never carries a value", () => {
 
 test("runCommand execs bash -c in the tree through run-agent.sh and kills the group on timeout", async () => {
 	const calls: Call[] = [];
-	const run = fakeRun((call) => (call.args.includes("bash") ? { code: null, stdout: "partial out\n", stderr: "partial err\n", timedOut: true } : { code: 0, stdout: "" }), calls);
+	const run = running((call) => (call.args.includes("bash") ? { code: null, stdout: "partial out\n", stderr: "partial err\n", timedOut: true } : { code: 0, stdout: "" }), calls);
 	const sandbox = new ContainerSandbox(config(), run);
 	const result = await sandbox.runCommand("npm test", "/work/trees/story-1", 5000);
 	assert.deepEqual(result, { code: null, output: "partial out\npartial err\n", timedOut: true });
@@ -138,7 +146,7 @@ test("runCommand execs bash -c in the tree through run-agent.sh and kills the gr
 
 	// Each call gets its own run id, and a finished command stops nothing.
 	calls.length = 0;
-	const ok = new ContainerSandbox(config(), fakeRun(() => ({ code: 3, stdout: "out", stderr: "err" }), calls));
+	const ok = new ContainerSandbox(config(), running(() => ({ code: 3, stdout: "out", stderr: "err" }), calls));
 	assert.deepEqual(await ok.runCommand("false", "/work/trees/story-1", 5000), { code: 3, output: "outerr", timedOut: false });
 	assert.deepEqual(await ok.runCommand("false", "/work/trees/story-1", 5000), { code: 3, output: "outerr", timedOut: false });
 	assert.equal(calls.length, 2);
@@ -148,7 +156,7 @@ test("runCommand execs bash -c in the tree through run-agent.sh and kills the gr
 
 test("runCommand sends the keys through the engine's environment, never its arguments", async () => {
 	const calls: Call[] = [];
-	const sandbox = new ContainerSandbox(config({ keys: { ANTHROPIC_API_KEY: "sk-ant-secret-value", OPENAI_API_KEY: "sk-openai-secret" } }), fakeRun(() => ({ code: 0, stdout: "" }), calls));
+	const sandbox = new ContainerSandbox(config({ keys: { ANTHROPIC_API_KEY: "sk-ant-secret-value", OPENAI_API_KEY: "sk-openai-secret" } }), running(() => ({ code: 0, stdout: "" }), calls));
 	await sandbox.runCommand("echo hi", "/src", 1000);
 	const [call] = calls;
 	for (const secret of ["sk-ant-secret-value", "sk-openai-secret"]) {
@@ -162,7 +170,7 @@ test("runCommand sends the keys through the engine's environment, never its argu
 
 test("git execs git in the tree with safe.directory, and reports a failure", async () => {
 	const calls: Call[] = [];
-	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args.includes("status") ? { code: 0, stdout: " M a.ts\n", stderr: "" } : { code: 128, stdout: "", stderr: "fatal: bad\n" }), calls));
+	const sandbox = new ContainerSandbox(config(), running((call) => (call.args.includes("status") ? { code: 0, stdout: " M a.ts\n", stderr: "" } : { code: 128, stdout: "", stderr: "fatal: bad\n" }), calls));
 	assert.deepEqual(await sandbox.git(["status", "--porcelain"], "/work/trees/a"), { stdout: " M a.ts\n", stderr: "" });
 	assert.deepEqual(calls[0].args, ["exec", "-w", "/work/trees/a", "pstack-0123456789ab-42", "git", "-c", "safe.directory=*", "status", "--porcelain"]);
 	const failed = await sandbox.git(["rev-parse", "nope"], "/work/trees/a");
@@ -187,19 +195,60 @@ test("status names the engine, and the tools that run outside", () => {
 	assert.equal(new ContainerSandbox(config(), defaultExec).mode, "container");
 });
 
-test("ensureStarted leaves a running container alone, replaces a stopped one, and starts a missing one once", async () => {
-	const inspect = ["container", "inspect", "-f", "{{.State.Running}}", "pstack-0123456789ab-42"];
+const inspect = ["container", "inspect", "-f", "{{.State.Running}}", "pstack-0123456789ab-42"];
+
+test("ensureStarted leaves a running container alone, replaces a stopped one, and starts a missing one", async () => {
 	const scenario = async (state: Reply) => {
 		const calls: Call[] = [];
-		const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? state : { code: 0, stdout: "id\n" }), calls));
-		await Promise.all([sandbox.ensureStarted(), sandbox.ensureStarted()]);
-		await sandbox.ensureStarted();
+		await new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? state : { code: 0, stdout: "id\n" }), calls)).ensureStarted();
 		assert.ok(calls.every((c) => c.file === "/usr/bin/docker"));
 		return calls.map((c) => c.args);
 	};
 	assert.deepEqual(await scenario({ code: 0, stdout: "true\n" }), [inspect]);
 	assert.deepEqual(await scenario({ code: 0, stdout: "false\n" }), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config())]);
 	assert.deepEqual(await scenario({ code: 1, stdout: "", stderr: "Error: No such container" }), [inspect, runArgs(config())]);
+});
+
+test("ensureStarted shares one check between concurrent calls, trusts it for 10 s, then checks again", async () => {
+	let clock = 1_000;
+	let state = "true\n";
+	const calls: Call[] = [];
+	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? { code: 0, stdout: state } : { code: 0, stdout: "id\n" }), calls), () => clock);
+	await Promise.all([sandbox.ensureStarted(), sandbox.ensureStarted()]);
+	assert.deepEqual(calls.map((c) => c.args), [inspect]);
+
+	clock += 9_999;
+	await sandbox.ensureStarted();
+	assert.equal(calls.length, 1, "no new inspect within 10 s");
+
+	// The engine restarted meanwhile and the container stopped: the next check after 10 s recreates it.
+	clock += 1;
+	state = "false\n";
+	await sandbox.ensureStarted();
+	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config())]);
+});
+
+test("runCommand and git check the container first, and a container that cannot start is a failure, not a throw", async () => {
+	const calls: Call[] = [];
+	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? { code: 1, stdout: "" } : { code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), calls));
+	const result = await sandbox.runCommand("npm test", "/work/trees/a", 1000);
+	assert.equal(result.code, null);
+	assert.equal(result.timedOut, false);
+	assert.match(result.output, /Cannot connect to the Docker daemon/);
+	const read = await sandbox.git(["status"], "/work/trees/a");
+	assert.match(String(read.error?.message), /Cannot connect to the Docker daemon/);
+	assert.ok(!calls.some((c) => c.args[0] === "exec"), "nothing is exec'd into a container that is not there");
+});
+
+test("image and container names that could read as a flag or carry a separator are refused", () => {
+	for (const image of ["--privileged", "img name", "img;rm", ""]) {
+		assert.throws(() => runArgs(config({ image })), { message: `${image} is not a valid image or container name` });
+	}
+	for (const name of ["-it", "a,b", "a b"]) {
+		assert.throws(() => runArgs(config({ name })), { message: `${name} is not a valid image or container name` });
+		assert.throws(() => execArgs(config({ name }), { dir: "/src", env: {}, interactive: false }, ["ls"]), { message: `${name} is not a valid image or container name` });
+	}
+	assert.doesNotThrow(() => runArgs(config({ image: "ghcr.io/org/pstack-agent:1.2@sha256:ab" })));
 });
 
 test("ensureStarted throws with the engine's output when run fails, and tries again next time", async () => {
@@ -234,12 +283,4 @@ test("repoHash is the first 12 hex characters of sha256 of the real path", () =>
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
-
-test("the default exec passes env over the host's, and returns stderr and a timeout", async () => {
-	const script = "process.stdout.write(process.env.PSTACK_T + ':' + (process.env.PATH ? 'path' : 'none')); process.stderr.write('warn')";
-	assert.deepEqual(await defaultExec(process.execPath, ["-e", script], 10_000, { env: { PSTACK_T: "v" } }), { code: 0, stdout: "v:path", stderr: "warn", timedOut: false });
-	const slow = await defaultExec(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], 200);
-	assert.equal(slow.timedOut, true);
-	assert.equal(slow.code, null);
 });
