@@ -149,7 +149,7 @@ function newStory(spec: StorySpec, wave: number, stage: string): StoryState {
 	return { spec, wave, stage, rounds: {}, extraRounds: {}, risky: false, running: [], interrogateResults: [] };
 }
 
-/** Where a new story starts: the first story step that applies to the epic. */
+/** Where a new story starts: the first story step that applies to the epic. The load rules keep it from being a check, so nothing is emitted here. */
 function firstStage(state: EpicState): string {
 	return (state.steps.story.find((step) => appliesTo(step, state.size, false)) as WorkflowStep).id;
 }

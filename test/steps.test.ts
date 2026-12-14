@@ -365,6 +365,20 @@ test("rule 5: for small, no check comes right after the steps that run before ap
 	assert.deepEqual(workflowProblems(SMALL), []);
 });
 
+test("refuses a check as the first story step for any size: a new story has no worktree and no work to check", () => {
+	const lint = (fields: Partial<Step> = {}): Step => ({ id: "tiny-lint", kind: "check", command: "npm run lint", onFail: "code", sizes: ["tiny"], ...fields });
+	// lint (check) → code → pr for tiny stories, whatever lint's onFail says.
+	refused(changed(insertBefore("story", "plan", lint()), SMALL), "tiny-lint", "can't start at a check");
+	refused(changed(insertBefore("story", "plan", lint()), SMALL), "tiny-lint", "tiny");
+	refused(changed(insertBefore("story", "plan", lint({ onFail: undefined })), SMALL), "tiny-lint", "can't start at a check");
+	refused(changed(insertBefore("story", "impl", lint({ onFail: "impl", sizes: undefined }))), "tiny-lint", "can't start at a check");
+	// A risky-only check is not where a new story starts: stories start unflagged.
+	assert.ok(!workflowProblems(changed(insertBefore("story", "plan", lint({ when: "risky" })), SMALL)).some((p) => p.includes("can't start at a check")));
+	// A check after the first step is fine.
+	assert.deepEqual(workflowProblems(SMALL), []);
+	assert.deepEqual(workflowProblems(DEFAULT_STEPS), []);
+});
+
 test("refuses a size whose stories would run only the pr step", () => {
 	const steps: Steps = {
 		project: SMALL.project,

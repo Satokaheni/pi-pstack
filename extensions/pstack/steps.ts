@@ -242,6 +242,16 @@ export function workflowProblems(steps: Steps): string[] {
 		}
 	}
 
+	// A new story starts at its first step before any role has made its worktree, so a check there would have nothing to run in.
+	const startsAtCheck = new Map<string, EpicSize[]>();
+	for (const size of SIZES) {
+		const first = steps.story.find((s) => appliesTo(s, size, false));
+		if (first?.kind === "check") startsAtCheck.set(first.id, [...(startsAtCheck.get(first.id) ?? []), size]);
+	}
+	for (const [id, sizes] of startsAtCheck) {
+		problems.push(`${id}: a story can't start at a check: for size ${sizes.join(" and ")} it is the first story step, but a new story has no worktree and no work to check until a role runs`);
+	}
+
 	// Rule 3: proof before cleanup, for every size and for risky stories and the rest.
 	const early = new Map<string, Set<string>>();
 	for (const size of ["small", "epic"] as const) {

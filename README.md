@@ -215,7 +215,7 @@ Project steps run in order before the stories, except a `curate` step, which run
 | Kind | List | What it is | Result |
 | --- | --- | --- | --- |
 | `spec` | project | An agent writes the spec. | A summary |
-| `review` | both | An agent (or several) passes the work on or sends it back to `onFail`. | A verdict |
+| `review` | both | An agent passes the work on or sends it back to `onFail`. A story review step can name several agents, a panel; a project review step names one. | A verdict |
 | `split` | project | An agent splits the epic into stories and waves. | Stories |
 | `approval` | project | Waits for your OK, unless auto mode is on. | None |
 | `issues` | project | An agent writes GitHub issues. The only kind that gets your GitHub credentials. | Issues |
@@ -266,6 +266,7 @@ pstack also checks that:
 - every `sendBackTo` names an earlier review step;
 - `pr` is the last story step, appears exactly once, and has no `sizes`;
 - every size runs at least one story step besides `pr`;
+- the first story step for a size is not a `check`: a new story has no worktree until a role runs;
 - `when` is not set on project, plan or pr steps;
 - `rounds` is at least 1, `sizes` is not empty, no agent name is empty, and no list names an agent twice;
 - each field appears only on the kinds the table above names.
