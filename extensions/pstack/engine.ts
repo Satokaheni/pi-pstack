@@ -22,7 +22,13 @@ export interface IsolationRecord {
 	mentions: Mention[];
 	at: number;
 }
-export type ExecLike = (file: string, args: string[], timeoutMs: number) => Promise<{ code: number | null; stdout: string }>;
+/** `opts.env` is merged over the host environment. */
+export type ExecLike = (
+	file: string,
+	args: string[],
+	timeoutMs: number,
+	opts?: { env?: Record<string, string> },
+) => Promise<{ code: number | null; stdout: string; stderr?: string; timedOut?: boolean }>;
 
 interface Roots {
 	home: string;
@@ -36,11 +42,14 @@ const INFO_TIMEOUT_MS = 10_000;
 const MENTION = /(?:^|[\s`$(;|&])(?:rtk\s+)?(docker|podman)(?=\s+[a-z])/gm;
 
 // Never rejects: a missing program or a timeout is just "did not answer".
-const defaultExec: ExecLike = (file, args, timeoutMs) =>
+export const defaultExec: ExecLike = (file, args, timeoutMs, opts) =>
 	new Promise((resolve) => {
-		execFile(file, args, { timeout: timeoutMs, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+		const env = opts?.env ? { ...process.env, ...opts.env } : undefined;
+		execFile(file, args, { timeout: timeoutMs, env, maxBuffer: 16 * 1024 * 1024, windowsHide: true, encoding: "utf8" }, (error, stdout, stderr) => {
 			const code = error ? (typeof error.code === "number" ? error.code : null) : 0;
-			resolve({ code, stdout: String(stdout ?? "") });
+			// execFile also kills the child for an output over maxBuffer; only the timer's kill is a timeout.
+			const timedOut = !!error?.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+			resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), timedOut });
 		});
 	});
 
