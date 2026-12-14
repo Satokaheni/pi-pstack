@@ -4,13 +4,15 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { type ContainerConfig, ContainerSandbox, execArgs, repoHash, runArgs, sandboxEnv } from "../extensions/pstack/container.ts";
 import { type ExecLike, defaultExec } from "../extensions/pstack/engine.ts";
 import { type SpawnOptions, SubagentManager, sandboxFor } from "../extensions/pstack/runner.ts";
 import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
 
-const home = join(tmpdir(), "home-x");
+// A container start creates the bind sources under it, so it is a fresh folder, removed at the end.
+const home = mkdtempSync(join(tmpdir(), "home-x-"));
+after(() => rmSync(home, { recursive: true, force: true }));
 const config = (over: Partial<ContainerConfig> = {}): ContainerConfig => ({
 	engine: "docker",
 	enginePath: "/usr/bin/docker",
@@ -276,6 +278,39 @@ test("ensureStarted throws with the engine's output when run fails, and tries ag
 	await assert.rejects(sandbox.ensureStarted(), /Unable to find image 'pstack-agent:abc'/);
 	await sandbox.ensureStarted();
 	assert.equal(runs, 2);
+});
+
+test("ensureStarted creates the bind sources before run, since a mount of a missing folder fails", async () => {
+	const s = scratch();
+	try {
+		const c = config({ briefs: s.briefs, outbox: join(s.dir, "outbox") });
+		let seen: boolean[] = [];
+		await new ContainerSandbox(
+			c,
+			fakeRun((call) => {
+				if (call.args[1] === "inspect") return { code: 1, stdout: "" };
+				if (call.args[0] === "run") seen = [existsSync(c.briefs), existsSync(c.outbox)];
+				return { code: 0, stdout: "" };
+			}, []),
+		).ensureStarted();
+		assert.deepEqual(seen, [true, true]);
+	} finally {
+		s.done();
+	}
+});
+
+test("shutdown removes the briefs folder, and a failure to remove it is ignored", async () => {
+	const s = scratch();
+	try {
+		mkdirSync(join(s.briefs, "a1"), { recursive: true });
+		writeFileSync(join(s.briefs, "a1", "task.md"), "t");
+		await new ContainerSandbox(config({ briefs: s.briefs }), fakeRun(() => ({ code: 0, stdout: "" }), [])).shutdown();
+		assert.ok(!existsSync(s.briefs));
+		// A path no file system accepts: rmSync throws.
+		await new ContainerSandbox(config({ briefs: join(s.dir, "bad\0name") }), fakeRun(() => ({ code: 0, stdout: "" }), [])).shutdown();
+	} finally {
+		s.done();
+	}
 });
 
 test("shutdown removes the container and ignores one that is already gone", async () => {

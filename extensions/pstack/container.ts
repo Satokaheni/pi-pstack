@@ -143,6 +143,9 @@ export class ContainerSandbox implements Sandbox {
 		if (inspect.code === 0 && inspect.stdout.trim() === "true") return;
 		// A stopped container with this name would make `run` fail on the name.
 		if (inspect.code === 0) await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
+		// Both engines refuse a bind mount whose source is missing, and the briefs folder is new for each container.
+		mkdirSync(this.c.briefs, { recursive: true });
+		mkdirSync(this.c.outbox, { recursive: true });
 		const started = await this.run(enginePath, args, START_TIMEOUT_MS);
 		if (started.code !== 0) throw new Error(`Could not start container ${name}: ${`${started.stderr ?? ""}${started.stdout}`.trim()}`);
 		const setup = await this.run(enginePath, ["exec", name, AGENT_DIR_SETUP], ENGINE_TIMEOUT_MS);
@@ -153,10 +156,15 @@ export class ContainerSandbox implements Sandbox {
 		}
 	}
 
-	/** Removes the container; its volumes stay. */
+	/** Removes the container and its briefs folder; its volumes and the outbox stay. */
 	async shutdown(): Promise<void> {
 		this.startedAt = undefined;
 		const removed = await this.run(this.c.enginePath, ["rm", "-f", checkName(this.c.name)], ENGINE_TIMEOUT_MS);
+		try {
+			rmSync(this.c.briefs, { recursive: true, force: true });
+		} catch {
+			// Host-written briefs only, which the container cannot write: one left behind is harmless.
+		}
 		const output = `${removed.stderr ?? ""}${removed.stdout}`.trim();
 		if (removed.code !== 0 && !/no such container/i.test(output)) throw new Error(`Could not remove container ${this.c.name}: ${output}`);
 	}
