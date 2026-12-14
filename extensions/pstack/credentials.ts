@@ -9,7 +9,8 @@ import { join } from "node:path";
 /** The environment as pstack loaded, with the user's credentials. Only the extension's own git and gh calls use it. */
 export const USER_ENV: Readonly<NodeJS.ProcessEnv> = Object.freeze({ ...process.env });
 
-const TOKEN_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS"];
+/** Environment names that carry a GitHub credential. sandbox/probe.mjs keeps its own copy, checked equal by a test. */
+export const TOKEN_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS"];
 
 /** Git config entries added through GIT_CONFIG_COUNT: no credential helper, no askpass program. */
 const GIT_CONFIG: [string, string][] = [
