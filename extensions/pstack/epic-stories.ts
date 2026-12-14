@@ -211,15 +211,16 @@ export function setRisky(state: EpicState, id: string, risky: boolean): EpicStat
 }
 
 /**
- * Records an opened PR. A ready PR finishes a story at pr. A draft PR is recorded only for a story at pr or stuck,
+ * Records an opened PR. A ready PR finishes a story at its pr step. A draft PR is recorded only for a story at its pr step or stuck,
  * and the story stays where it is; for any other story it is ignored.
  */
 export function recordPr(state: EpicState, config: WorkflowConfig, id: string, url: string, draft: boolean): Step {
 	const s = storyOf(state, id);
 	if (!s) throw new Error(`Unknown story ${id}. Stories: ${state.order.join(", ")}.`);
-	if (!draft && s.stage !== "pr") throw new Error(`Story ${id} is at ${s.stage}, not pr: no PR is due.`);
+	const atPr = findStep(state.steps, s.stage)?.kind === "pr";
+	if (!draft && !atPr) throw new Error(`Story ${id} is at ${s.stage}, not its pr step: no PR is due.`);
 	const next = structuredClone(state);
-	if (draft && s.stage !== "pr" && s.stage !== "stuck") return { state: next, effects: [] };
+	if (draft && !atPr && s.stage !== "stuck") return { state: next, effects: [] };
 	const story = next.stories[id];
 	story.prUrl = url;
 	story.draft = draft;

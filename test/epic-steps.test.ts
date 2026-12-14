@@ -6,6 +6,7 @@ import {
 	recordExit,
 	recordReview,
 	recordCheck,
+	recordPr,
 	recordSpawn,
 	recordTests,
 	setRisky,
@@ -229,4 +230,21 @@ test("dropping a story clears its pending check", () => {
 	const out = storyCommand(atLint(), small, "s1", "drop");
 	assert.equal(out.state.stories.s1.stage, "dropped");
 	assert.equal(out.state.stories.s1.checkPending, undefined);
+});
+
+// ---- a pr step with its own id ----
+
+const RENAMED_PR = { project: SMALL.project, story: SMALL.story.map((step) => (step.kind === "pr" ? { ...step, id: "open-pr" } : step)) };
+
+test("a pr step named other than pr takes its PR and finishes the story", () => {
+	const config = withSteps(DEFAULT_WORKFLOW, RENAMED_PR);
+	const proof = { ok: true, method: "local", steps: [{ command: "npm start", output: "up" }], behavior: "it runs", artifacts: [] };
+	const out = exit(smallAt("proof", RENAMED_PR, config), "proof", "s1", proof, config);
+	assert.equal(out.state.stories.s1.stage, "open-pr");
+	assert.deepEqual(out.effects, [{ type: "open-pr", story: "s1", draft: false }]);
+	const draft = recordPr(out.state, config, "s1", "https://github.com/o/r/pull/3", true);
+	assert.equal(draft.state.stories.s1.prUrl, "https://github.com/o/r/pull/3");
+	assert.equal(draft.state.stories.s1.stage, "open-pr");
+	const done = recordPr(out.state, config, "s1", "https://github.com/o/r/pull/3", false);
+	assert.equal(done.state.stories.s1.stage, "done");
 });

@@ -365,6 +365,20 @@ test("a dirty worktree is never pushed: the story stays at pr", async () => {
 	assert.equal(readState(state.slug).stories.s1.stage, "pr");
 });
 
+test("a pr step named other than pr opens its PR and the story is done", async () => {
+	const steps = { ...SMALL, story: SMALL.story.map((st) => (st.kind === "pr" ? { ...st, id: "open-pr" } : st)) };
+	const state = saveSmall({ stage: "open-pr", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true }, { steps });
+	const { start, calls, nextMessage } = setup();
+	const message = nextMessage();
+	await start();
+	const text = await message;
+	assert.equal(calls.prs.length, 1);
+	assert.doesNotMatch(text, /did not record it/);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "done");
+	assert.equal(saved.prUrl, "https://github.com/o/r/pull/9");
+});
+
 test("a stuck story with no commits opens no draft PR", async () => {
 	const state = saveSmall({ stage: "code-review", rounds: { code: 2 }, worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
 	const { start, tool, manager, calls, nextMessage } = setup(ALL_MODELS, { code: 1, output: "1 failing", timedOut: false }, { deps: { exec: gitState("", "0\n") } });
