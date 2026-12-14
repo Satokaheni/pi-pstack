@@ -8,6 +8,7 @@ import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import pstack, { type PstackDeps } from "../extensions/pstack/index.ts";
 import type { CommandResult, OpenPrOptions } from "../extensions/pstack/mechanics.ts";
 import { SubagentManager, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
+import { PlainSandbox } from "../extensions/pstack/sandbox.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 
 export const ALL_MODELS = [
@@ -195,6 +196,8 @@ export function setup(models = ALL_MODELS, testResult: CommandResult = { code: 0
 		},
 		createWorktree: async () => ({ branch: "pstack/s1-a1", dir: dirs.wt }),
 		fetchPrState: async () => undefined,
+		// No container engine is ever asked: the session stays on the host.
+		chooseSandbox: async (o) => ({ sandbox: new PlainSandbox(o.deps), status: "not isolated: no container engine answered" }),
 		...options.deps,
 	};
 	pstack(fake.pi, deps);

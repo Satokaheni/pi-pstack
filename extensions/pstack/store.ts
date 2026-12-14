@@ -109,6 +109,8 @@ export function loadActiveEpic(mainRoot: string): { epic: EpicState | undefined;
 			if (state.phase === "done") continue;
 			// An epic saved before epics kept their own steps ran the default workflow.
 			state.steps ??= structuredClone(DEFAULT_STEPS);
+			// An epic saved before isolation ran its agents on the host.
+			state.isolation ??= "plain";
 			if (!epic || state.createdAt > epic.createdAt) epic = state;
 		} catch {
 			skipped.push(slug);

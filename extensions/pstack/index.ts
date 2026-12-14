@@ -29,6 +29,7 @@ import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
+import { chooseSandbox } from "./isolation.ts";
 import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
@@ -163,9 +164,12 @@ const prNumber = (url: string): string => {
 	return match ? `#${match[1]}` : url;
 };
 
-/** What the dashboard shows of the epic: `checkout-flow · wave 2/3`, and per story `wave 2 · code review 2/3`. */
-export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false): EpicView {
-	if (!board) return { stories: [], auto, orchestrator };
+/**
+ * What the dashboard shows of the epic: `checkout-flow · wave 2/3`, per story `wave 2 · code review 2/3`, and the epic's
+ * mode with the session's isolation status (the status alone with no epic).
+ */
+export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false, status = ""): EpicView {
+	if (!board) return { stories: [], auto, orchestrator, isolation: status };
 	const { state, config, mergedPrs } = board;
 	const stories = state.order.map((id) => state.stories[id]).filter(Boolean);
 	const waves = Math.max(0, ...stories.map((s) => s.wave));
@@ -177,6 +181,7 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 		line,
 		auto,
 		orchestrator,
+		isolation: [`${state.isolation ?? "plain"} epic`, status].filter(Boolean).join(" · "),
 		stories: state.order.filter((id) => state.stories[id]).map((id) => {
 			const s = state.stories[id];
 			const stuck = s.stage === "stuck";
@@ -193,8 +198,10 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 
 export interface PstackDeps extends OrchestratorDeps {
 	manager: SubagentManager;
-	/** Where this session's agents run; the host when not given. */
+	/** The host sandbox: plain epics, a subagent's own tasks, and the main session until a container is chosen. A PlainSandbox when not given. */
 	sandbox?: Sandbox;
+	/** Picks the main session's sandbox at session start and on /isolation. */
+	chooseSandbox?: typeof chooseSandbox;
 }
 
 export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> = {}) {
@@ -218,8 +225,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		fetchPrState: ghPrState,
 		...overrides,
 	};
-	// This session's agents run on the host.
-	const sandbox = overrides.sandbox ?? new PlainSandbox(deps);
+	// The host. A subagent's own tasks always run here: natively inside the container, or on the host in plain mode.
+	const plain = overrides.sandbox ?? new PlainSandbox(deps);
+	const choose = overrides.chooseSandbox ?? chooseSandbox;
 	// The main session orchestrates, from a core shared by every session of this process in the repository
 	// (core.ts): /new, /resume, /fork and /reload keep its runs and epic. Subagents never orchestrate and own their runs.
 	let core: Core | undefined;
@@ -247,13 +255,15 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const mount = (m: SubagentManager) => {
 		const epic = (): EpicView | undefined => {
 			if (!core) return undefined;
-			return epicView(core.orchestrator.snapshot(), core.orchestrator.mode, core.orchestrator.auto());
+			// A core made by an older pstack (before a /reload) has no isolation status.
+			return epicView(core.orchestrator.snapshot(), core.orchestrator.mode, core.orchestrator.auto(), core.orchestrator.isolationStatus?.() ?? "");
 		};
 		dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout, epic);
 	};
 	if (manager) mount(manager);
 
-	const makeDucks = (m: SubagentManager, link: PiLink): Ducks => new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox });
+	const makeDucks = (m: SubagentManager, link: PiLink, orchestrator: Orchestrator): Ducks =>
+		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => orchestrator.sessionSandbox() });
 
 	const newCore = (key: string, root: string | undefined): Core => {
 		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
@@ -262,14 +272,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			new SubagentManager(({ provider, model, usage, note }) => {
 				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
 			});
-		const made: Core = {
-			key,
-			link,
-			manager: m,
-			orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report, sandbox),
-			ducks: makeDucks(m, link),
-			stopWatch: () => {},
-		};
+		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config) => choose({ home: deps.home, mainRoot, pkgDir: PKG_DIR, config, deps }));
+		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {} };
 		// Subagents report their PR; only the main session asks GitHub how it stands.
 		made.stopWatch = watchPrStates(m, deps.fetchPrState, 60_000, made.orchestrator.prWatch());
 		cores().set(key, made);
@@ -288,7 +292,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const key = root ?? path.resolve(ctx.cwd);
 			const found = cores().get(key);
 			// A core made by an older pstack (before a /reload) has no rubber ducks yet.
-			if (found) found.ducks ??= makeDucks(found.manager, found.link);
+			if (found) found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
 			core = found ?? newCore(key, root);
 			core.link.bind(pi);
 			manager = core.manager;
@@ -368,11 +372,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			core.orchestrator.detach();
 			core = undefined;
 			if (event.reason === "quit") {
-				for (const each of cores().values()) {
+				const all = [...cores().values()];
+				cores().clear();
+				for (const each of all) {
 					each.manager.stopAll();
 					each.stopWatch();
 				}
-				cores().clear();
+				await Promise.all(all.map((each) => each.orchestrator.closeSandboxes?.()));
 			}
 		} else if (event.reason === "quit" || event.reason === "reload") manager?.stopAll();
 	});
@@ -469,6 +475,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 
 				const id = manager.reserveId();
 				const cwd = path.resolve(ctx.cwd, params.cwd ?? ".");
+				// The main session's runs go where the session's agents run; a subagent's run where the subagent runs.
+				const sandbox = core ? core.orchestrator.sessionSandbox() : plain;
 				let worktree: { branch: string; dir: string } | undefined;
 				if (params.worktree) {
 					try {
@@ -659,7 +667,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				risky: Type.Optional(Type.Boolean({ description: "flag_risky: true to flag, false to clear" })),
 			}),
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				return text(orchestrator().epicTool(params, ctx));
+				return text(await orchestrator().epicTool(params, ctx));
 			},
 		});
 
@@ -678,6 +686,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerCommand("story", {
 			description: "Resolve a story: /story <id> pass | retry [n] | drop (id spec for a stuck spec loop)",
 			handler: async (args, ctx) => orchestrator().storyCommand(args, ctx),
+		});
+		pi.registerCommand("isolation", {
+			description: "Check the container engine again and show how agents are isolated: the status, the engine and what named it",
+			handler: async (_args, ctx) => orchestrator().isolationCommand(ctx),
 		});
 		pi.registerCommand("replan", {
 			description: replanDescription(deps.home),

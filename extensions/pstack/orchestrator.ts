@@ -5,6 +5,7 @@ import type { ExtensionContext, ToolCallEvent, ToolCallEventResult } from "@eare
 import { Value } from "typebox/value";
 import { briefPaths, epicStatus, extensionFacts, resolveTestCommand, rolePrompt } from "./briefs.ts";
 import type { PiLink } from "./core.ts";
+import { ContainerSandbox } from "./container.ts";
 import { Effects, type OrchestratorDeps } from "./effects.ts";
 import {
 	approve,
@@ -28,6 +29,7 @@ import {
 	type Step,
 	type StoryState,
 } from "./epic.ts";
+import { CHECKING, type Chosen, epicSandboxProblem, isolationReport, PausedSandbox, shutdownSandbox } from "./isolation.ts";
 import { recentLessons } from "./lessons.ts";
 import { resolveRoleModel, shortModel, type ModelContext } from "./models.ts";
 import { ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
@@ -101,6 +103,14 @@ export class Orchestrator {
 	private ui: ExtensionContext["ui"] | undefined;
 	private spawnQueue: Promise<unknown> = Promise.resolve();
 	private readonly effects: Effects;
+	/** The session's sandbox: chooseSandbox's answer, or the host while it runs. */
+	private chosen: Chosen;
+	/** The chooseSandbox under way. */
+	private choosing: Promise<Chosen> | undefined;
+	/** Containers /isolation replaced while a run still used them: they go at quit. */
+	private retired: Sandbox[] = [];
+	/** Set at quit: a choice that finishes later is shut down at once. */
+	private closed = false;
 
 	constructor(
 		private readonly link: PiLink,
@@ -108,9 +118,12 @@ export class Orchestrator {
 		private readonly deps: OrchestratorDeps,
 		private readonly pkgDir: string,
 		private readonly report: (run: SubagentRun) => string,
-		/** The session's sandbox. */
+		/** The host sandbox: plain epics, and the session until a container is chosen. */
 		private readonly plain: Sandbox = new PlainSandbox(deps),
+		/** chooseSandbox for a repository; without it the session stays on the host. */
+		private readonly chooser?: (mainRoot: string, config: WorkflowConfig) => Promise<Chosen>,
 	) {
+		this.chosen = { sandbox: plain, status: plain.status() };
 		this.effects = new Effects(
 			{
 				epic: () => this.epic,
@@ -120,6 +133,7 @@ export class Orchestrator {
 				ui: () => this.ui,
 				roles: () => this.settings().roles,
 				sandbox: () => this.sandbox(),
+				sandboxProblem: () => this.sandboxProblem(),
 				commit: (state) => this.commit(state),
 			},
 			deps,
@@ -131,9 +145,92 @@ export class Orchestrator {
 		return this.autoOverride ?? this.config.autoMode;
 	}
 
-	/** Where the epic's agents, commands and worktrees run. */
+	/**
+	 * Where the epic's agents, commands and worktrees run: the host for a plain epic, the session's container for a
+	 * container epic. A container epic with no container gets a sandbox that refuses everything: its code is in the volume.
+	 */
 	sandbox(): Sandbox {
-		return this.plain;
+		if ((this.epic?.isolation ?? "plain") === "plain") return this.plain;
+		return this.chosen.sandbox.mode === "container" ? this.chosen.sandbox : new PausedSandbox(this.sandboxProblem() ?? this.chosen.status);
+	}
+
+	/** The session's sandbox, for runs outside the epic: the rubber duck and the user's own tasks. */
+	sessionSandbox(): Sandbox {
+		return this.chosen.sandbox;
+	}
+
+	/** The session's isolation status line. */
+	isolationStatus(): string {
+		return this.chosen.status;
+	}
+
+	/** Why the active epic's agents and commands cannot run now, if they cannot. */
+	private sandboxProblem(): string | undefined {
+		if (!this.epic) return undefined;
+		return epicSandboxProblem(this.epic.isolation ?? "plain", this.chosen, this.config.requireIsolation);
+	}
+
+	/**
+	 * Runs chooseSandbox in the background. Until it answers the session keeps `keep` (a container a run still uses), else
+	 * the host with the status "checking isolation...".
+	 */
+	private choose(root: string, keep?: Sandbox): Promise<Chosen> {
+		const chooser = this.chooser;
+		if (!chooser) return Promise.resolve(this.chosen);
+		const config = this.config;
+		const settled: Promise<Chosen> = Promise.resolve()
+			.then(() => chooser(root, config))
+			.catch((error): Chosen => ({ sandbox: this.plain, status: `not isolated: ${errorText(error)}` }))
+			.then(async (chosen) => {
+				if (this.choosing === settled) this.choosing = undefined;
+				if (this.closed) {
+					await shutdownSandbox(chosen.sandbox);
+					return chosen;
+				}
+				this.chosen = chosen;
+				this.changed();
+				return chosen;
+			});
+		this.choosing = settled;
+		if (!keep) this.chosen = { sandbox: this.plain, status: CHECKING };
+		this.changed();
+		return settled;
+	}
+
+	/** Quit: shuts down the session's containers. One still being chosen is shut down when it is ready. */
+	async closeSandboxes(): Promise<void> {
+		this.closed = true;
+		const all = [this.chosen.sandbox, ...this.retired];
+		this.retired = [];
+		await Promise.all(all.map(shutdownSandbox));
+	}
+
+	/** /isolation: checks the engine again, and shows the status, the engine and what named it. */
+	async isolationCommand(ctx: ExtensionContext): Promise<void> {
+		const root = this.root(ctx.cwd);
+		if (!root) {
+			ctx.ui.notify("Isolation needs a git repository: the container mounts its main checkout.", "warning");
+			return;
+		}
+		try {
+			this.settings();
+		} catch (error) {
+			ctx.ui.notify(`pstack configuration error: ${errorText(error)}. Checking isolation with the settings last loaded.`, "warning");
+		}
+		if (this.choosing) await this.choosing;
+		const before = this.sandboxProblem();
+		const old = this.chosen.sandbox instanceof ContainerSandbox ? this.chosen.sandbox : undefined;
+		const busy = old !== undefined && (this.manager.uses(old) || this.effects.busy());
+		// An idle container goes first, so the check starts a fresh one and probes it before any agent uses it.
+		if (old && !busy) await shutdownSandbox(old);
+		ctx.ui.notify("pstack: checking isolation. A new agent image can take minutes to build.", "info");
+		const chosen = await this.choose(root, busy ? old : undefined);
+		// A container a run still uses stays until quit, unless the new choice is that same container.
+		if (old && busy && !(chosen.sandbox instanceof ContainerSandbox && chosen.sandbox.container === old.container)) this.retired.push(old);
+		ctx.ui.notify(isolationReport(this.deps.home, chosen), chosen.sandbox.mode === "container" ? "info" : "warning");
+		if (before && !this.sandboxProblem() && this.epic) {
+			this.resumeAfterRestart(`Resumed epic "${this.epic.name}": ${chosen.status}, so the test runs, checks and PRs that waited run now.`);
+		}
 	}
 
 	private dirs(): string[] {
@@ -275,6 +372,7 @@ export class Orchestrator {
 		if (found) this.epic = epic;
 		const { root, loaded } = this.bindSession(ctx);
 		if (!root) return;
+		void this.choose(root);
 		if (skipped.length > 0) {
 			this.ui?.notify(`pstack could not read these epics and skipped them: ${skipped.join(", ")}. Fix or remove their state.json in ${join(root, ".pi", "pstack", "epics")}.`, "warning");
 		}
@@ -298,7 +396,19 @@ export class Orchestrator {
 
 	/** Redoes the test runs, checks and PRs that were due when Pi stopped, from the current epic; no role is respawned. */
 	private resumeAfterRestart(lead: string): void {
-		if (!this.epic || this.epic.phase === "done") return;
+		if (this.closed || !this.epic || this.epic.phase === "done") return;
+		// A container epic, or any epic under requireIsolation, waits for the session's sandbox to be chosen.
+		if (this.choosing && this.sandboxProblem()) {
+			void this.choosing.then(() => this.resumeAfterRestart(lead));
+			return;
+		}
+		const paused = this.sandboxProblem();
+		if (paused) {
+			// Saved with its lost runs cleared; what was due stays due until the epic can run.
+			const notes = this.commit(this.epic);
+			this.ui?.notify([`pstack: epic "${this.epic.name}" is paused: ${paused}`, ...notes].join("\n"), "warning");
+			return;
+		}
 		const notes = this.commit(this.epic);
 		const epic = this.epic;
 		const effects: Effect[] = [];
@@ -426,6 +536,10 @@ export class Orchestrator {
 			return errorText(error);
 		}
 		if (!this.epic) return "No active epic. Run the epic tool with action start first.";
+		// A container epic waits for the session's container while it is being chosen; then, without one, it is paused.
+		if (this.choosing && this.sandboxProblem()) await this.choosing;
+		const paused = this.sandboxProblem();
+		if (paused) return paused;
 
 		const notes = this.epic.phase === "awaiting-approval" ? this.commit(this.epic) : [];
 		const story = params.story;
@@ -536,20 +650,28 @@ export class Orchestrator {
 	private async recordRun(run: SubagentRun, meta: RoleRun): Promise<string[] | undefined> {
 		if (!this.epic) return [];
 		const lines: string[] = [];
+		// The sandbox went away while the run worked: nothing can be copied, rerun or checked until the epic can run.
+		const paused = this.sandboxProblem();
 		// What the run wrote in the epic folder reaches the host first, whatever the run's result.
 		try {
+			if (paused) throw new Error(paused);
 			lines.push(...(await this.sandbox().syncEpic(this.mainRoot as string, this.epic.slug)));
 		} catch (error) {
 			lines.push(`Could not copy the epic folder out of the sandbox: ${errorText(error)}`);
 		}
 		const { stage, story, role } = meta;
+		const unrecorded = `${paused} So the ${role} run counts as no result: spawn it again once the epic can run.`;
 		const result = run.status === "stopped" ? undefined : run.result;
 		let blockers: Finding[] = [];
 		let step: Step;
 		const workflowStep = findStep(this.epic.steps, stage);
 		const kind = workflowStep && resultKindOf(workflowStep);
 		if (workflowStep && kind === "review") {
-			if (result !== undefined && Value.Check(ReviewResultSchema, result)) {
+			if (paused && workflowStep.rerunTests === true && result !== undefined) {
+				// Its blockers are proven by rerunning their commands, which needs the sandbox.
+				lines.push(unrecorded);
+				step = recordExit(this.epic, this.config, stage, story, run.id, undefined, this.deps.now());
+			} else if (result !== undefined && Value.Check(ReviewResultSchema, result)) {
 				const rerunTests = workflowStep.rerunTests === true;
 				const review = await normalizeReview(result, rerunTests, run.cwd, (command, cwd) => this.sandbox().runCommand(command, cwd, RERUN_TIMEOUT));
 				step = recordReview(this.epic, this.config, stage, story, run.id, review, this.deps.now(), role);
@@ -565,16 +687,19 @@ export class Orchestrator {
 			// An author's work must be committed before its tests, review, proof or push.
 			const s = story === undefined ? undefined : this.epic.stories[story];
 			const unchecked = story === undefined || !s || !commitsWork(this.epic, stage) || result === undefined || kind === undefined || !Value.Check(schemaForResult(kind), result);
-			const problem = unchecked ? undefined : await this.effects.worktreeProblem(s);
+			if (paused && !unchecked) lines.push(unrecorded);
+			const problem = unchecked || paused ? undefined : await this.effects.worktreeProblem(s);
 			// Committed work goes to the host repo now, so a stacked story can start from it.
-			if (!unchecked && !problem && story !== undefined && s) {
+			if (!unchecked && !paused && !problem && story !== undefined && s) {
 				const failed = await this.effects.exportBranch(story, s);
 				if (failed) lines.push(failed);
 			}
+			// Its commits are checked in the sandbox before they count.
+			const counted = result === undefined || (paused && !unchecked) ? undefined : { stage, data: result };
 			step =
 				problem && story !== undefined
 					? recordUncommitted(this.epic, this.config, stage, story, run.id, problem)
-					: recordExit(this.epic, this.config, stage, story, run.id, result === undefined ? undefined : { stage, data: result }, this.deps.now());
+					: recordExit(this.epic, this.config, stage, story, run.id, counted, this.deps.now());
 		}
 		// Recorded: the run no longer counts as live (until now a second interrogator of this role was refused).
 		this.roleRuns.delete(run.id);
@@ -612,7 +737,7 @@ export class Orchestrator {
 
 	// ---- the epic tool ----
 
-	epicTool(params: EpicToolParams, ctx: ExtensionContext): string {
+	async epicTool(params: EpicToolParams, ctx: ExtensionContext): Promise<string> {
 		const root = this.root(ctx.cwd);
 		if (!root) return "The epic tool needs a git repository: the epic lives in its main checkout.";
 		let roles: Map<string, Role>;
@@ -624,6 +749,8 @@ export class Orchestrator {
 		}
 		switch (params.action) {
 			case "start":
+				// The epic takes the session's sandbox as its mode for good, so it waits for the choice under way.
+				if (this.choosing) await this.choosing;
 				return this.startEpic(root, params, new Set(roles.keys()));
 			case "status":
 				return this.epic ? epicStatus(this.epic, this.config, epicDir(root, this.epic.slug), this.auto(), this.next(), root) : "No active epic.";
@@ -659,7 +786,10 @@ export class Orchestrator {
 		if (active) {
 			return `Refused: epic "${active.name}" (${active.slug}) is still active, at ${active.phase}. One epic per repository at a time: finish it, or ask the user to drop its stories.`;
 		}
-		const state = startEpic(params.name.trim(), params.size, this.deps.now(), this.config.steps);
+		const mode = this.chosen.sandbox.mode;
+		const refused = epicSandboxProblem(mode, this.chosen, this.config.requireIsolation);
+		if (refused) return `Refused: no epic was started. ${refused}`;
+		const state = startEpic(params.name.trim(), params.size, this.deps.now(), this.config.steps, mode);
 		if (existsSync(epicDir(root, state.slug))) return `Refused: an epic named ${state.slug} already exists in ${epicDir(root, state.slug)}. Pick another name.`;
 		ensureExcluded(root);
 		const notes = this.commit(state);

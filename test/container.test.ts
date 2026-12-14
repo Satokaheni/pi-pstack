@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { type ContainerConfig, ContainerSandbox, execArgs, repoHash, runArgs, sandboxEnv, sandboxStartPoint } from "../extensions/pstack/container.ts";
 import { type ExecLike, defaultExec } from "../extensions/pstack/engine.ts";
-import { type SpawnOptions, SubagentManager, sandboxFor } from "../extensions/pstack/runner.ts";
+import { type SpawnOptions, SubagentManager } from "../extensions/pstack/runner.ts";
 import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
 import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
 import { epicDir } from "../extensions/pstack/store.ts";
@@ -323,6 +323,35 @@ test("shutdown removes the container and ignores one that is already gone", asyn
 	await assert.rejects(new ContainerSandbox(config(), fakeRun(() => ({ code: 125, stdout: "", stderr: "permission denied\n" }), [])).shutdown(), /permission denied/);
 });
 
+test("after shutdown the sandbox starts nothing, and a start that was under way removes what it made", async () => {
+	const calls: Call[] = [];
+	const closed = new ContainerSandbox(config(), fakeRun(() => ({ code: 0, stdout: "" }), calls));
+	await closed.shutdown();
+	await assert.rejects(closed.ensureStarted(), { message: "the sandbox is shut down" });
+	assert.equal((await closed.runCommand("true", "/work", 1000)).output, "the sandbox is shut down");
+	assert.deepEqual(calls.map((c) => c.args[0]), ["rm"], "no engine call after the shutdown");
+
+	// Quit while `run` is still starting the container: once it answers, the container goes.
+	const during: Call[] = [];
+	let started!: () => void;
+	const sandbox = new ContainerSandbox(
+		config(),
+		async (file, args, timeoutMs) => {
+			during.push({ file, args, timeoutMs });
+			if (args[1] === "inspect") return { code: 1, stdout: "", stderr: "no such container" };
+			if (args[0] === "run") await new Promise<void>((resolve) => (started = resolve));
+			return { code: 0, stdout: "" };
+		},
+	);
+	const starting = sandbox.ensureStarted();
+	for (let i = 0; i < 50 && !started; i++) await new Promise((resolve) => setImmediate(resolve));
+	await sandbox.shutdown();
+	started();
+	await assert.rejects(starting, { message: "the sandbox is shut down" });
+	assert.deepEqual(during.map((c) => c.args.slice(0, 2)), [["container", "inspect"], ["run", "-d"], ["rm", "-f"], ["rm", "-f"]]);
+	assert.ok(!during.some((c) => c.args.includes("/opt/pstack/sandbox/agent-dir.sh")), "no setup in a container that is going");
+});
+
 test("repoHash is the first 12 hex characters of sha256 of the real path", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pstack-hash-"));
 	try {
@@ -537,14 +566,6 @@ test("stopRun on a vanished container or client does not throw", async () => {
 		throw new Error("spawn docker ENOENT");
 	});
 	await throwing.stopRun("a7", gonePid(), () => true);
-});
-
-test("inside the sandbox, subagents launch natively", () => {
-	const container = new ContainerSandbox(config(), defaultExec);
-	const options = { label: "l", agent: "general", prompt: "", cwd: ".", readonly: true, background: false, depth: 1, sandbox: container };
-	assert.equal(sandboxFor(options, { PSTACK_IN_SANDBOX: "1" }).mode, "plain");
-	assert.equal(sandboxFor(options, {}), container);
-	assert.equal(sandboxFor({ ...options, sandbox: undefined }, {}).mode, "plain");
 });
 
 // A sandbox for SubagentManager tests: only launchPi and stopRun are used.

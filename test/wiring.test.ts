@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
+import { ContainerSandbox } from "../extensions/pstack/container.ts";
 import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
+import type { Chosen } from "../extensions/pstack/isolation.ts";
+import type { CommandResult, ToolOutput } from "../extensions/pstack/mechanics.ts";
+import { type PiLaunch, PlainSandbox, type Sandbox, type Tree } from "../extensions/pstack/sandbox.ts";
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
@@ -764,4 +768,211 @@ test("a workflow.json that does not parse mid-epic pauses the active epic", asyn
 	const section = await pstackSection(emit, ctx);
 	assert.match(section, /The active epic is paused until workflow\.json loads/);
 	assert.doesNotMatch(section, /before starting another epic/);
+});
+
+// ---- isolation: the session's sandbox and each epic's mode ----
+
+const OK: CommandResult = { code: 0, output: "ok", timedOut: false };
+
+/** A container sandbox that records what reaches it. */
+class FakeContainer implements Sandbox {
+	readonly mode = "container";
+	readonly calls: string[] = [];
+	status(): string {
+		return "isolated: docker";
+	}
+	async runCommand(command: string, dir: string): Promise<CommandResult> {
+		this.calls.push(`run ${command} in ${dir}`);
+		return { code: 0, output: "ok", timedOut: false };
+	}
+	async git(args: string[]): Promise<ToolOutput> {
+		this.calls.push(`git ${args.join(" ")}`);
+		return { stdout: args[0] === "rev-list" ? "1\n" : "", stderr: "" };
+	}
+	async createWorktree(_mainRoot: string, _label: string, id: string): Promise<Tree> {
+		this.calls.push(`worktree ${id}`);
+		return { branch: `pstack/s1-${id}`, dir: `/work/trees/s1-${id}` };
+	}
+	async removeWorktree(): Promise<string | undefined> {
+		return undefined;
+	}
+	async exportBranch(_mainRoot: string, tree: Tree): Promise<void> {
+		this.calls.push(`export ${tree.branch}`);
+	}
+	async launchPi(): Promise<PiLaunch> {
+		throw new Error("FakeManager launches nothing");
+	}
+	async stopRun(): Promise<void> {}
+	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
+		this.calls.push(`seed ${slug}`);
+	}
+	async syncEpic(): Promise<string[]> {
+		return [];
+	}
+	toSandboxPath(hostPath: string): string {
+		return hostPath;
+	}
+}
+
+/** A host sandbox that records every command, git call and worktree that reaches it. */
+const recordingPlain = (log: string[]) =>
+	new PlainSandbox({
+		runCommand: async (command) => (log.push(`run ${command}`), { code: 0, output: "", timedOut: false }),
+		exec: async (_file, args) => (log.push(`git ${args.join(" ")}`), { stdout: "", stderr: "" }),
+		createWorktree: async () => (log.push("worktree"), { branch: "pstack/x", dir: dirs.wt }),
+	});
+
+const NO_ENGINE = "not isolated: no container engine answered";
+const PAUSED = `This epic runs in a container, and none is available now (${NO_ENGINE}). It is paused until the engine answers; type /isolation to check again.`;
+
+test("a container epic pauses when the engine is gone and resumes when it answers", async () => {
+	const state = saveSmall(
+		{ stage: "code", testsPending: true, testCommand: "npm test", worktree: "/work/trees/s1-a1", branch: "pstack/s1-a1", base: "main", started: true },
+		{ isolation: "container" },
+	);
+	const host: string[] = [];
+	const container = new FakeContainer();
+	const answers: Chosen[] = [
+		{ sandbox: recordingPlain(host), status: NO_ENGINE },
+		{ sandbox: container, status: "isolated: docker" },
+	];
+	const { start, tool, command, calls, manager, nextMessage } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => answers.shift() as Chosen } });
+	await start();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.ok(calls.notes.some((note) => note.includes(PAUSED)), calls.notes.join("\n"));
+	assert.equal(await tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" }), PAUSED);
+	assert.equal(manager.started.length, 0);
+	assert.deepEqual(calls.commands, [], "the tests due at the restart never ran on the host");
+	assert.deepEqual(host, []);
+	assert.equal(readState(state.slug).stories.s1.testsPending, true, "they wait for the container");
+
+	const resumed = nextMessage();
+	await command("isolation", "");
+	assert.match(await resumed, /`npm test` passed/);
+	assert.deepEqual(container.calls, ["run npm test in /work/trees/s1-a1"]);
+	assert.match(await tool("task", { role: "code-reviewer", story: "s1", description: "review", prompt: "p" }), /Started subagent/);
+	assert.equal(manager.started[0].sandbox, container);
+	assert.deepEqual(calls.commands, []);
+	assert.deepEqual(host, []);
+});
+
+test("requireIsolation refuses agents in plain mode", async () => {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"requireIsolation":true}');
+	const refusal = `requireIsolation is on in workflow.json and agents are not isolated (${NO_ENGINE}).`;
+	const noEngine = async (): Promise<Chosen> => ({ sandbox: recordingPlain([]), status: NO_ENGINE });
+	const first = setup(ALL_MODELS, OK, { deps: { chooseSandbox: noEngine } });
+	await first.start();
+	assert.equal(await first.tool("epic", { action: "start", name: "Checkout flow", size: "small" }), `Refused: no epic was started. ${refusal}`);
+	await first.emit("session_shutdown", { reason: "quit" }, first.ctx);
+
+	saveSmall({ stage: "impl", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const second = setup(ALL_MODELS, OK, { deps: { chooseSandbox: noEngine } });
+	await second.start();
+	assert.equal(await second.tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" }), refusal);
+	assert.equal(second.manager.started.length, 0);
+});
+
+test("a plain epic stays plain when an engine appears", async () => {
+	const state = saveSmall({ stage: "impl", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const container = new FakeContainer();
+	const { start, tool, manager } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => ({ sandbox: container, status: "isolated: docker" }) } });
+	await start();
+	assert.match(await tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" }), /Started subagent/);
+	assert.equal(manager.started[0].sandbox?.mode, "plain");
+	assert.deepEqual(container.calls, []);
+	assert.equal(readState(state.slug).isolation, "plain");
+});
+
+test("a new epic waits for the isolation check and takes its mode", async () => {
+	let answer!: (chosen: Chosen) => void;
+	const container = new FakeContainer();
+	const { start, tool } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: () => new Promise((resolve) => (answer = resolve)) } });
+	await start();
+	const started = tool("epic", { action: "start", name: "Checkout flow", size: "small" });
+	await new Promise((resolve) => setImmediate(resolve));
+	answer({ sandbox: container, status: "isolated: docker" });
+	assert.match(await started, /Started epic/);
+	assert.equal(readState("2026-12-12-checkout-flow").isolation, "container");
+});
+
+test("the duck and own-session tasks get the session's sandbox; a subagent's own tasks get a plain one it makes", async () => {
+	const container = new FakeContainer();
+	const main = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => ({ sandbox: container, status: "isolated: docker" }) } });
+	await main.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await main.tool("task", { description: "look around", prompt: "list files" });
+	await main.tool("task", { role: "rubber-duck", description: "second opinion", prompt: "p" });
+	assert.deepEqual(main.manager.started.map((o) => o.sandbox), [container, container]);
+	await main.emit("session_shutdown", { reason: "quit" }, main.ctx);
+
+	process.env.PSTACK_SUBAGENT_ID = "a1";
+	process.env.PSTACK_IN_SANDBOX = "1";
+	try {
+		let asked = false;
+		const sub = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => ((asked = true), { sandbox: container, status: "isolated: docker" }) } });
+		await sub.start();
+		await sub.tool("task", { description: "look around", prompt: "list files" });
+		assert.ok(sub.manager.started[0].sandbox instanceof PlainSandbox);
+		assert.equal(asked, false, "only the main session chooses");
+	} finally {
+		delete process.env.PSTACK_SUBAGENT_ID;
+		delete process.env.PSTACK_IN_SANDBOX;
+	}
+});
+
+test("/isolation shows the engine, the lines that named it, skipped packages and a role file that names another engine", async () => {
+	const pstackDir = join(dirs.home, ".pi", "agent", "pstack");
+	mkdirSync(pstackDir, { recursive: true });
+	const mentions = [
+		{ engine: "docker", file: "/h/.claude/CLAUDE.md", line: 3, role: false, project: false },
+		{ engine: "docker", file: "/h/.claude/rules/rtk.md", line: 9, role: false, project: false },
+		{ engine: "podman", file: "/p/agents/runtime-prover.md", line: 12, role: true, project: false },
+	];
+	writeFileSync(join(pstackDir, "isolation.json"), JSON.stringify({ engine: "docker", enginePath: "/usr/bin/docker", version: "27.1.1", mentions, at: 1 }));
+	const { start, command, calls } = setup(ALL_MODELS, OK, {
+		deps: { chooseSandbox: async () => ({ sandbox: new FakeContainer(), status: "isolated: docker", skipped: ["../local-thing"] }) },
+	});
+	await start();
+	await command("isolation", "");
+	const shown = calls.notes.at(-1) as string;
+	assert.match(shown, /^isolated: docker$/m);
+	assert.match(shown, /^Engine: docker \(\/usr\/bin\/docker 27\.1\.1\), named in \/h\/\.claude\/CLAUDE\.md:3, \/h\/\.claude\/rules\/rtk\.md:9\.$/m);
+	assert.match(shown, /^Packages left out of the agent image \(only npm: packages go in\): \.\.\/local-thing\.$/m);
+	assert.match(shown, /^Your role files use podman \(\/p\/agents\/runtime-prover\.md:12\); agents will use docker\.$/m);
+});
+
+test("quit shuts down the session's container, and one still being chosen once it is ready", async () => {
+	const pstackDir = join(dirs.home, ".pi", "agent", "pstack");
+	const engineCalls: string[][] = [];
+	const container = (name: string) =>
+		new ContainerSandbox(
+			{
+				engine: "docker",
+				enginePath: "docker",
+				image: "pstack-agent:abc",
+				name,
+				repoHash: "0123456789ab",
+				mainRoot: dirs.repo,
+				outbox: join(pstackDir, "outbox", name),
+				briefs: join(pstackDir, "briefs", name),
+				readOnly: [],
+				keys: {},
+				outside: [],
+			},
+			async (_file, args) => (engineCalls.push(args), { code: 0, stdout: "" }),
+		);
+	const first = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => ({ sandbox: container("pstack-one"), status: "isolated: docker" }) } });
+	await first.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await first.emit("session_shutdown", { reason: "quit" }, first.ctx);
+	assert.deepEqual(engineCalls, [["rm", "-f", "pstack-one"]]);
+
+	let answer!: (chosen: Chosen) => void;
+	const second = setup(ALL_MODELS, OK, { deps: { chooseSandbox: () => new Promise((resolve) => (answer = resolve)) } });
+	await second.start();
+	await second.emit("session_shutdown", { reason: "quit" }, second.ctx);
+	answer({ sandbox: container("pstack-two"), status: "isolated: docker" });
+	for (let i = 0; i < 50 && engineCalls.length < 2; i++) await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(engineCalls.at(-1), ["rm", "-f", "pstack-two"]);
 });

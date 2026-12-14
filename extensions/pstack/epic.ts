@@ -17,6 +17,7 @@ import {
 } from "./results.ts";
 import type { NormalizedReview } from "./review.ts";
 import { slugify } from "./runner.ts";
+import type { SandboxMode } from "./sandbox.ts";
 import {
 	agentsOf,
 	appliesTo,
@@ -95,6 +96,8 @@ export interface EpicState extends Track {
 	order: string[];
 	epicIssue?: number;
 	createdAt: number;
+	/** Where the epic's agents run, fixed when it starts: its code lives in the container's volume or on the host. Missing means plain. */
+	isolation?: SandboxMode;
 }
 
 export type Effect =
@@ -156,7 +159,7 @@ function firstStage(state: EpicState): string {
 	return (state.steps.story.find((step) => appliesTo(step, state.size, false)) as WorkflowStep).id;
 }
 
-export function startEpic(name: string, size: EpicSize, now: number, steps: Steps): EpicState {
+export function startEpic(name: string, size: EpicSize, now: number, steps: Steps, isolation: SandboxMode = "plain"): EpicState {
 	const state: EpicState = {
 		slug: `${isoDate(now)}-${slugify(name)}`,
 		name,
@@ -170,6 +173,7 @@ export function startEpic(name: string, size: EpicSize, now: number, steps: Step
 		order: [],
 		running: [],
 		createdAt: now,
+		isolation,
 	};
 	// With no project step before the stories, the epic waits at awaiting-approval, already approved (a tiny epic), and its first spawn moves it on.
 	const first = phaseAfter(state, -1);

@@ -34,6 +34,7 @@ const epic: EpicView = {
 	line: "checkout-flow · wave 2/3",
 	auto: true,
 	orchestrator: true,
+	isolation: "",
 	stories: [
 		{ id: "a", title: "Cart totals", detail: "wave 2 · code review 2/3", stuck: false },
 		{ id: "b", title: "Payment form", detail: "waiting on merge #12, #14", stuck: true },
@@ -160,7 +161,21 @@ test("tags show without an epic, and none show when both are off", () => {
 	assert.doesNotMatch(bar({ ...none, auto: true, orchestrator: false }), /ORCH/);
 	const off = bar({ ...none, auto: false, orchestrator: false });
 	assert.ok(!off.includes("AUTO") && !off.includes("ORCH"));
-	assert.deepEqual(epicView(undefined, true, true), { stories: [], auto: true, orchestrator: true });
+	assert.deepEqual(epicView(undefined, true, true), { stories: [], auto: true, orchestrator: true, isolation: "" });
+});
+
+test("the dashboard shows the isolation status", () => {
+	const state: EpicState = { ...startEpic("checkout flow", "small", Date.UTC(2026, 11, 14), DEFAULT_STEPS, "container"), phase: "running", approved: true };
+	const board = { state, config: DEFAULT_WORKFLOW, auto: false, mergedPrs: new Set<string>() };
+	const view = epicView(board, true, false, "not isolated: no container engine answered");
+	assert.equal(view.isolation, "container epic · not isolated: no container engine answered");
+	const bar = strip(tabBar(fakeManager([]), theme, "chat", 160, view));
+	assert.match(bar, /checkout-flow · wave 1\/1 · container epic · not isolated: no container engine answered/);
+	// An epic saved before isolation ran plain; with no epic, the session's status alone.
+	assert.equal(epicView({ ...board, state: { ...state, isolation: undefined } }, true, false, "isolated: docker").isolation, "plain epic · isolated: docker");
+	const idle = epicView(undefined, true, false, "checking isolation...");
+	assert.equal(idle.isolation, "checking isolation...");
+	assert.match(strip(tabBar(fakeManager([]), theme, "chat", 120, idle)), /ORCH checking isolation\.\.\./);
 });
 
 test("a narrow bar cuts the epic line before the tags", () => {

@@ -118,8 +118,8 @@ export interface DuckDeps {
 	report: (run: SubagentRun) => string;
 	pkgDir: string;
 	home: string;
-	/** Where the duck's Pi runs. */
-	sandbox: Sandbox;
+	/** Where the duck's Pi runs: the session's sandbox when it starts. */
+	sandbox: () => Sandbox;
 }
 
 /** The duck runs and the last ask of the main session. It lives on the shared core, so both survive a session replacement. */
@@ -176,7 +176,7 @@ export class Ducks {
 			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: DUCK_STAGE, PSTACK_STORY: "", PSTACK_READONLY_HELPER: "1" },
 			role: role.name,
 			stage: DUCK_STAGE,
-			sandbox: this.deps.sandbox,
+			sandbox: this.deps.sandbox(),
 		});
 		const pinned = isPinned();
 		this.runs.set(id, { seq: ++this.seq, model, pinned, finished: false, used: false });

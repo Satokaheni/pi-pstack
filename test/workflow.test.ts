@@ -69,6 +69,19 @@ test("a version other than 2 is refused", () => {
 	assert.equal(parseWorkflow('{"version":2}', "v.json").version, 2);
 });
 
+test("workflow.json accepts requireIsolation and isolation.image and rejects unknown isolation keys", () => {
+	assert.equal(DEFAULT_WORKFLOW.requireIsolation, false);
+	assert.deepEqual(DEFAULT_WORKFLOW.isolation, {});
+	const config = parseWorkflow('{"requireIsolation":true,"isolation":{"image":"python:3.12"}}', "iso.json");
+	assert.equal(config.requireIsolation, true);
+	assert.deepEqual(config.isolation, { image: "python:3.12" });
+	assert.throws(
+		() => parseWorkflow('{"isolation":{"engine":"docker"}}', "iso.json"),
+		(err: Error) => err.message.includes("iso.json") && err.message.includes("/isolation/engine"),
+	);
+	assert.throws(() => parseWorkflow('{"requireIsolation":"yes"}', "iso.json"), /requireIsolation/);
+});
+
 test("unknown keys are rejected and named", () => {
 	assert.throws(
 		() => parseWorkflow('{"maxRound":{"code":5}}', "typo.json"),

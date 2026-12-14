@@ -1,8 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as path from "node:path";
 import { assertTrustedRepo, emptyGhConfigDir, trustedEnv, trustedGitArgs, withHooksDir, withoutCredentials } from "./credentials.ts";
-import { runCommand, runTool } from "./mechanics.ts";
-import { type PiLaunch, PlainSandbox, type Sandbox } from "./sandbox.ts";
+import type { PiLaunch, Sandbox } from "./sandbox.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
 /** A pull request's state on GitHub, as `gh pr view` last reported it. */
@@ -65,8 +64,8 @@ export interface SpawnOptions {
 	role?: string;
 	story?: string;
 	stage?: string;
-	/** Where the run's Pi starts and stops. Defaults to the host (PlainSandbox). */
-	sandbox?: Sandbox;
+	/** Where the run's Pi starts and stops. Required, so no caller falls back to the host by leaving it out. */
+	sandbox: Sandbox;
 }
 
 export interface AssistantUsage {
@@ -130,16 +129,6 @@ export function childEnv(id: string, options: SpawnOptions, base: NodeJS.Process
 	};
 	for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
 	return withoutCredentials(env, ghConfigDir);
-}
-
-let hostSandbox: Sandbox | undefined;
-/** The sandbox of a run that names none. */
-const plainSandbox = (): Sandbox => (hostSandbox ??= new PlainSandbox({ runCommand, exec: runTool, createWorktree: async (...args) => createWorktree(...args) }));
-
-/** Where a run's Pi starts. Inside the container a run starts natively there: the container is the boundary already. */
-export function sandboxFor(options: SpawnOptions, env: NodeJS.ProcessEnv = process.env): Sandbox {
-	if (env.PSTACK_IN_SANDBOX === "1") return plainSandbox();
-	return options.sandbox ?? plainSandbox();
 }
 
 function describeTool(name: string, args: Record<string, unknown>): string {
@@ -283,6 +272,11 @@ export class SubagentManager {
 		return this.runs.filter((run) => run.status === "running");
 	}
 
+	/** True while a run started in `sandbox` is live. */
+	uses(sandbox: Sandbox): boolean {
+		return [...this.processes.values()].some((live) => live.sandbox === sandbox);
+	}
+
 	/** Record a PR's state on every run that links to it. */
 	setPrState(url: string, state: PrState): void {
 		let changed = false;
@@ -302,7 +296,7 @@ export class SubagentManager {
 	}
 
 	start(id: string, options: SpawnOptions): SubagentRun {
-		const sandbox = sandboxFor(options);
+		const { sandbox } = options;
 		const cwd = options.worktree?.dir ?? options.cwd;
 		const files: Record<string, string> = { "task.md": options.prompt };
 		if (options.agentPrompt) files["agent.md"] = options.agentPrompt;

@@ -54,7 +54,7 @@ const AGENT_DIR_SETUP = "/opt/pstack/sandbox/agent-dir.sh";
 /** Pi's agent folder in the container: writable, unlike the image's /opt/pi-agent. agent-dir.sh makes it. */
 const PI_AGENT_DIR = "/home/agent/pi-agent";
 /** The environment name each provider's API key goes in by. */
-const PROVIDER_KEYS: Record<string, string> = { anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY" };
+export const PROVIDER_KEYS: Record<string, string> = { anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY" };
 const KEY_NAMES = Object.values(PROVIDER_KEYS);
 const ENGINE_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 120_000;
@@ -64,6 +64,7 @@ const EPIC_COPY_TIMEOUT_MS = 120_000;
 const STOP_TIMEOUT_MS = 20_000;
 // An engine restart removes the container, so a start is trusted this long and then checked again.
 const RECHECK_MS = 10_000;
+const SHUT_DOWN = "the sandbox is shut down";
 
 export function repoHash(mainRoot: string): string {
 	return createHash("sha256").update(realpathSync(mainRoot)).digest("hex").slice(0, 12);
@@ -204,6 +205,8 @@ export class ContainerSandbox implements Sandbox {
 	private startedAt: number | undefined;
 	private cloning: Promise<void> | undefined;
 	private cloned = false;
+	/** Set by shutdown: the session is over, so nothing starts again. */
+	private closed = false;
 
 	constructor(
 		private readonly c: ContainerConfig,
@@ -219,8 +222,14 @@ export class ContainerSandbox implements Sandbox {
 		return probeStatus(this.c.engine, [], this.c.outside);
 	}
 
+	/** The engine and container name: two sandboxes with the same one share a container. */
+	get container(): string {
+		return `${this.c.engine} ${this.c.name}`;
+	}
+
 	/** Starts the session's container unless it is running, checked at most every 10 s. Concurrent callers share one check. */
 	ensureStarted(): Promise<void> {
+		if (this.closed) return Promise.reject(new Error(SHUT_DOWN));
 		if (this.startedAt !== undefined && this.now() - this.startedAt < RECHECK_MS) return Promise.resolve();
 		this.starting ??= this.start()
 			.then(() => {
@@ -245,6 +254,11 @@ export class ContainerSandbox implements Sandbox {
 		mkdirSync(this.c.outbox, { recursive: true });
 		const started = await this.run(enginePath, args, START_TIMEOUT_MS);
 		if (started.code !== 0) throw new Error(`Could not start container ${name}: ${`${started.stderr ?? ""}${started.stdout}`.trim()}`);
+		// Shut down while `run` worked: the shutdown's removal came too early for this container.
+		if (this.closed) {
+			await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
+			throw new Error(SHUT_DOWN);
+		}
 		const setup = await this.run(enginePath, ["exec", name, AGENT_DIR_SETUP], ENGINE_TIMEOUT_MS);
 		if (setup.code !== 0) {
 			// A running container is trusted as set up, so one whose setup failed must not stay.
@@ -253,8 +267,9 @@ export class ContainerSandbox implements Sandbox {
 		}
 	}
 
-	/** Removes the container and its briefs folder; its volumes and the outbox stay. */
+	/** Removes the container and its briefs folder, for good; its volumes and the outbox stay. */
 	async shutdown(): Promise<void> {
+		this.closed = true;
 		this.startedAt = undefined;
 		const removed = await this.run(this.c.enginePath, ["rm", "-f", checkName(this.c.name)], ENGINE_TIMEOUT_MS);
 		try {
