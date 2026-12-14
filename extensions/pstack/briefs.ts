@@ -9,7 +9,10 @@ import { epicDir } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
 /** The test command a repository's files imply, if any. */
-export function detectTestCommand(dir: string): string | undefined {
+export function detectTestCommand(dir: string, mainRoot?: string): string | undefined {
+	// A container worktree (/work/...) is not on the host. Its markers are read from the main checkout instead, which
+	// normally has the same package.json and lockfiles as the branch the story started from.
+	if (mainRoot && /^\/work(\/|$)/.test(dir) && !existsSync(dir)) dir = mainRoot;
 	const has = (file: string) => existsSync(join(dir, file));
 	if (has("package.json")) {
 		try {
@@ -26,9 +29,9 @@ export function detectTestCommand(dir: string): string | undefined {
 	return undefined;
 }
 
-/** The configured command unless it is "detect", else the Test Writer's, else one detected in `dir`. */
-export function resolveTestCommand(config: WorkflowConfig, story: StoryState, dir: string | undefined): string | undefined {
-	return storyTestCommand(story, config) ?? (dir ? detectTestCommand(dir) : undefined);
+/** The configured command unless it is "detect", else the Test Writer's, else one detected in `dir` (in `mainRoot` for a container tree). */
+export function resolveTestCommand(config: WorkflowConfig, story: StoryState, dir: string | undefined, mainRoot?: string): string | undefined {
+	return storyTestCommand(story, config) ?? (dir ? detectTestCommand(dir, mainRoot) : undefined);
 }
 
 const asIs = (host: string): string => host;
@@ -240,7 +243,7 @@ export function lineDiff(before: string, after: string): string {
 }
 
 /** The epic tool's status: the epic, each story's stage, rounds, branch and PR, then what can start next. */
-export function epicStatus(state: EpicState, config: WorkflowConfig, folder: string, auto: boolean, next: string): string {
+export function epicStatus(state: EpicState, config: WorkflowConfig, folder: string, auto: boolean, next: string, mainRoot?: string): string {
 	const rounds = (track: EpicState | StoryState) =>
 		Object.entries(track.rounds)
 			.filter(([, n]) => (n ?? 0) > 0)
@@ -263,7 +266,7 @@ export function epicStatus(state: EpicState, config: WorkflowConfig, folder: str
 		if (r) parts.push(`rounds ${r}`);
 		if (s.running.length > 0) parts.push(`running ${s.running.join(", ")}`);
 		if (s.risky) parts.push("risky");
-		const command = resolveTestCommand(config, s, s.worktree);
+		const command = resolveTestCommand(config, s, s.worktree, mainRoot);
 		if (command) parts.push(`tests: ${command}`);
 		if (s.branch) parts.push(`branch ${s.branch} (base ${s.base}) at ${s.worktree}`);
 		if (s.issue !== undefined) parts.push(`issue #${s.issue}`);

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { pathProblem } from "../../sandbox/export-files.mjs";
 import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
-import { type Engine, type ExecLike, defaultExec } from "./engine.ts";
+import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT } from "./engine.ts";
 import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
 import { slugify } from "./runner.ts";
@@ -38,6 +38,11 @@ const REPO = "/work/repo.git";
 const TREES = "/work/trees";
 /** What syncEpic copies out of /work/epics/<slug>: everything else in the host epic folder (state.json) is the host's own. */
 const EPIC_EXPORTS = ["spec.md", "plans", "proof", "curator"];
+/**
+ * The bytes one sync may export. The listing comes back through the engine's stdout, which keeps only MAX_EXEC_OUTPUT
+ * characters: base64 makes 3 bytes 4 characters, and 4 MiB is left for the JSON, the paths and the skipped list.
+ */
+export const EPIC_EXPORT_TOTAL = Math.floor(((MAX_EXEC_OUTPUT - 4 * 1024 * 1024) * 3) / 4);
 const STOP_AGENT = "/opt/pstack/sandbox/stop-agent.sh";
 const AGENT_DIR_SETUP = "/opt/pstack/sandbox/agent-dir.sh";
 /** Pi's agent folder in the container: writable, unlike the image's /opt/pi-agent. agent-dir.sh makes it. */
@@ -123,8 +128,12 @@ function treeName(dir: string): string {
 	return name;
 }
 
-/** The clone's name for a host ref: origin/x, a host branch, or a full sha. The clone fetches /src's refs under refs/src/. */
-export function sandboxStartPoint(hostRef: string): string {
+/**
+ * The clone's name for a host ref: origin/x, a host branch, or a full sha. The clone fetches /src's refs under refs/src/.
+ * No ref, or HEAD, is the main checkout's HEAD, as a host worktree would branch from.
+ */
+export function sandboxStartPoint(hostRef?: string): string {
+	if (!hostRef || hostRef === "HEAD") return "refs/src/HEAD";
 	if (/^[0-9a-f]{40}$/.test(hostRef)) return hostRef;
 	checkBranch(hostRef);
 	return hostRef.startsWith("origin/") ? `refs/src/origin/${hostRef.slice("origin/".length)}` : `refs/src/heads/${hostRef}`;
@@ -299,8 +308,6 @@ export class ContainerSandbox implements Sandbox {
 
 	/** A worktree in the repo volume, from the host's refs as /src has them now. `base` is a host ref. */
 	async createWorktree(_mainRoot: string, label: string, id: string, base?: string): Promise<Tree> {
-		// The clone's own HEAD is the one it had when cloned, so a container worktree always names its start.
-		if (base === undefined) throw new Error("a worktree in the container needs a base branch or commit");
 		const start = sandboxStartPoint(base);
 		const name = `${slugify(label)}-${id}`;
 		const branch = checkBranch(`pstack/${name}`);
@@ -308,13 +315,17 @@ export class ContainerSandbox implements Sandbox {
 		treeName(dir);
 		await this.ensureStarted();
 		await this.ensureCloned();
-		await this.mustGit(["-C", REPO, "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*"], "/work");
+		// /src's HEAD too: the clone's own HEAD is the one it had when cloned.
+		await this.mustGit(["-C", REPO, "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*", "+HEAD:refs/src/HEAD"], "/work");
 		await this.mustGit(["-C", REPO, "worktree", "add", "-b", branch, dir, start], "/work");
 		return { branch, dir };
 	}
 
-	/** Removes the worktree and its branch from the clone; the branch is deleted even when the worktree was not removed. Never throws. */
-	async removeWorktree(_mainRoot: string, tree: Tree): Promise<string | undefined> {
+	/**
+	 * Removes the worktree and its branch from the clone, and the branch exportBranch fetched into the host repo if it is
+	 * there. Each branch is deleted even when the worktree was not removed. Never throws.
+	 */
+	async removeWorktree(mainRoot: string, tree: Tree): Promise<string | undefined> {
 		try {
 			treeName(tree.dir);
 			checkBranch(tree.branch);
@@ -326,6 +337,12 @@ export class ContainerSandbox implements Sandbox {
 		if (removed.error) lines.push(`Could not remove worktree ${tree.dir}: ${outputOf(removed)}`);
 		const deleted = await this.git(["-C", REPO, "branch", "-D", tree.branch], "/work");
 		if (deleted.error) lines.push(`Could not delete local branch ${tree.branch}: ${outputOf(deleted)}`);
+		// A local host git op: the branch is there only once a story was exported.
+		const onHost = await this.hostExec("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${tree.branch}`], mainRoot);
+		if (!onHost.error) {
+			const hostDeleted = await this.hostExec("git", ["branch", "-D", tree.branch], mainRoot);
+			if (hostDeleted.error) lines.push(`Could not delete branch ${tree.branch} in the host repo: ${outputOf(hostDeleted)}`);
+		}
 		return lines.length > 0 ? lines.join("\n") : undefined;
 	}
 
@@ -448,12 +465,15 @@ export class ContainerSandbox implements Sandbox {
 		killLocal(pid, exited);
 	}
 
-	/** Makes the epic's folders in the volume, then copies the host's epic folder over it, so the host's copy wins. Links are copied as links. */
+	/**
+	 * Makes the epic's folders in the volume, then copies the host's epic folder over it where the host's file is newer: a
+	 * user's later edit wins, and a file an agent is still writing stays. Links are copied as links.
+	 */
 	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
 		const work = `/work/epics/${checkSlug(slug)}`;
 		await this.ensureStarted();
 		await this.mustRun(["mkdir", "-p", `${work}/plans`, `${work}/proof`]);
-		await this.mustRun(["cp", "-RP", `/src/.pi/pstack/epics/${slug}/.`, `${work}/`]);
+		await this.mustRun(["cp", "-RPu", `/src/.pi/pstack/epics/${slug}/.`, `${work}/`]);
 	}
 
 	/**
@@ -463,7 +483,7 @@ export class ContainerSandbox implements Sandbox {
 	async syncEpic(mainRoot: string, slug: string): Promise<string[]> {
 		checkSlug(slug);
 		await this.ensureStarted();
-		const out = await this.mustRun(["node", EXPORT_FILES, `/work/epics/${slug}`, ...EPIC_EXPORTS]);
+		const out = await this.mustRun(["node", EXPORT_FILES, "--max-total", String(EPIC_EXPORT_TOTAL), `/work/epics/${slug}`, ...EPIC_EXPORTS]);
 		let listing: { files?: unknown; skipped?: unknown };
 		try {
 			listing = JSON.parse(out);

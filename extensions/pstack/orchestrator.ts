@@ -470,7 +470,7 @@ export class Orchestrator {
 			if (worktree.start) state.stories[story].startSha = worktree.start;
 		}
 		const spawned = story === undefined ? undefined : state.stories[story];
-		const testCommand = spawned ? resolveTestCommand(config, spawned, spawned.worktree) : undefined;
+		const testCommand = spawned ? resolveTestCommand(config, spawned, spawned.worktree, root) : undefined;
 		const step = findStep(state.steps, stage) as WorkflowStep;
 		const toPath = briefPaths(sandbox, root, state.slug, this.pkgDir);
 		const facts = extensionFacts({
@@ -626,7 +626,7 @@ export class Orchestrator {
 			case "start":
 				return this.startEpic(root, params, new Set(roles.keys()));
 			case "status":
-				return this.epic ? epicStatus(this.epic, this.config, epicDir(root, this.epic.slug), this.auto(), this.next()) : "No active epic.";
+				return this.epic ? epicStatus(this.epic, this.config, epicDir(root, this.epic.slug), this.auto(), this.next(), root) : "No active epic.";
 			case "flag_risky": {
 				if (!this.epic) return "No active epic.";
 				if (params.story === undefined || params.risky === undefined) return "flag_risky needs story and risky.";

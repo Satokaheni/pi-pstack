@@ -240,3 +240,14 @@ test("export-files holds the total cap on bytes read, and a missing root still a
 	]);
 	assert.deepEqual(exportFiles(join(root, "gone"), "spec.md"), { files: [], skipped: [{ path: "spec.md", why: "root missing" }] });
 });
+
+test("export-files --max-total lowers the total cap and skips what does not fit", () => {
+	const root = mkdtempSync(join(tmpdir(), "pstack-export-max-"));
+	for (const name of ["a", "b", "c"]) write(join(root, name), "x".repeat(100));
+	const result = exportFiles("--max-total", "250", root, ".");
+	assert.deepEqual(result.files.map((f) => f.path), ["a", "b"]);
+	assert.deepEqual(result.skipped, [{ path: "c", why: "over 250 bytes in total" }]);
+	// A lower total than the per-file cap caps each file too.
+	assert.deepEqual(exportFiles("--max-total", "50", root, "a").skipped, [{ path: "a", why: "over 50 bytes" }]);
+	assert.throws(() => execFileSync(process.execPath, [join(REPO, "sandbox", "export-files.mjs"), "--max-total", "lots", root, "a"], { stdio: "pipe" }), /--max-total needs a whole number/);
+});

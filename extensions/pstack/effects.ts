@@ -133,7 +133,7 @@ export class Effects {
 		let state = this.host.epic() as EpicState;
 		const s = storyOf(state, id);
 		if (!s) return [];
-		const command = resolveTestCommand(this.host.config(), s, s.worktree);
+		const command = resolveTestCommand(this.host.config(), s, s.worktree, this.host.mainRoot());
 		if (command && !storyTestCommand(s, this.host.config())) {
 			// A detected command is kept, so a failing run counts a round instead of reading as "no test command".
 			state = structuredClone(state);

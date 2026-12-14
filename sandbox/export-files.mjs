@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// export-files.mjs <root> <relpath...>: prints { files: { path, base64 }[], skipped: { path, why }[] } as JSON.
+// export-files.mjs [--max-total <bytes>] <root> <relpath...>: prints { files: { path, base64 }[], skipped: { path, why }[] } as JSON.
+// --max-total lowers the total cap, so the caller's output limit holds the listing; files past it are skipped, as over any cap.
 // Model-written trees reach the host only through this, so it exports regular files and never follows a link.
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { isAbsolute, join, resolve, win32 } from "node:path";
@@ -153,10 +154,21 @@ export function exportFiles(root, wanted, caps = CAPS) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-	const [root, ...wanted] = process.argv.slice(2);
+	let args = process.argv.slice(2);
+	let caps = CAPS;
+	if (args[0] === "--max-total") {
+		const total = Number(args[1]);
+		if (!Number.isSafeInteger(total) || total < 0) {
+			process.stderr.write("export-files.mjs: --max-total needs a whole number of bytes\n");
+			process.exit(2);
+		}
+		caps = { file: Math.min(CAPS.file, total), total: Math.min(CAPS.total, total) };
+		args = args.slice(2);
+	}
+	const [root, ...wanted] = args;
 	if (!root) {
-		process.stderr.write("usage: export-files.mjs <root> <relpath...>\n");
+		process.stderr.write("usage: export-files.mjs [--max-total <bytes>] <root> <relpath...>\n");
 		process.exit(2);
 	}
-	process.stdout.write(JSON.stringify(exportFiles(root, wanted)));
+	process.stdout.write(JSON.stringify(exportFiles(root, wanted, caps)));
 }

@@ -261,6 +261,11 @@ test("test command: configured, then reported, then detected", () => {
 	assert.equal(resolveTestCommand(DEFAULT_WORKFLOW, story({ testCommand: "pytest" }), npm), "pytest");
 	assert.equal(resolveTestCommand(DEFAULT_WORKFLOW, story({}), npm), "npm test");
 	assert.equal(resolveTestCommand(DEFAULT_WORKFLOW, story({}), undefined), undefined);
+	// A container tree is not on the host: the main checkout's files say what it runs.
+	assert.equal(detectTestCommand("/work/trees/s1-x-a1", npm), "npm test");
+	assert.equal(resolveTestCommand(DEFAULT_WORKFLOW, story({}), "/work/trees/s1-x-a1", npm), "npm test");
+	assert.equal(detectTestCommand("/work/trees/s1-x-a1"), undefined, "no main checkout named: nothing to read");
+	assert.equal(detectTestCommand(dir({ "go.mod": "" }), npm), "go test ./...", "a host tree is read where it is");
 });
 
 test("a failed review reruns its proof, appends lessons and pastes the blockers", async () => {

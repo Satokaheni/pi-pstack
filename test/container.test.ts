@@ -630,7 +630,9 @@ test("sandboxStartPoint maps origin refs, host branches and shas", () => {
 	assert.equal(sandboxStartPoint("pstack/s1-add-a-flag-a3"), "refs/src/heads/pstack/s1-add-a-flag-a3");
 	const sha = "0123456789abcdef0123456789abcdef01234567";
 	assert.equal(sandboxStartPoint(sha), sha);
-	for (const bad of ["-x", "--upload-pack=evil", "a..b", "a b", ""]) assert.throws(() => sandboxStartPoint(bad), { message: `${bad} is not a valid branch name` });
+	// No start is the main checkout's HEAD, as for a host worktree.
+	for (const head of [undefined, "", "HEAD"]) assert.equal(sandboxStartPoint(head), "refs/src/HEAD");
+	for (const bad of ["-x", "--upload-pack=evil", "a..b", "a b"]) assert.throws(() => sandboxStartPoint(bad), { message: `${bad} is not a valid branch name` });
 });
 
 test("createWorktree fetches from /src and adds the tree from the mapped start point", async () => {
@@ -639,7 +641,7 @@ test("createWorktree fetches from /src and adds the tree from the mapped start p
 	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("--git-dir") ? { code: 128, stdout: "", stderr: "not a git repository" } : { code: 0, stdout: "" }), calls));
 	const tree = await sandbox.createWorktree(config().mainRoot, "s1 Add a flag", "a3", "origin/main");
 	assert.deepEqual(tree, { branch: "pstack/s1-add-a-flag-a3", dir: "/work/trees/s1-add-a-flag-a3" });
-	const fetch = gitIn("-C", "/work/repo.git", "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*");
+	const fetch = gitIn("-C", "/work/repo.git", "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*", "+HEAD:refs/src/HEAD");
 	assert.deepEqual(calls.map(inContainer), [
 		gitIn("-C", "/work/repo.git", "rev-parse", "--git-dir"),
 		gitIn("clone", "--bare", "/src", "/work/repo.git"),
@@ -651,6 +653,11 @@ test("createWorktree fetches from /src and adds the tree from the mapped start p
 	calls.length = 0;
 	await sandbox.createWorktree(config().mainRoot, "s2 Stacked", "a4", "pstack/s1-add-a-flag-a3");
 	assert.deepEqual(calls.map(inContainer), [fetch, gitIn("-C", "/work/repo.git", "worktree", "add", "-b", "pstack/s2-stacked-a4", "/work/trees/s2-stacked-a4", "refs/src/heads/pstack/s1-add-a-flag-a3")]);
+
+	// No base: the main checkout's HEAD.
+	calls.length = 0;
+	await sandbox.createWorktree(config().mainRoot, "helper", "a5");
+	assert.deepEqual(inContainer(calls[1]), gitIn("-C", "/work/repo.git", "worktree", "add", "-b", "pstack/helper-a5", "/work/trees/helper-a5", "refs/src/HEAD"));
 });
 
 test("a clone the volume kept from an earlier session is reused, and concurrent first trees clone once", async () => {
@@ -668,13 +675,12 @@ test("a clone the volume kept from an earlier session is reused, and concurrent 
 test("createWorktree fails with git's output, and refuses a start it cannot map", async () => {
 	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("worktree") ? { code: 128, stdout: "", stderr: "fatal: a branch named 'pstack/s1-x-a1' already exists\n" } : { code: 0, stdout: "" }), []));
 	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a1", "main"), /already exists/);
-	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a1"), { message: "a worktree in the container needs a base branch or commit" });
 	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a/../b", "main"), /is not a valid branch name/);
 });
 
 test("removeWorktree removes the tree and its branch in the clone, and reports a failure instead of throwing", async () => {
 	const calls: Call[] = [];
-	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("branch") ? { code: 1, stdout: "", stderr: "error: branch not found\n" } : { code: 0, stdout: "" }), calls));
+	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("branch") ? { code: 1, stdout: "", stderr: "error: branch not found\n" } : { code: 0, stdout: "" }), calls), Date.now, home, noHostBranch([]));
 	const tree = { branch: "pstack/s1-x-a1", dir: "/work/trees/s1-x-a1" };
 	assert.equal(await sandbox.removeWorktree(config().mainRoot, tree), "Could not delete local branch pstack/s1-x-a1: error: branch not found");
 	assert.deepEqual(calls.map(inContainer), [
@@ -687,6 +693,37 @@ test("removeWorktree removes the tree and its branch in the clone, and reports a
 	assert.equal(calls.length, 0);
 	const down = new ContainerSandbox(config(), fakeRun(() => ({ code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), []));
 	assert.match((await down.removeWorktree(config().mainRoot, tree)) ?? "", /Could not remove worktree .*Cannot connect/);
+});
+
+// The host's git, with no exported branch: rev-parse --verify fails. Records each call.
+function noHostBranch(host: string[]) {
+	return async (_file: string, args: string[], cwd: string): Promise<ToolOutput> => {
+		host.push(`${args.join(" ")} in ${cwd}`);
+		return args[0] === "rev-parse" ? { stdout: "", stderr: "", error: new Error("exit 1") } : { stdout: "", stderr: "" };
+	};
+}
+
+test("removeWorktree deletes the exported branch in the host repo only when it is there, and reports a failure", async () => {
+	const tree = { branch: "pstack/s1-x-a1", dir: "/work/trees/s1-x-a1" };
+	const root = config().mainRoot;
+	const verify = `rev-parse --verify --quiet refs/heads/pstack/s1-x-a1 in ${root}`;
+	const missing: string[] = [];
+	const without = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: "" }), []), Date.now, home, noHostBranch(missing));
+	assert.equal(await without.removeWorktree(root, tree), undefined);
+	assert.deepEqual(missing, [verify]);
+
+	const present: string[] = [];
+	let fail = false;
+	const hostGit = async (_file: string, args: string[], cwd: string): Promise<ToolOutput> => {
+		present.push(`${args.join(" ")} in ${cwd}`);
+		if (args[0] === "branch" && fail) return { stdout: "", stderr: "error: cannot delete branch checked out\n", error: new Error("exit 1") };
+		return { stdout: args[0] === "rev-parse" ? "abc\n" : "", stderr: "" };
+	};
+	const withBranch = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: "" }), []), Date.now, home, hostGit);
+	assert.equal(await withBranch.removeWorktree(root, tree), undefined);
+	assert.deepEqual(present, [verify, `branch -D pstack/s1-x-a1 in ${root}`]);
+	fail = true;
+	assert.equal(await withBranch.removeWorktree(root, tree), "Could not delete branch pstack/s1-x-a1 in the host repo: error: cannot delete branch checked out");
 });
 
 // A host repo for the bundle tests: an outbox folder and a fake host git that records each fetch and the bundle's bytes.
@@ -768,13 +805,13 @@ test("exportBranch refuses a branch or start that could read as an option or lea
 	assert.equal(calls.length, 0);
 });
 
-test("seedEpic makes the epic's folders in the volume and copies the host's over them, links as links", async () => {
+test("seedEpic makes the epic's folders in the volume and copies the host's newer files over them, links as links", async () => {
 	const calls: Call[] = [];
 	const sandbox = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: "" }), calls));
 	await sandbox.seedEpic(config().mainRoot, "2026-12-14-shop");
 	assert.deepEqual(calls.map(inContainer), [
 		["mkdir", "-p", "/work/epics/2026-12-14-shop/plans", "/work/epics/2026-12-14-shop/proof"],
-		["cp", "-RP", "/src/.pi/pstack/epics/2026-12-14-shop/.", "/work/epics/2026-12-14-shop/"],
+		["cp", "-RPu", "/src/.pi/pstack/epics/2026-12-14-shop/.", "/work/epics/2026-12-14-shop/"],
 	]);
 	await assert.rejects(sandbox.seedEpic(config().mainRoot, "../x"), { message: "../x is not a valid epic slug" });
 	const failing = new ContainerSandbox(config(), running((call) => (inContainer(call)[0] === "cp" ? { code: 1, stdout: "", stderr: "cp: cannot overwrite directory\n" } : { code: 0, stdout: "" }), []));
@@ -817,7 +854,7 @@ test("syncEpic writes regular files only and refuses an escaping path", async ()
 		const lines = await sandbox.syncEpic(c.mainRoot, slug);
 
 		assert.deepEqual(calls.map((call) => call.args.slice(0, 3)), [["exec", "-w", "/work"]]);
-		assert.deepEqual(inContainer(calls[0]), ["node", "/opt/pstack/sandbox/export-files.mjs", `/work/epics/${slug}`, "spec.md", "plans", "proof", "curator"]);
+		assert.deepEqual(inContainer(calls[0]), ["node", "/opt/pstack/sandbox/export-files.mjs", "--max-total", String(9 * 1024 * 1024), `/work/epics/${slug}`, "spec.md", "plans", "proof", "curator"]);
 		assert.equal(readFileSync(join(epic, "spec.md"), "utf8"), "# Spec");
 		assert.equal(readFileSync(join(epic, "plans", "s1.md"), "utf8"), "the plan");
 		assert.equal(readFileSync(join(epic, "proof", "s1", "run.log"), "utf8"), "ok");
@@ -846,4 +883,34 @@ test("syncEpic fails with a reason when the export does not run or prints no lis
 	const failed = new ContainerSandbox(config(), running(() => ({ code: 2, stdout: "", stderr: "usage" }), []));
 	await assert.rejects(failed.syncEpic(config().mainRoot, "2026-12-14-shop"), /failed in the container \(exit 2\): usage/);
 	await assert.rejects(failed.syncEpic(config().mainRoot, "Shop"), { message: "Shop is not a valid epic slug" });
+});
+
+test("a sync with more than the engine's output can carry writes the files that fit and reports the rest", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pstack-sync-big-"));
+	try {
+		const c = config({ mainRoot: join(dir, "repo") });
+		const slug = "2026-12-14-shop";
+		// The volume's epic folder: three 4 MiB proof files, 12 MiB in all, over the 9 MiB a sync may carry.
+		const volume = join(dir, "volume");
+		mkdirSync(join(volume, "proof", "s1"), { recursive: true });
+		for (const name of ["a.png", "b.png", "c.png"]) writeFileSync(join(volume, "proof", "s1", name), Buffer.alloc(4 * 1024 * 1024, name));
+		writeFileSync(join(volume, "spec.md"), "# Spec");
+		// The real export-files.mjs, run with the engine's real output cap, on the volume folder standing in for /work/epics/<slug>.
+		const run: ExecLike = async (file, args, timeoutMs) => {
+			if (args[1] === "inspect") return { code: 0, stdout: "true\n" };
+			const command = args.slice(args.indexOf(NAME) + 1);
+			assert.equal(command[0], "node");
+			const script = join(import.meta.dirname, "..", "sandbox", "export-files.mjs");
+			return defaultExec(process.execPath, [script, ...command.slice(2).map((a) => (a === `/work/epics/${slug}` ? volume : a))], timeoutMs);
+		};
+		const lines = await new ContainerSandbox(c, run).syncEpic(c.mainRoot, slug);
+		const epic = epicDir(c.mainRoot, slug);
+		assert.equal(readFileSync(join(epic, "spec.md"), "utf8"), "# Spec");
+		assert.equal(readFileSync(join(epic, "proof", "s1", "a.png")).length, 4 * 1024 * 1024);
+		assert.equal(readFileSync(join(epic, "proof", "s1", "b.png")).length, 4 * 1024 * 1024);
+		assert.ok(!existsSync(join(epic, "proof", "s1", "c.png")));
+		assert.deepEqual(lines, ["Not copied from the epic folder: proof/s1/c.png (over 9 MiB in total)."]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
