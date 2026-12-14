@@ -1,0 +1,176 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { type Owner, withLock, writeJsonAtomic } from "./owners.ts";
+
+export type RecordState = "running" | "finished" | "cut-off" | "dismissed";
+export type RunKind = "role" | "duck" | "own";
+
+/** One subagent run, written only by the host to `<mainRoot>/.pi/pstack/runs.json`. */
+export interface RunRecord {
+	id: string;
+	kind: RunKind;
+	label: string;
+	agent: string;
+	model?: string;
+	thinking?: string;
+	readonly: boolean;
+	readonlyHelper: boolean;
+	background: boolean;
+	cwd: string;
+	worktree?: string;
+	branch?: string;
+	/** The epic's slug, for a role started by an epic. */
+	epic?: string;
+	story?: string;
+	stage?: string;
+	/** The main conversation's Pi session id, for an `own` run. */
+	origin?: string;
+	sessionFile: string;
+	owner: Owner;
+	state: RecordState;
+	startedAt: number;
+	endedAt?: number;
+	lastActivity: number;
+	lastTool?: string;
+}
+
+export const SESSIONS_DIR = ".pi/pstack/sessions";
+export const SANDBOX_SESSIONS_DIR = "/work/.pstack/sessions";
+
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const STATES: ReadonlySet<string> = new Set<RecordState>(["running", "finished", "cut-off", "dismissed"]);
+const KINDS: ReadonlySet<string> = new Set<RunKind>(["role", "duck", "own"]);
+const STRINGS = ["id", "label", "agent", "cwd", "sessionFile"] as const;
+const OPTIONAL_STRINGS = ["model", "thinking", "worktree", "branch", "epic", "story", "stage", "origin", "lastTool"] as const;
+const BOOLEANS = ["readonly", "readonlyHelper", "background"] as const;
+const NUMBERS = ["startedAt", "lastActivity"] as const;
+
+const runsFile = (mainRoot: string): string => path.join(mainRoot, ".pi", "pstack", "runs.json");
+
+export function hostSessionFile(mainRoot: string, id: string): string {
+	return path.join(mainRoot, SESSIONS_DIR, `${id}.jsonl`);
+}
+
+/** True when `file` is a bare file name directly inside `dir` (no subfolder, no `..`). */
+function directlyInside(dir: string, file: string): boolean {
+	const fold = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+	const rel = path.relative(fold(path.resolve(dir)), fold(path.resolve(file)));
+	return rel !== "" && rel !== ".." && !rel.includes(path.sep) && !rel.includes("/");
+}
+
+function sessionFileAllowed(mainRoot: string, file: string): boolean {
+	if (path.posix.dirname(path.posix.normalize(file)) === SANDBOX_SESSIONS_DIR) return true;
+	return directlyInside(path.join(mainRoot, SESSIONS_DIR), file);
+}
+
+function isRecord(e: Record<string, unknown>, mainRoot: string, knownAgents: Set<string>): boolean {
+	const owner = e.owner as Record<string, unknown> | null | undefined;
+	return (
+		STRINGS.every((k) => typeof e[k] === "string") &&
+		OPTIONAL_STRINGS.every((k) => e[k] === undefined || typeof e[k] === "string") &&
+		BOOLEANS.every((k) => typeof e[k] === "boolean") &&
+		NUMBERS.every((k) => typeof e[k] === "number") &&
+		(e.endedAt === undefined || typeof e.endedAt === "number") &&
+		typeof owner === "object" &&
+		owner !== null &&
+		typeof owner.instance === "string" &&
+		typeof owner.pid === "number" &&
+		STATES.has(e.state as string) &&
+		KINDS.has(e.kind as string) &&
+		knownAgents.has(e.agent as string) &&
+		sessionFileAllowed(mainRoot, e.sessionFile as string)
+	);
+}
+
+/**
+ * Reads runs.json as untrusted data: an agent in the user's checkout could have edited it.
+ * An entry with a wrong field, an unknown agent, state or kind, or a session file outside the
+ * sessions folders is left out and named in `dropped` (its id, or `#<index>` when it has none).
+ * A file that is not a JSON array gives no runs and `dropped: ["runs.json"]`. Never writes.
+ */
+export function loadRuns(mainRoot: string, knownAgents: Set<string>): { runs: RunRecord[]; dropped: string[] } {
+	let text: string;
+	try {
+		text = readFileSync(runsFile(mainRoot), "utf8");
+	} catch {
+		return { runs: [], dropped: [] };
+	}
+	let entries: unknown;
+	try {
+		entries = JSON.parse(text);
+	} catch {
+		return { runs: [], dropped: ["runs.json"] };
+	}
+	if (!Array.isArray(entries)) return { runs: [], dropped: ["runs.json"] };
+	const runs: RunRecord[] = [];
+	const dropped: string[] = [];
+	entries.forEach((e: unknown, i) => {
+		const entry = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : undefined;
+		if (entry && isRecord(entry, mainRoot, knownAgents)) runs.push(entry as unknown as RunRecord);
+		else dropped.push(typeof entry?.id === "string" ? entry.id : `#${i}`);
+	});
+	return { runs, dropped };
+}
+
+/** Loads the runs, applies `change` and writes the result, all under the runs lock. Returns what was written. */
+export function updateRuns(
+	mainRoot: string,
+	knownAgents: Set<string>,
+	change: (runs: RunRecord[]) => RunRecord[],
+): RunRecord[] {
+	return withLock(mainRoot, () => {
+		const next = change(loadRuns(mainRoot, knownAgents).runs);
+		writeJsonAtomic(runsFile(mainRoot), next);
+		return next;
+	});
+}
+
+/** Runs nobody is driving: marked `cut-off`, or still `running` under an owner that is gone. */
+export function cutOff(runs: RunRecord[], alive: (o: Owner) => boolean): RunRecord[] {
+	return runs.filter((r) => r.state === "cut-off" || (r.state === "running" && !alive(r.owner)));
+}
+
+/**
+ * Makes `me` the owner of a cut-off run, under the runs lock so two windows cannot both take it.
+ * Returns the claimed record, or undefined when the run is missing or not cut off (nothing is written then).
+ */
+export function claimRun(
+	mainRoot: string,
+	knownAgents: Set<string>,
+	id: string,
+	me: Owner,
+	alive: (o: Owner) => boolean,
+): RunRecord | undefined {
+	return withLock(mainRoot, () => {
+		const { runs } = loadRuns(mainRoot, knownAgents);
+		const target = runs.find((r) => r.id === id);
+		if (!target || cutOff([target], alive).length === 0) return undefined;
+		const claimed: RunRecord = { ...target, state: "running", owner: me };
+		writeJsonAtomic(
+			runsFile(mainRoot),
+			runs.map((r) => (r === target ? claimed : r)),
+		);
+		return claimed;
+	});
+}
+
+/**
+ * Splits runs into those to keep and those to remove. An epic's role is removed once its epic is done;
+ * any other run once it is `finished` or `dismissed` and ended more than 7 days before `now`.
+ * Deletes nothing: the caller removes the records and their session files.
+ */
+export function prune(
+	runs: RunRecord[],
+	now: number,
+	epicDone: (slug: string) => boolean,
+): { keep: RunRecord[]; remove: RunRecord[] } {
+	const expired = (r: RunRecord): boolean => {
+		if (r.kind === "role" && r.epic !== undefined) return epicDone(r.epic);
+		const ended = r.state === "finished" || r.state === "dismissed";
+		return ended && r.endedAt !== undefined && r.endedAt < now - RETENTION_MS;
+	};
+	const keep: RunRecord[] = [];
+	const remove: RunRecord[] = [];
+	for (const r of runs) (expired(r) ? remove : keep).push(r);
+	return { keep, remove };
+}
