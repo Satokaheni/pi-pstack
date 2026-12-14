@@ -225,17 +225,19 @@ export class Orchestrator {
 
 	// ---- session ----
 
-	/** Loads settings for a session and applies orchestrator mode to its tools. */
-	private bindSession(ctx: ExtensionContext): string | undefined {
+	/** Loads settings for a session and applies orchestrator mode to its tools. `loaded` is false when the settings did not load. */
+	private bindSession(ctx: ExtensionContext): { root: string | undefined; loaded: boolean } {
 		this.ui = ctx.hasUI ? ctx.ui : undefined;
 		const root = this.root(ctx.cwd);
+		let loaded = true;
 		try {
 			if (root) this.settings();
 		} catch (error) {
+			loaded = false;
 			this.ui?.notify(`pstack: ${errorText(error)}`, "warning");
 		}
 		if (this.mode) this.setMode(true);
-		return root;
+		return { root, loaded };
 	}
 
 	/** A session in a runtime that adopted this core (after /new, /resume, /fork or /reload): the runs, epic and effects carry on. */
@@ -250,14 +252,23 @@ export class Orchestrator {
 
 	/** The first session of the process: loads the active epic and redoes the test runs and PRs due when Pi stopped. */
 	async sessionStart(ctx: ExtensionContext): Promise<void> {
-		const root = this.bindSession(ctx);
+		// The active epic is read before the settings: it runs its stored steps, so workflow.json loads for it as for a spawn.
+		const found = this.root(ctx.cwd);
+		const { epic, skipped } = found ? loadActiveEpic(found) : { epic: undefined, skipped: [] };
+		if (found) this.epic = epic;
+		const { root, loaded } = this.bindSession(ctx);
 		if (!root) return;
-		const { epic, skipped } = loadActiveEpic(root);
 		if (skipped.length > 0) {
 			this.ui?.notify(`pstack could not read these epics and skipped them: ${skipped.join(", ")}. Fix or remove their state.json in ${join(root, ".pi", "pstack", "epics")}.`, "warning");
 		}
 		if (!epic) {
-			this.epic = undefined;
+			this.changed();
+			return;
+		}
+		if (!loaded) {
+			// Paused until workflow.json loads (bindSession said so): the runs Pi lost are cleared, and nothing that needs the settings runs.
+			this.epic = recoverAfterRestart(epic);
+			saveEpic(root, this.epic);
 			this.changed();
 			return;
 		}

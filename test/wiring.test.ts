@@ -663,6 +663,55 @@ test("a workflow.json that breaks a step rule mid-epic does not stop the active 
 	assert.match(refused, /Refused/);
 });
 
+/** Writes the repository's workflow.json: these settings, and a story list with no pr step, which breaks a step rule. */
+function writeStepRuleBreak(settings: Record<string, unknown>): void {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	const story = DEFAULT_STEPS.story.filter((s) => s.kind !== "pr");
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), JSON.stringify({ version: 2, ...settings, story }));
+}
+
+test("a restart with a workflow.json that breaks a step rule recovers the active epic with the file's test command", async () => {
+	const state = saveSmall({ stage: "code", testsPending: true, worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a7"] });
+	writeStepRuleBreak({ testCommand: "make check" });
+	const { start, calls, nextMessage } = setup();
+	const message = nextMessage();
+	await start();
+	await message;
+	assert.deepEqual(calls.commands, [{ command: "make check", cwd: dirs.wt, timeoutMs: 600_000 }]);
+	assert.ok(!calls.notes.some((n) => /pr step|paused/.test(n)), JSON.stringify(calls.notes));
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "code-review");
+	assert.equal(saved.testsPending, undefined);
+});
+
+test("a restart with a workflow.json that breaks a step rule takes the file's auto mode", async () => {
+	const state = saveSmall({ stage: "tests", worktree: dirs.wt, branch: "pstack/s1", started: true }, { phase: "awaiting-approval", approved: false });
+	writeStepRuleBreak({ autoMode: true });
+	const { start, nextMessage } = setup();
+	const message = nextMessage();
+	await start();
+	assert.match(await message, /Auto mode approved the plan/);
+	const saved = readState(state.slug);
+	assert.equal(saved.approved, true);
+	assert.equal(saved.phase, "running");
+});
+
+test("a restart with a workflow.json that does not parse pauses the active epic and runs nothing", async () => {
+	const state = saveSmall({ stage: "code", testsPending: true, testCommand: "npm test", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a7"] });
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), "{ not json");
+	const { start, calls, messages } = setup();
+	await start();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(calls.commands, []);
+	assert.deepEqual(messages, []);
+	assert.ok(calls.notes.some((n) => /invalid JSON/.test(n) && /The active epic is paused until workflow\.json loads/.test(n)), JSON.stringify(calls.notes));
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.testsPending, true);
+	assert.equal(saved.stage, "code");
+	assert.deepEqual(saved.running, []);
+});
+
 test("a workflow.json that does not parse mid-epic pauses the active epic", async () => {
 	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
 	const { start, tool, emit, ctx, manager } = setup();
