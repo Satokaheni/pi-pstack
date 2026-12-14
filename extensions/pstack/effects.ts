@@ -42,6 +42,8 @@ const TEST_TIMEOUT = 600_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+const toolFailure = (out: ToolOutput): string | undefined => `${out.stderr}${out.stdout}`.trim() || out.error?.message;
+
 /** Role settings the user chooses: a curator edit that changes one waits for the user's own Apply. */
 const ROLE_SETTINGS = ["model", "thinking", "readonly", "kind", "skills"] as const;
 const shown = (value: unknown): string => (Array.isArray(value) ? `[${value.join(", ")}]` : String(value ?? "unset"));
@@ -169,8 +171,11 @@ export class Effects {
 		} else {
 			const run = await this.deps.runCommand(command, s.worktree, TEST_TIMEOUT);
 			const passed = run.code === 0 && !run.timedOut;
-			lead = `Story ${id}: \`${command}\` ${passed ? "passed" : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : `failed (exit ${run.code})`}.`;
-			step = record(passed, run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : run.output);
+			// A check must not write files: they would block the push, or go out in the PR.
+			const left = passed ? await this.dirtyProblem(s.worktree) : undefined;
+			lead = `Story ${id}: \`${command}\` ${left ? "exited 0 but left files behind" : passed ? "passed" : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : `failed (exit ${run.code})`}.`;
+			const output = left ? `the check left files behind (${left}); a check must not write tracked or untracked files` : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : run.output;
+			step = record(passed && !left, output);
 		}
 		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
 	}
@@ -188,20 +193,24 @@ export class Effects {
 	 */
 	async worktreeProblem(s: StoryState): Promise<string | undefined> {
 		if (!s.worktree) return undefined;
-		const fail = (out: ToolOutput) => `${out.stderr}${out.stdout}`.trim() || out.error?.message;
-		const status = await this.deps.exec("git", ["status", "--porcelain"], s.worktree);
-		if (status.error) return `git status failed in ${s.worktree}: ${fail(status)}`;
-		const files = status.stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
-		if (files.length > 0) {
-			const more = files.length > 20 ? ` and ${files.length - 20} more` : "";
-			return `uncommitted changes in ${files.slice(0, 20).join(", ")}${more}`;
-		}
+		const dirty = await this.dirtyProblem(s.worktree);
+		if (dirty) return dirty;
 		const from = s.startSha ?? s.base;
 		if (!from) return undefined;
 		const ahead = await this.deps.exec("git", ["rev-list", "--count", `${from}..HEAD`], s.worktree);
-		if (ahead.error) return `git rev-list failed in ${s.worktree}: ${fail(ahead)}`;
+		if (ahead.error) return `git rev-list failed in ${s.worktree}: ${toolFailure(ahead)}`;
 		if (!(Number(ahead.stdout.trim()) > 0)) return `no commits beyond ${s.startSha ? "the story's start" : s.base}`;
 		return undefined;
+	}
+
+	/** Uncommitted or untracked files in a worktree, or why git could not tell. */
+	private async dirtyProblem(worktree: string): Promise<string | undefined> {
+		const status = await this.deps.exec("git", ["status", "--porcelain"], worktree);
+		if (status.error) return `git status failed in ${worktree}: ${toolFailure(status)}`;
+		const files = status.stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
+		if (files.length === 0) return undefined;
+		const more = files.length > 20 ? ` and ${files.length - 20} more` : "";
+		return `uncommitted changes in ${files.slice(0, 20).join(", ")}${more}`;
 	}
 
 	private async openStoryPr(id: string, draft: boolean): Promise<string[]> {

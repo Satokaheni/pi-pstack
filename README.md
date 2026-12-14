@@ -222,7 +222,7 @@ Project steps run in order before the stories, except a `curate` step, which run
 | `curate` | project | An agent proposes lesson and role edits at the end. It must be the last project step. | Edits |
 | `plan` | story | An agent plans the story, including how it will be proven. | A plan |
 | `write` | story | An agent changes code and commits. Uncommitted work is refused. | Optional send-back |
-| `check` | story | pstack runs `command` in the story's worktree, with the test runs' timeout. Exit 0 passes. Otherwise the output goes to `onFail` as the failure. No agent. | Exit code and output |
+| `check` | story | pstack runs `command` in the story's worktree, with the test runs' timeout. Exit 0 passes. Otherwise the output goes to `onFail` as the failure. The command must not write tracked or untracked files: a check that leaves the worktree dirty fails, even with exit 0. No agent. | Exit code and output |
 | `proof` | story | An agent proves the change runs, using the plan's method. | A proof |
 | `pr` | story | pstack pushes the branch and opens the PR. | None |
 

@@ -216,6 +216,19 @@ test("a check that times out fails", async () => {
 	assert.equal(saved.rounds.code, 1);
 });
 
+test("a check that leaves files behind fails, even with exit 0", async () => {
+	const state = saveSmall({ stage: "lint", checkPending: true, worktree: dirs.wt, branch: "pstack/s1", started: true }, { steps: SMALL });
+	const { start, calls, nextMessage } = setup(ALL_MODELS, undefined, { deps: { exec: gitState(" M src/a.ts\n?? lint-report.txt\n", "1\n") } });
+	const message = nextMessage();
+	await start();
+	const text = await message;
+	assert.equal(calls.commands.length, 1);
+	assert.match(text, /The lint check failed .*left files behind.*src\/a\.ts, lint-report\.txt/s);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "code");
+	assert.equal(saved.rounds.code, 1);
+});
+
 test("a check command that would merge is refused, never run, and the story is stuck without a round", async () => {
 	const steps = { ...SMALL, story: SMALL.story.map((st) => (st.id === "lint" ? { ...st, command: "gh pr merge 3" } : st)) };
 	const state = saveSmall({ stage: "lint", checkPending: true, worktree: dirs.wt, branch: "pstack/s1", started: true }, { steps });
