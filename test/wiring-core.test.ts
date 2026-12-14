@@ -794,3 +794,15 @@ test("a spawn whose epic folder cannot be seeded does not start, and its new wor
 	assert.equal(manager.started.length, 0);
 	assert.deepEqual(log, [`remove ${dirs.wt} pstack/s1-a1`]);
 });
+
+test("an author run whose branch cannot be exported says so in a whole sentence, and still records the run", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test", startSha: START });
+	const manager = new FakeManager();
+	const { start, tool, nextMessage } = setup(ALL_MODELS, OK, { manager, deps: { sandbox: new RecordingSandbox([], manager, "git fetch of the exported bundle for pstack/s1 failed: fatal: bad object") } });
+	await start();
+	await tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" });
+	const message = nextMessage();
+	manager.finish("a1", {});
+	assert.match(await message, /could not export branch pstack\/s1 to the host repo: git fetch of the exported bundle for pstack\/s1 failed: fatal: bad object\. It is exported again before its push\./);
+	assert.equal(readState(state.slug).stories.s1.stage, "code-review");
+});

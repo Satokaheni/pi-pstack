@@ -149,6 +149,47 @@ test("a clean repo works, and the user's global credential helper still answers 
 	assert.match(helpers.stdout, /^global\tstore/m);
 });
 
+// The spec's "bundle fetch on the host with trustedEnv": exportBranch's host side, through the real runTool, with a bundle
+// that carries more than the story branch. Only the container step is faked, by placing the bundle in the outbox.
+test("a hostile bundle brings only its story branch into the host repo: no tags, no other branch", async () => {
+	const { ContainerSandbox } = await import("../extensions/pstack/container.ts");
+	const host = repo();
+	const refs = () => execFileSync("git", ["for-each-ref", "--format=%(refname) %(objectname)"], { cwd: host, encoding: "utf8" }).trim().split("\n").sort();
+	const before = refs();
+
+	// The agent's clone: the story branch, an extra branch, a lightweight and an annotated tag, all in one bundle.
+	const source = join(dir, "agent-clone");
+	execFileSync("git", ["clone", "-q", host, source], { stdio: "ignore" });
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: source, stdio: "ignore" });
+	git("checkout", "-q", "-b", "pstack/s1");
+	git("commit", "-q", "--allow-empty", "-m", "story work");
+	git("tag", "v9.9.9-evil");
+	git("tag", "-a", "-m", "annotated", "main");
+	git("branch", "extra");
+	const outbox = join(dir, "outbox");
+	mkdirSync(outbox);
+	const hostile = join(dir, "hostile.bundle");
+	git("bundle", "create", hostile, "--all");
+
+	const engine = async (_file: string, args: string[]) => {
+		if (args[1] === "inspect") return { code: 0, stdout: "true\n" };
+		const target = args.find((a) => a.startsWith("/outbox/"));
+		if (target) writeFileSync(join(outbox, target.slice("/outbox/".length)), readFileSync(hostile));
+		return { code: 0, stdout: "" };
+	};
+	const sandbox = new ContainerSandbox(
+		{ engine: "docker", enginePath: "docker", image: "pstack-agent:t", name: "pstack-t-1", repoHash: "t", mainRoot: host, outbox, briefs: join(dir, "briefs"), readOnly: [], keys: {}, outside: [] },
+		engine,
+		Date.now,
+		home,
+	);
+	await sandbox.exportBranch(host, { branch: "pstack/s1", dir: "/work/trees/s1" });
+
+	const story = execFileSync("git", ["rev-parse", "pstack/s1"], { cwd: source, encoding: "utf8" }).trim();
+	assert.deepEqual(refs(), [...before, `refs/heads/pstack/s1 ${story}`].sort(), "only refs/heads/pstack/s1 is new");
+	assert.deepEqual(readdirSync(outbox), [], "the bundle is removed after the fetch");
+});
+
 test("a change to the user's git, ssh or gh config after load stops every credentialed call until Pi restarts", async () => {
 	const root = repo();
 	const original = readFileSync(globalConfig, "utf8");

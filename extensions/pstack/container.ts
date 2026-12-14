@@ -36,8 +36,14 @@ const RUN_AGENT = "/opt/pstack/sandbox/run-agent.sh";
 const EXPORT_FILES = "/opt/pstack/sandbox/export-files.mjs";
 const REPO = "/work/repo.git";
 const TREES = "/work/trees";
-/** What syncEpic copies out of /work/epics/<slug>: everything else in the host epic folder (state.json) is the host's own. */
-const EPIC_EXPORTS = ["spec.md", "plans", "proof", "curator"];
+/**
+ * What syncEpic copies out of /work/epics/<slug>: the spec, the plans and the proof (spec section 4). Everything else in
+ * the host epic folder is the host's own: state.json, and curator/, which holds the edits the user is asked to review.
+ */
+const EPIC_EXPORTS = ["spec.md", "plans", "proof"];
+/** At most this many files are written per sync, and at most this many skipped ones are listed one by one. */
+const EPIC_MAX_FILES = 2000;
+const LISTED_SKIPS = 20;
 /**
  * The bytes one sync may export. The listing comes back through the engine's stdout, which keeps only MAX_EXEC_OUTPUT
  * characters: base64 makes 3 bytes 4 characters, and 4 MiB is left for the JSON, the paths and the skipped list.
@@ -116,8 +122,15 @@ function checkSlug(slug: string): string {
 	return slug;
 }
 
+function checkRef(ref: string): string {
+	if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(ref) || ref.includes("..")) throw new Error(`${ref} is not a valid branch name`);
+	return ref;
+}
+
+// The host force-fetches and deletes these branches, so only pstack's own story branches qualify.
 function checkBranch(branch: string): string {
-	if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) || branch.includes("..")) throw new Error(`${branch} is not a valid branch name`);
+	checkRef(branch);
+	if (!branch.startsWith("pstack/")) throw new Error(`${branch} is not a pstack/ branch`);
 	return branch;
 }
 
@@ -135,7 +148,7 @@ function treeName(dir: string): string {
 export function sandboxStartPoint(hostRef?: string): string {
 	if (!hostRef || hostRef === "HEAD") return "refs/src/HEAD";
 	if (/^[0-9a-f]{40}$/.test(hostRef)) return hostRef;
-	checkBranch(hostRef);
+	checkRef(hostRef);
 	return hostRef.startsWith("origin/") ? `refs/src/origin/${hostRef.slice("origin/".length)}` : `refs/src/heads/${hostRef}`;
 }
 
@@ -337,9 +350,12 @@ export class ContainerSandbox implements Sandbox {
 		if (removed.error) lines.push(`Could not remove worktree ${tree.dir}: ${outputOf(removed)}`);
 		const deleted = await this.git(["-C", REPO, "branch", "-D", tree.branch], "/work");
 		if (deleted.error) lines.push(`Could not delete local branch ${tree.branch}: ${outputOf(deleted)}`);
-		// A local host git op: the branch is there only once a story was exported.
+		// A local host git op: the branch is there only once a story was exported. rev-parse --verify --quiet says "no such
+		// branch" by exiting 1 with no output; any other failure (a refused call, say) is reported, not taken as absent.
 		const onHost = await this.hostExec("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${tree.branch}`], mainRoot);
-		if (!onHost.error) {
+		const absent = (onHost.error as { code?: unknown } | undefined)?.code === 1 && !`${onHost.stderr}${onHost.stdout}`.trim();
+		if (onHost.error && !absent) lines.push(`Could not check for branch ${tree.branch} in the host repo: ${outputOf(onHost)}`);
+		else if (!onHost.error) {
 			const hostDeleted = await this.hostExec("git", ["branch", "-D", tree.branch], mainRoot);
 			if (hostDeleted.error) lines.push(`Could not delete branch ${tree.branch} in the host repo: ${outputOf(hostDeleted)}`);
 		}
@@ -352,10 +368,11 @@ export class ContainerSandbox implements Sandbox {
 	 */
 	async exportBranch(mainRoot: string, tree: Tree, since?: string): Promise<void> {
 		const branch = checkBranch(tree.branch);
-		if (since !== undefined) checkBranch(since);
+		if (since !== undefined) checkRef(since);
 		treeName(tree.dir);
 		await this.ensureStarted();
-		const file = `${branch.replace(/\//g, "__")}.bundle`;
+		// A name of its own per call: two exports of one branch, or of a/b and a__b, never remove each other's bundle.
+		const file = `${branch.replace(/\//g, "__")}-${randomBytes(8).toString("hex")}.bundle`;
 		await this.mustGit(["-C", tree.dir, "bundle", "create", `/outbox/${file}`, `refs/heads/${branch}`, ...(since ? [`^${since}`] : [])], tree.dir);
 		const exported = path.join(this.c.outbox, file);
 		const tmp = mkdtempSync(path.join(tmpdir(), "pstack-bundle-"));
@@ -368,7 +385,12 @@ export class ContainerSandbox implements Sandbox {
 				// Missing, or changed under the checks.
 			}
 			if (!copied) throw new Error(`the exported bundle for ${branch} is not a plain file`);
-			const fetched = await this.hostExec("git", ["fetch", copy, `+refs/heads/${branch}:refs/heads/${branch}`], mainRoot);
+			// The bundle is model-made: only its one branch comes in (no tags, no submodules), and every object is checked.
+			const fetched = await this.hostExec(
+				"git",
+				["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", copy, `+refs/heads/${branch}:refs/heads/${branch}`],
+				mainRoot,
+			);
 			if (fetched.error) throw new Error(`git fetch of the exported bundle for ${branch} failed: ${outputOf(fetched)}`);
 		} finally {
 			// The host's own private temp folder, which nothing else writes: unlike the outbox, it may be removed whole.
@@ -477,8 +499,8 @@ export class ContainerSandbox implements Sandbox {
 	}
 
 	/**
-	 * Copies the agents' epic files (spec, plans, proof, curator) to the host as data. export-files.mjs sends regular files
-	 * only; the host checks each path again and never writes through a link. Returns a line per file not copied.
+	 * Copies the agents' epic files (spec, plans, proof) to the host as data. export-files.mjs sends regular files only; the
+	 * host checks each path again and never writes through a link. Returns lines for the files not copied.
 	 */
 	async syncEpic(mainRoot: string, slug: string): Promise<string[]> {
 		checkSlug(slug);
@@ -492,15 +514,20 @@ export class ContainerSandbox implements Sandbox {
 		}
 		const files = Array.isArray(listing?.files) ? listing.files : [];
 		const skipped = Array.isArray(listing?.skipped) ? listing.skipped : [];
-		const lines: string[] = [];
-		const notCopied = (rel: unknown, why: unknown) => lines.push(`Not copied from the epic folder: ${String(rel)} (${String(why)}).`);
+		const refused: string[] = [];
+		const notCopied = (rel: unknown, why: unknown) => refused.push(`Not copied from the epic folder: ${String(rel)} (${String(why)}).`);
 		// A wanted path that does not exist yet (no spec in a small epic, say) is not a refusal.
 		for (const entry of skipped) if (entry?.why !== "missing") notCopied(entry?.path, entry?.why);
 		const root = epicDir(mainRoot, slug);
+		let written = 0;
 		for (const entry of files) {
 			const rel = entry?.path;
 			if (typeof rel !== "string" || typeof entry?.base64 !== "string") {
 				notCopied(rel, "not a file entry");
+				continue;
+			}
+			if (written >= EPIC_MAX_FILES) {
+				notCopied(rel, `over ${EPIC_MAX_FILES} files`);
 				continue;
 			}
 			const why = this.epicWriteProblem(mainRoot, root, rel);
@@ -512,18 +539,22 @@ export class ContainerSandbox implements Sandbox {
 			try {
 				mkdirSync(path.dirname(dest), { recursive: true });
 				writeFileSync(dest, Buffer.from(entry.base64, "base64"));
+				written++;
 			} catch (error) {
 				notCopied(rel, `could not write it: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`);
 			}
 		}
-		return lines;
+		const more = refused.length - LISTED_SKIPS;
+		return more > 0 ? [...refused.slice(0, LISTED_SKIPS), `And ${more} more not copied from the epic folder.`] : refused;
 	}
 
 	/** Why the host must not write `rel` under the epic folder `root`, or undefined. */
 	private epicWriteProblem(mainRoot: string, root: string, rel: string): string | undefined {
 		const why = pathProblem(rel);
 		if (why) return why;
-		if (!EPIC_EXPORTS.includes(rel.split("/")[0])) return "outside spec.md, plans, proof and curator";
+		const parts = rel.split("/");
+		// spec.md itself, or a file inside plans or proof: never the folders themselves, nor something under spec.md.
+		if (rel !== "spec.md" && !((parts[0] === "plans" || parts[0] === "proof") && parts.length >= 2)) return "not spec.md or a file in plans or proof";
 		const dest = path.resolve(root, ...rel.split("/"));
 		const inside = path.relative(root, dest);
 		if (!inside || inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) return "outside the epic folder";

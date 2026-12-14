@@ -382,7 +382,7 @@ export class Effects {
 			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
 			return undefined;
 		} catch (error) {
-			return `Story ${id}: could not export branch ${s.branch} to the host repo: ${errorText(error)} It is exported again before its push.`;
+			return `Story ${id}: could not export branch ${s.branch} to the host repo: ${errorText(error).replace(/[.\s]*$/, "")}. It is exported again before its push.`;
 		}
 	}
 

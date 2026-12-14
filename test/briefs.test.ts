@@ -129,12 +129,8 @@ test("workflowBrief marks the review steps that rerun the tests", () => {
 	assert.ok(defaults.includes("thermo — review — thermonuclear-reviewer — on fail: code — sizes: small, epic"), defaults.join("\n"));
 });
 
-test("container briefs print sandbox paths", () => {
-	const base = join(tmpdir(), "pstack-briefs");
-	const mainRoot = join(base, "code", "repo");
-	const userAgents = join(base, "home", ".pi", "agent", "pstack", "agents");
-	const pkgDir = join(base, "pkg");
-	const sandbox = new ContainerSandbox({
+const containerAt = (mainRoot: string, base: string, userAgents: string) =>
+	new ContainerSandbox({
 		engine: "docker",
 		enginePath: "/usr/bin/docker",
 		image: "pstack-agent:abc",
@@ -147,6 +143,13 @@ test("container briefs print sandbox paths", () => {
 		keys: {},
 		outside: [],
 	});
+
+test("container briefs print sandbox paths", () => {
+	const base = join(tmpdir(), "pstack-briefs");
+	const mainRoot = join(base, "code", "repo");
+	const userAgents = join(base, "home", ".pi", "agent", "pstack", "agents");
+	const pkgDir = join(base, "pkg");
+	const sandbox = containerAt(mainRoot, base, userAgents);
 	const state = startEpic("Big thing", "epic", Date.UTC(2026, 11, 13), DEFAULT_STEPS);
 	state.stories = { s1: { spec: { id: "s1", title: "One", acceptance: [], dependsOn: [] }, wave: 1, stage: "impl", rounds: {}, extraRounds: {}, risky: false, running: [], interrogateResults: [], worktree: "/work/trees/s1-one-a1", branch: "pstack/s1-one-a1", base: "main" } };
 	const toPath = briefPaths(sandbox, mainRoot, state.slug, pkgDir);
@@ -181,4 +184,13 @@ test("container briefs print sandbox paths", () => {
 	const plain = briefPaths(new PlainSandbox({ runCommand: async () => ({ code: 0, output: "", timedOut: false }), exec: async () => ({ stdout: "", stderr: "" }), createWorktree: async () => ({ branch: "b", dir: "d" }) }), mainRoot, state.slug, pkgDir);
 	assert.equal(plain(join(epicDir(mainRoot, state.slug), "spec.md")), join(epicDir(mainRoot, state.slug), "spec.md"));
 	assert.equal(rolePrompt(role, pkgDir, "", plain), rolePrompt(role, pkgDir, ""));
+});
+
+test("a container worktree is printed as it is, even with a checkout at /work", () => {
+	// A POSIX host whose checkout is /work: mapping /work/trees/x through the checkout would print /src/trees/x.
+	const sandbox = containerAt("/work", join(tmpdir(), "pstack-briefs-work"), "/home/u/.pi/agent/pstack/agents");
+	const state = startEpic("Add a flag", "small", Date.UTC(2026, 11, 13), DEFAULT_STEPS);
+	state.stories = { s1: { spec: { id: "s1", title: "One", acceptance: [], dependsOn: [] }, wave: 1, stage: "code", rounds: {}, extraRounds: {}, risky: false, running: [], interrogateResults: [], worktree: "/work/trees/s1-one-a1", branch: "pstack/s1-one-a1", base: "main" } };
+	const text = extensionFacts({ state, config: DEFAULT_WORKFLOW, mainRoot: "/work", step: "code", story: "s1", testCommand: "npm test", lessonsPath: "", roleFiles: [], userAgentsDir: "", toPath: briefPaths(sandbox, "/work", state.slug, "/opt/pkg") });
+	assert.ok(text.includes("Worktree: /work/trees/s1-one-a1, on branch pstack/s1-one-a1"), text);
 });

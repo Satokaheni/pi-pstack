@@ -128,7 +128,8 @@ export function extensionFacts(input: FactsInput): string {
 			...(s.spec.acceptance.length > 0 ? s.spec.acceptance.map((c) => `- ${c}`) : ["- (none listed: use the brief)"]),
 			`Depends on: ${s.spec.dependsOn.join(", ") || "nothing"}.`,
 		);
-		if (s.worktree) lines.push(`Worktree: ${p(s.worktree)}, on branch ${s.branch}, based on ${s.base}. Work only there.`);
+		// The worktree is where the role runs already: a host path in plain mode, a sandbox path in a container.
+		if (s.worktree) lines.push(`Worktree: ${s.worktree}, on branch ${s.branch}, based on ${s.base}. Work only there.`);
 		if (state.size !== "tiny") {
 			const plan = p(join(dir, "plans", `${id}.md`));
 			lines.push(step?.kind === "plan" ? `Write the plan to ${plan}.` : `The plan: ${plan}`);
