@@ -1,11 +1,12 @@
 // What the orchestrator can spawn now, and the spawn refusals beyond checkSpawn. Pure: reads the epic and the live role runs.
-import { checkSpawn, readyStories, waitingOnMerge, type EpicState } from "./epic.ts";
-import type { StageKey, WorkflowConfig } from "./workflow.ts";
+import { checkSpawn, readyStories, stepForPhase, waitingOnMerge, type EpicState } from "./epic.ts";
+import { agentsOf, findStep, preApprovalSteps, type Step, type Steps } from "./steps.ts";
+import type { WorkflowConfig } from "./workflow.ts";
 
 /** A live role run, by run id. */
 export interface RoleRun {
 	role: string;
-	stage: StageKey;
+	stage: string;
 	story?: string;
 }
 
@@ -18,52 +19,46 @@ export interface Board {
 	roleRuns: ReadonlyMap<string, RoleRun>;
 }
 
-const EPIC_STAGE: Partial<Record<string, StageKey>> = {
-	spec: "spec",
-	"spec-review": "spec-review",
-	split: "split",
-	issues: "issues",
-	curate: "curator",
-};
-
-export function stageOfRole(config: WorkflowConfig, role: string): StageKey | undefined {
-	for (const [stage, value] of Object.entries(config.roles)) {
-		if (Array.isArray(value) ? value.includes(role) : value === role) return stage as StageKey;
-	}
-	return undefined;
+/** The ids of the steps that name `role` as an agent, project steps first. */
+export function stepsOfRole(steps: Steps, role: string): string[] {
+	return [...steps.project, ...steps.story].filter((step) => agentsOf(step).includes(role)).map((step) => step.id);
 }
 
-const roleNames = (config: WorkflowConfig, stage: StageKey): string[] => [config.roles[stage]].flat();
+const isPanel = (step: Step | undefined): step is Step => step !== undefined && agentsOf(step).length > 1;
 
 /** A small epic's plan runs before approval, so auto mode approves only once the plan review has passed. */
-export const planPending = (state: EpicState): boolean =>
-	state.size === "small" && Object.values(state.stories).some((s) => s.stage === "impl" || s.stage === "impl-review");
+export const planPending = (state: EpicState): boolean => {
+	const early = preApprovalSteps(state.steps, state.size);
+	return Object.values(state.stories).some((s) => early.includes(s.stage));
+};
 
-/** Interrogator roles that neither run nor reported on the story this round. */
-export function interrogatorsLeft(board: Board, story: string): string[] {
+/** At a panel review step: the panel's roles that neither run nor reported on the story this round. Otherwise none. */
+export function panelLeft(board: Board, story: string): string[] {
 	const s = board.state.stories[story];
+	const step = findStep(board.state.steps, s.stage);
+	if (!isPanel(step)) return [];
 	const live = [...board.roleRuns.values()].filter((r) => r.story === story).map((r) => r.role);
-	return board.config.roles.interrogate.filter((role) => !live.includes(role) && !s.interrogateResults.some((r) => r.role === role));
+	return agentsOf(step).filter((role) => !live.includes(role) && !s.interrogateResults.some((r) => r.role === role));
 }
 
-/** Spawn refusals beyond `checkSpawn`: dependencies not merged yet, and one live run per interrogator role. */
-export function spawnProblem(board: Board, stage: StageKey, story: string | undefined, role: string): string | undefined {
+/** Spawn refusals beyond `checkSpawn`: dependencies not merged yet, and one live run per panel role. */
+export function spawnProblem(board: Board, stage: string, story: string | undefined, role: string): string | undefined {
 	if (story === undefined) return undefined;
 	const s = board.state.stories[story];
 	const unmerged = s.started ? undefined : waitingOnMerge(board.state, board.mergedPrs)[story];
 	if (unmerged) return `Story ${story} depends on several stories, so it starts after the user merges their PRs: ${unmerged.join(", ")}. Nothing here merges.`;
-	if (stage !== "interrogate") return undefined;
+	if (!isPanel(findStep(board.state.steps, stage))) return undefined;
 	const live = [...board.roleRuns].find(([, r]) => r.role === role && r.story === story);
 	if (live) return `${role} is already running on story ${story} (${live[0]}). Wait for its result.`;
 	if (s.interrogateResults.some((r) => r.role === role)) {
-		return `${role} already reported on story ${story} this round. Spawn ${interrogatorsLeft(board, story).join(" and ") || "nothing: the round is decided"}.`;
+		return `${role} already reported on story ${story} this round. Spawn ${panelLeft(board, story).join(" and ") || "nothing: the round is decided"}.`;
 	}
 	return undefined;
 }
 
 function busyPorts(state: EpicState): Set<number> {
 	const ports = Object.values(state.stories)
-		.filter((s) => s.stage === "proof" && s.running.length > 0)
+		.filter((s) => findStep(state.steps, s.stage)?.kind === "proof" && s.running.length > 0)
 		.flatMap((s) => s.plan?.ports ?? []);
 	return new Set(ports);
 }
@@ -73,15 +68,16 @@ export function nextSteps(board: Board): string {
 	const { state, config, auto } = board;
 	const merged = board.mergedPrs;
 	if (state.phase === "done") return "Next: nothing. The epic is done.";
-	const epicStage = EPIC_STAGE[state.phase];
-	if (epicStage) {
-		const check = checkSpawn(state, config, epicStage, undefined, auto);
-		return check.ok ? `Next: spawn ${roleNames(config, epicStage).join(" and ")} (${epicStage}).` : `Next: ${check.reason}`;
+	const epicStep = stepForPhase(state, state.phase);
+	if (epicStep) {
+		const check = checkSpawn(state, config, epicStep.id, undefined, auto);
+		return check.ok ? `Next: spawn ${agentsOf(epicStep).join(" and ")} (${epicStep.id}).` : `Next: ${check.reason}`;
 	}
 	const items: string[] = [];
 	for (const id of readyStories(state, config, merged, busyPorts(state), auto)) {
-		const stage = state.stories[id].stage as StageKey;
-		const roles = stage === "interrogate" ? interrogatorsLeft(board, id) : roleNames(config, stage);
+		const stage = state.stories[id].stage;
+		const step = findStep(state.steps, stage) as Step;
+		const roles = isPanel(step) ? panelLeft(board, id) : agentsOf(step);
 		items.push(`story ${id}: spawn ${roles.join(" and ")} (${stage})`);
 	}
 	for (const [id, urls] of Object.entries(waitingOnMerge(state, merged))) items.push(`story ${id} waits for the user to merge ${urls.join(", ")}`);

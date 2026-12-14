@@ -1,10 +1,7 @@
 import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { Finding, ReviewResult } from "./results.ts";
-import type { StageKey } from "./workflow.ts";
 
 export type Rerun = (command: string, cwd: string) => Promise<{ code: number | null; output: string; timedOut: boolean }>;
-
-export const RERUN_STAGES: ReadonlySet<StageKey> = new Set<StageKey>(["tests-review", "code-review", "interrogate"]);
 
 export interface NormalizedReview {
 	verdict: "pass" | "fail";
@@ -13,10 +10,13 @@ export interface NormalizedReview {
 	downgraded: string[];
 }
 
-/** True when the finding is proven; otherwise false, or why its command was refused. */
-async function isProven(finding: Finding, stage: StageKey, cwd: string, rerun: Rerun): Promise<boolean | string> {
+/**
+ * True when the finding is proven; otherwise false, or why its command was refused.
+ * A review step that reruns the tests proves a blocker by rerunning its command; any other proves it by location and change.
+ */
+async function isProven(finding: Finding, rerunTests: boolean, cwd: string, rerun: Rerun): Promise<boolean | string> {
 	if (!finding.proven) return false;
-	if (RERUN_STAGES.has(stage)) {
+	if (rerunTests) {
 		const command = finding.command?.trim();
 		if (!command) return false;
 		// The command is the reviewer's text: the remote guard applies as it does to the reviewer's own bash.
@@ -33,7 +33,7 @@ async function isProven(finding: Finding, stage: StageKey, cwd: string, rerun: R
 
 export async function normalizeReview(
 	result: ReviewResult,
-	stage: StageKey,
+	rerunTests: boolean,
 	cwd: string,
 	rerun: Rerun,
 ): Promise<NormalizedReview> {
@@ -44,7 +44,7 @@ export async function normalizeReview(
 		if (finding.severity !== "blocker") {
 			notes.push(finding);
 		} else {
-			const proven = await isProven(finding, stage, cwd, rerun);
+			const proven = await isProven(finding, rerunTests, cwd, rerun);
 			if (proven === true) {
 				blockers.push(finding);
 				continue;

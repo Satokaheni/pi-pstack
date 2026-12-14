@@ -1,6 +1,6 @@
 import { Type, type Static, type TSchema } from "typebox";
 import type { ResultKind } from "./steps.ts";
-import type { ResultStage, WorkflowConfig } from "./workflow.ts";
+import type { WorkflowConfig } from "./workflow.ts";
 
 export const FindingSchema = Type.Object({
 	title: Type.String(),
@@ -100,37 +100,6 @@ export function schemaForResult(kind: ResultKind): TSchema {
 		case "issues":
 			return IssuesResultSchema;
 		case "plan":
-			return PlanResultSchema;
-		case "tests":
-			return TestsResultSchema;
-		case "code":
-			return CodeResultSchema;
-		case "proof":
-			return ProofResultSchema;
-		case "curator":
-			return CuratorResultSchema;
-		case "duck":
-			return DuckResultSchema;
-	}
-}
-
-export function schemaForStage(stage: ResultStage): TSchema {
-	switch (stage) {
-		case "spec":
-		case "deslop":
-			return DoneResultSchema;
-		case "spec-review":
-		case "impl-review":
-		case "tests-review":
-		case "code-review":
-		case "thermo":
-		case "interrogate":
-			return ReviewResultSchema;
-		case "split":
-			return StoriesResultSchema;
-		case "issues":
-			return IssuesResultSchema;
-		case "impl":
 			return PlanResultSchema;
 		case "tests":
 			return TestsResultSchema;

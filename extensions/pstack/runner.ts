@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { assertTrustedRepo, emptyGhConfigDir, trustedEnv, trustedGitArgs, withHooksDir, withoutCredentials } from "./credentials.ts";
-import type { ResultStage } from "./workflow.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
 /** A pull request's state on GitHub, as `gh pr view` last reported it. */
@@ -39,10 +38,10 @@ export interface SubagentRun {
 	output: string;
 	error?: string;
 	stderr: string;
-	/** The role, story and stage of a role run (`task` with `role`). */
+	/** The role, story and step id (or the duck's stage) of a role run (`task` with `role`). */
 	role?: string;
 	story?: string;
-	stage?: ResultStage;
+	stage?: string;
 	/** The arguments of the run's last successful `submit_result` call. */
 	result?: unknown;
 	done: Promise<SubagentRun>;
@@ -67,7 +66,7 @@ export interface SpawnOptions {
 	credentials?: boolean;
 	role?: string;
 	story?: string;
-	stage?: ResultStage;
+	stage?: string;
 }
 
 export interface AssistantUsage {

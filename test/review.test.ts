@@ -15,7 +15,7 @@ const neverRerun: Rerun = async () => {
 };
 
 test("unproven fail becomes pass", async () => {
-	const r = await normalizeReview(result(blocker({ proven: false })), "code-review", "/tmp", neverRerun);
+	const r = await normalizeReview(result(blocker({ proven: false })), true, "/tmp", neverRerun);
 	assert.equal(r.verdict, "pass");
 	assert.equal(r.blockers.length, 0);
 	assert.equal(r.notes.length, 1);
@@ -24,7 +24,7 @@ test("unproven fail becomes pass", async () => {
 
 test("rerun keeps a reproduced failure", async () => {
 	const rerun: Rerun = async () => ({ code: 1, output: "boom", timedOut: false });
-	const r = await normalizeReview(result(blocker({ command: "npm test" })), "code-review", "/tmp", rerun);
+	const r = await normalizeReview(result(blocker({ command: "npm test" })), true, "/tmp", rerun);
 	assert.equal(r.verdict, "fail");
 	assert.equal(r.blockers.length, 1);
 	assert.deepEqual(r.downgraded, []);
@@ -34,7 +34,7 @@ test("rerun keeps a finding whose output has the excerpt", async () => {
 	const rerun: Rerun = async () => ({ code: 0, output: "got WRONG value", timedOut: false });
 	const r = await normalizeReview(
 		result(blocker({ command: "x", excerpt: "WRONG value" })),
-		"interrogate",
+		true,
 		"/tmp",
 		rerun,
 	);
@@ -45,7 +45,7 @@ test("rerun drops a finding that passes", async () => {
 	const rerun: Rerun = async () => ({ code: 0, output: "all fine", timedOut: false });
 	const r = await normalizeReview(
 		result(blocker({ command: "npm test", excerpt: "FAIL" })),
-		"tests-review",
+		true,
 		"/tmp",
 		rerun,
 	);
@@ -56,22 +56,22 @@ test("rerun drops a finding that passes", async () => {
 
 test("timed-out rerun downgrades", async () => {
 	const rerun: Rerun = async () => ({ code: null, output: "", timedOut: true });
-	const r = await normalizeReview(result(blocker({ command: "sleep" })), "code-review", "/tmp", rerun);
+	const r = await normalizeReview(result(blocker({ command: "sleep" })), true, "/tmp", rerun);
 	assert.equal(r.verdict, "pass");
 	assert.deepEqual(r.downgraded, ["bad thing"]);
 });
 
 test("proven blocker without command is downgraded in a rerun stage", async () => {
-	const r = await normalizeReview(result(blocker()), "code-review", "/tmp", neverRerun);
+	const r = await normalizeReview(result(blocker()), true, "/tmp", neverRerun);
 	assert.equal(r.verdict, "pass");
 });
 
 test("thermo needs location and change", async () => {
-	const partial = await normalizeReview(result(blocker({ location: "a.ts:1" })), "thermo", "/tmp", neverRerun);
+	const partial = await normalizeReview(result(blocker({ location: "a.ts:1" })), false, "/tmp", neverRerun);
 	assert.equal(partial.verdict, "pass");
 	const full = await normalizeReview(
 		result(blocker({ location: "a.ts:1", change: "remove it" })),
-		"thermo",
+		false,
 		"/tmp",
 		neverRerun,
 	);
@@ -81,7 +81,7 @@ test("thermo needs location and change", async () => {
 test("notes pass through to notes", async () => {
 	const r = await normalizeReview(
 		result({ title: "nit", severity: "note", proven: false }),
-		"code-review",
+		true,
 		"/tmp",
 		neverRerun,
 	);
@@ -91,7 +91,7 @@ test("notes pass through to notes", async () => {
 
 test("a finding command that would merge or delete a remote branch is refused, never run, and becomes a note", async () => {
 	const finding = blocker({ title: "branch survives", command: "git push origin --delete pstack/s1-a3 ; test -n x" });
-	const r = await normalizeReview(result(finding), "interrogate", "/tmp", neverRerun);
+	const r = await normalizeReview(result(finding), true, "/tmp", neverRerun);
 	assert.equal(r.verdict, "pass");
 	assert.equal(r.notes.length, 1);
 	assert.equal(r.downgraded.length, 1);
@@ -108,7 +108,15 @@ test("a rerun proves a blocker only by failing the way the reviewer quoted, and 
 		[{}, { code: 2, output: "2 failing" }, true],
 	];
 	for (const [over, run, proven] of cases) {
-		const r = await normalizeReview(result(blocker({ command: "npm test", ...over })), "code-review", "/tmp", async () => ({ ...run, timedOut: false }));
+		const r = await normalizeReview(result(blocker({ command: "npm test", ...over })), true, "/tmp", async () => ({ ...run, timedOut: false }));
 		assert.equal(r.verdict, proven ? "fail" : "pass", JSON.stringify([over, run]));
 	}
+});
+
+test("normalizeReview without rerun proves by location", async () => {
+	const located = await normalizeReview(result(blocker({ command: "npm test", location: "a.ts:1", change: "remove it" })), false, "/tmp", neverRerun);
+	assert.equal(located.verdict, "fail");
+	const commandOnly = await normalizeReview(result(blocker({ command: "npm test" })), false, "/tmp", neverRerun);
+	assert.equal(commandOnly.verdict, "pass");
+	assert.deepEqual(commandOnly.downgraded, ["bad thing"]);
 });

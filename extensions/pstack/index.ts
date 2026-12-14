@@ -34,9 +34,10 @@ import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
-import { schemaForStage } from "./results.ts";
+import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
+import { counterFor, findStep, resultKindOf, type ResultKind, type Step, type StepKind, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, loadWorkflow, type ResultStage } from "./workflow.ts";
 
@@ -97,17 +98,29 @@ const isEffort = (value: string | undefined): value is Effort => EFFORTS.include
 
 const isStage = (value: string | undefined): value is ResultStage => value === DUCK_STAGE || (value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value));
 
-const STAGE_LOOPS: Partial<Record<string, string>> = {
-	impl: "impl",
-	"impl-review": "impl",
-	tests: "tests",
-	"tests-review": "tests",
-	code: "code",
-	"code-review": "code",
-	proof: "proof",
-	thermo: "thermo",
-	interrogate: "interrogate",
-};
+/** The result kind a role run at `stage` submits, read off the default steps. */
+function resultKindOfStage(stage: ResultStage): ResultKind {
+	const step = findStep(DEFAULT_WORKFLOW.steps, stage);
+	const kind = stage === DUCK_STAGE ? "duck" : step && resultKindOf(step);
+	if (!kind) throw new Error(`pstack: the ${stage} stage submits no result`);
+	return kind;
+}
+
+/** Kinds whose failure sends work back and charges a round counter. */
+const FAILING_KINDS: ReadonlySet<StepKind> = new Set(["review", "check", "proof"]);
+
+/**
+ * The round counter the dashboard shows at a story step: a review, check or proof shows the counter its failure charges;
+ * a write or plan step shows its own when some step's failure charges it. Steps this epic lacks show none.
+ */
+function shownCounter(steps: Steps, id: string): string | undefined {
+	const step = findStep(steps, id);
+	if (!step) return undefined;
+	if (FAILING_KINDS.has(step.kind)) return counterFor(steps, id);
+	if (step.kind !== "write" && step.kind !== "plan") return undefined;
+	const fails = (other: Step) => FAILING_KINDS.has(other.kind) || (other.kind === "write" && other.tested === true);
+	return steps.story.some((other) => fails(other) && counterFor(steps, other.id) === id) ? id : undefined;
+}
 
 const prNumber = (url: string): string => {
 	const match = /\/pull\/(\d+)/.exec(url);
@@ -133,7 +146,7 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 			const stuck = s.stage === "stuck";
 			const unmerged = waiting[id];
 			if (unmerged) return { id, title: s.spec.title, detail: `waiting on merge ${unmerged.map((u) => (u.startsWith("story ") ? u : prNumber(u))).join(", ")}`, stuck };
-			const loop = STAGE_LOOPS[stuck ? s.stuckAt?.stage ?? s.stage : s.stage];
+			const loop = shownCounter(state.steps, stuck ? s.stuckAt?.stage ?? s.stage : s.stage);
 			const stage = (stuck ? s.stuckAt?.stage : s.stage) ?? s.stage;
 			const rounds = loop === undefined ? "" : ` ${Math.min(limitOf(state, s, loop), (s.rounds[loop] ?? 0) + (stuck ? 0 : 1))}/${limitOf(state, s, loop)}`;
 			const label = stuck ? `stuck at ${stage.replace(/-/g, " ")}` : s.stage.replace(/-/g, " ");
@@ -587,7 +600,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			description: `Submit your ${stage} result to the pstack extension. Call it once, when your work is done. The extension reads only this result.`,
 			promptSnippet: `Submit the ${stage} stage's result to the pstack extension.`,
 			promptGuidelines: ["Call submit_result once at the end of the stage, with the fields your role instructions name."],
-			parameters: schemaForStage(stage),
+			parameters: schemaForResult(resultKindOfStage(stage)),
 			async execute() {
 				return text("Recorded.");
 			},

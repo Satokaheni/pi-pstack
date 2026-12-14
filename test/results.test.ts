@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Value } from "typebox/value";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
-import { schemaForStage, validatePlan, type PlanResult } from "../extensions/pstack/results.ts";
+import { schemaForResult, validatePlan, type PlanResult } from "../extensions/pstack/results.ts";
 
 const harness = { what: "w", simulates: "s", evidence: "e", whyNotNone: "n", size: "small", location: "test/h.ts" };
 const local: PlanResult = { summary: "s", proofMethod: "local", proofDetail: "npm test", ports: [] };
@@ -32,8 +32,8 @@ test("valid local plan has no problems", () => {
 	assert.equal(validatePlan({ ...local, proofDetail: " " }, config).length, 1);
 });
 
-test("schemaForStage maps reviews", () => {
-	assert.equal(Value.Check(schemaForStage("code-review"), { verdict: "pass", findings: [] }), true);
-	assert.equal(Value.Check(schemaForStage("code-review"), { verdict: "maybe", findings: [] }), false);
-	assert.equal(Value.Check(schemaForStage("curator"), { edits: [{ role: "a", content: "b" }] }), true);
+test("schemaForResult maps reviews", () => {
+	assert.equal(Value.Check(schemaForResult("review"), { verdict: "pass", findings: [] }), true);
+	assert.equal(Value.Check(schemaForResult("review"), { verdict: "maybe", findings: [] }), false);
+	assert.equal(Value.Check(schemaForResult("curator"), { edits: [{ role: "a", content: "b" }] }), true);
 });

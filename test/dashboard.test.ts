@@ -4,9 +4,10 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { AgentsView, formatCost, mountDashboard, tabBar, type EpicView } from "../extensions/pstack/dashboard.ts";
 import { epicView } from "../extensions/pstack/index.ts";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
-import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
+import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
 import type { SubagentManager, SubagentRun } from "../extensions/pstack/runner.ts";
+import { SMALL } from "./workflow-helpers.ts";
 
 const theme: any = {
 	fg: (_color: string, text: string) => `\x1b[3m${text}\x1b[0m`,
@@ -107,6 +108,47 @@ test("epicView builds the line, details and stuck flag from the epic state", () 
 	assert.equal(stuck.stories[2].stuck, true);
 	assert.equal(stuck.stories[2].detail, "wave 2 · stuck at code review 3/3");
 	assert.equal(epicView({ state: { ...state, phase: "awaiting-approval" }, config: DEFAULT_WORKFLOW, auto: false, mergedPrs: merged }, false).line, "checkout-flow · awaiting approval");
+});
+
+/** The detail of a one-story epic on `steps` whose story is at `stage` with `rounds` used. */
+function detailAt(steps: Steps, stage: string, rounds: Record<string, number> = {}, over: Partial<StoryState> = {}): string | undefined {
+	const s = story("s", 1, { stage, rounds, ...over });
+	const state: EpicState = { ...startEpic("one story", "epic", Date.UTC(2026, 11, 13), steps), phase: "running", approved: true, order: ["s"], stories: { s } };
+	return epicView({ state, config: DEFAULT_WORKFLOW, auto: false, mergedPrs: new Set() }, false).stories[0].detail;
+}
+
+test("the default dashboard matches today", () => {
+	// Today's STAGE_LOOPS: the counter each default story stage showed.
+	const today: Record<string, string | undefined> = {
+		impl: "impl",
+		"impl-review": "impl",
+		tests: "tests",
+		"tests-review": "tests",
+		code: "code",
+		"code-review": "code",
+		proof: "proof",
+		deslop: undefined,
+		thermo: "thermo",
+		interrogate: "interrogate",
+		pr: undefined,
+	};
+	assert.deepEqual(DEFAULT_STEPS.story.map((step) => step.id), Object.keys(today));
+	for (const [stage, loop] of Object.entries(today)) {
+		const rounds = loop ? { [loop]: 1 } : {};
+		const shown = loop ? ` 2/${loop === "interrogate" ? 2 : 3}` : "";
+		assert.equal(detailAt(DEFAULT_STEPS, stage, rounds), `wave 1 · ${stage.replace(/-/g, " ")}${shown}`, stage);
+	}
+});
+
+test("a lint check owns no counter display", () => {
+	assert.equal(detailAt(SMALL, "lint", { code: 1 }), "wave 1 · lint 2/3");
+	assert.equal(detailAt(SMALL, "review", { code: 1 }), "wave 1 · review 2/3");
+	assert.equal(detailAt(SMALL, "code", { code: 1 }), "wave 1 · code 2/3");
+	assert.equal(detailAt(SMALL, "proof", { proof: 2 }), "wave 1 · proof 3/3");
+	// Nothing sends work back to the plan, so it shows no counter; nor does a step this epic lacks.
+	assert.equal(detailAt(SMALL, "plan"), "wave 1 · plan");
+	assert.equal(detailAt(SMALL, "impl"), "wave 1 · impl");
+	assert.equal(detailAt(SMALL, "stuck", { code: 3 }, { stuckAt: { loop: "code", stage: "lint" } }), "wave 1 · stuck at lint 3/3");
 });
 
 test("tags show without an epic, and none show when both are off", () => {

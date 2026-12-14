@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { extensionFacts } from "../extensions/pstack/briefs.ts";
+import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
+import type { Steps } from "../extensions/pstack/steps.ts";
+import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
+import { SMALL, withSteps } from "./workflow-helpers.ts";
+
+/** SMALL with a security review of the code after its own review, and a review of the plan. */
+const STEPS: Steps = {
+	project: SMALL.project,
+	story: [
+		SMALL.story[0],
+		{ id: "plan-check", kind: "review", agent: "plan-reviewer", onFail: "plan", sizes: ["small", "epic"] },
+		...SMALL.story.slice(1, 4),
+		{ id: "security", kind: "review", agent: "security-reviewer", onFail: "code" },
+		...SMALL.story.slice(4),
+	],
+};
+const config = { ...withSteps(DEFAULT_WORKFLOW, STEPS), sandboxes: { databricks: ["dev-sandbox"] } };
+
+function facts(step: string, state: EpicState = startEpic("Add a flag", "small", Date.UTC(2026, 11, 13), STEPS)): string {
+	return extensionFacts({
+		state,
+		config,
+		mainRoot: "/repo",
+		step,
+		story: "s1",
+		testCommand: "npm test",
+		lessonsPath: "/repo/lessons.md",
+		roleFiles: ["/agents/curator.md"],
+		userAgentsDir: "/home/agents",
+	});
+}
+
+test("a security review step gets test facts", () => {
+	assert.match(facts("security"), /Test command: npm test\./);
+	assert.match(facts("review"), /Test command: npm test\./);
+	assert.match(facts("code"), /Test command: npm test\./);
+	assert.doesNotMatch(facts("plan"), /Test command/);
+	assert.doesNotMatch(facts("proof"), /Test command/);
+});
+
+test("facts follow the step's kind, whatever its id", () => {
+	assert.match(facts("plan"), /Write the plan to .*plan.*s1\.md\./);
+	assert.match(facts("code"), /The plan: /);
+	for (const step of ["plan", "plan-check", "proof"]) assert.match(facts(step), /Allowed sandbox targets \(workflow\.json\): databricks: dev-sandbox\./, step);
+	for (const step of ["code", "review", "security"]) assert.doesNotMatch(facts(step), /sandbox targets/, step);
+	assert.match(facts("proof"), /Proof folder: .*s1.*Save every log/);
+	assert.doesNotMatch(facts("security"), /Proof folder/);
+});
+
+test("spec and curate facts are keyed by kind", () => {
+	const steps: Steps = {
+		project: [
+			{ id: "design", kind: "spec", agent: "spec-planner", sizes: ["epic"] },
+			{ id: "split", kind: "split", agent: "story-splitter", sizes: ["epic"] },
+			...SMALL.project,
+			{ id: "lessons", kind: "curate", agent: "curator" },
+		],
+		story: SMALL.story,
+	};
+	const state = startEpic("Big thing", "epic", Date.UTC(2026, 11, 13), steps);
+	const at = (step: string) =>
+		extensionFacts({ state, config, mainRoot: "/repo", step, story: undefined, testCommand: undefined, lessonsPath: "/repo/lessons.md", roleFiles: ["/agents/curator.md"], userAgentsDir: "/home/agents" });
+	assert.match(at("design"), /Write the spec to .*spec\.md\./);
+	assert.match(at("split"), /The spec: /);
+	assert.match(at("lessons"), /Lessons file: \/repo\/lessons\.md/);
+	assert.doesNotMatch(at("design"), /Lessons file/);
+});

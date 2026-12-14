@@ -30,10 +30,11 @@ import { recentLessons } from "./lessons.ts";
 import { resolveRoleModel, shortModel, type ModelContext } from "./models.ts";
 import { ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import type { ExtraPrs } from "./pr-state.ts";
-import { ReviewResultSchema, schemaForStage, type Finding } from "./results.ts";
-import { nextSteps, planPending, spawnProblem, stageOfRole, type Board, type RoleRun } from "./next.ts";
+import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts";
+import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
+import { agentsOf, findStep, resultKindOf } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 import { ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
 import { DEFAULT_WORKFLOW, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
@@ -347,7 +348,7 @@ export class Orchestrator {
 			return `pstack configuration error: ${errorText(error)}`;
 		}
 		const { config, roles } = settings;
-		const stage = stageOfRole(config, params.role);
+		const stage = stepsOfRole(config.steps, params.role)[0];
 		if (!stage) return `Role ${params.role} has no stage in workflow.json. Stage roles: ${Object.values(config.roles).flat().join(", ")}.`;
 		const role = roles.get(params.role);
 		if (!role) return `No role file defines ${params.role}. Looked in ${this.dirs().map((dir) => join(dir, "agents")).join(", ")}.`;
@@ -399,7 +400,7 @@ export class Orchestrator {
 			state,
 			config,
 			mainRoot: root,
-			stage,
+			step: stage,
 			story,
 			testCommand,
 			lessonsPath: lessonsFile(root),
@@ -462,14 +463,17 @@ export class Orchestrator {
 		const lines: string[] = [];
 		let blockers: Finding[] = [];
 		let step: Step;
-		if (schemaForStage(stage) === ReviewResultSchema) {
+		const workflowStep = findStep(this.epic.steps, stage);
+		const kind = workflowStep && resultKindOf(workflowStep);
+		if (workflowStep && kind === "review") {
 			if (result !== undefined && Value.Check(ReviewResultSchema, result)) {
-				const review = await normalizeReview(result, stage, run.cwd, (command, cwd) => this.deps.runCommand(command, cwd, RERUN_TIMEOUT));
+				const rerunTests = workflowStep.rerunTests === true;
+				const review = await normalizeReview(result, rerunTests, run.cwd, (command, cwd) => this.deps.runCommand(command, cwd, RERUN_TIMEOUT));
 				step = recordReview(this.epic, this.config, stage, story, run.id, review, this.deps.now(), role);
 				blockers = review.blockers;
 				const s = story === undefined ? undefined : step.state.stories[story];
-				// Interrogators report one by one; once the stage is decided, every failing interrogator's blockers count.
-				if (stage === "interrogate" && s && s.stage !== "interrogate") blockers = s.interrogateResults.flatMap((r) => r.review.blockers);
+				// A panel's reviewers report one by one; once the step is decided, every failing reviewer's blockers count.
+				if (agentsOf(workflowStep).length > 1 && s && s.stage !== stage) blockers = s.interrogateResults.flatMap((r) => r.review.blockers);
 			} else {
 				if (result !== undefined) lines.push(`The ${role} result does not match the review schema, so it counts as no result.`);
 				step = recordExit(this.epic, this.config, stage, story, run.id, undefined, this.deps.now());
@@ -477,7 +481,7 @@ export class Orchestrator {
 		} else {
 			// An author's work must be committed before its tests, review, proof or push.
 			const s = story === undefined ? undefined : this.epic.stories[story];
-			const unchecked = story === undefined || !s || !commitsWork(this.epic, stage) || result === undefined || !Value.Check(schemaForStage(stage), result);
+			const unchecked = story === undefined || !s || !commitsWork(this.epic, stage) || result === undefined || kind === undefined || !Value.Check(schemaForResult(kind), result);
 			const problem = unchecked ? undefined : await this.effects.worktreeProblem(s);
 			step =
 				problem && story !== undefined

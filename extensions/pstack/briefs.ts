@@ -3,8 +3,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { storyTestCommand, type EpicState, type StoryState } from "./epic.ts";
 import type { Role } from "./roles.ts";
+import { failTarget, findStep, type Step as WorkflowStep, type StepKind, type Steps } from "./steps.ts";
 import { epicDir } from "./store.ts";
-import type { StageKey, WorkflowConfig } from "./workflow.ts";
+import type { WorkflowConfig } from "./workflow.ts";
 
 /** The test command a repository's files imply, if any. */
 export function detectTestCommand(dir: string): string | undefined {
@@ -42,14 +43,24 @@ export function rolePrompt(role: Role, pkgDir: string, lessons: string): string 
 	return parts.join("\n\n");
 }
 
-const TEST_STAGES = new Set<StageKey>(["tests", "tests-review", "code", "code-review", "deslop"]);
-const SANDBOX_STAGES = new Set<StageKey>(["impl", "impl-review", "proof"]);
+/** The kind of step a failure at `step` sends work back to, for review steps. */
+function reviewTargetKind(steps: Steps, step: WorkflowStep): StepKind | undefined {
+	return step.kind === "review" ? findStep(steps, failTarget(steps, step.id))?.kind : undefined;
+}
+
+/** Writers get the test command, and so do reviews of a writer's work. */
+const getsTestCommand = (steps: Steps, step: WorkflowStep): boolean => step.kind === "write" || reviewTargetKind(steps, step) === "write";
+
+/** Plans name a proof method, so the plan, its reviews and the proof see the sandbox targets. */
+const getsSandboxes = (steps: Steps, step: WorkflowStep): boolean =>
+	step.kind === "plan" || step.kind === "proof" || reviewTargetKind(steps, step) === "plan";
 
 export interface FactsInput {
 	state: EpicState;
 	config: WorkflowConfig;
 	mainRoot: string;
-	stage: StageKey;
+	/** The id of the step the role runs: its facts come by the step's kind. */
+	step: string;
 	story: string | undefined;
 	testCommand: string | undefined;
 	/** Curator only: the lessons file and the role files in use. */
@@ -65,12 +76,13 @@ function sandboxLine(config: WorkflowConfig): string {
 
 /** Facts the extension appends to the orchestrator's brief: paths, the story, the worktree, the test command. */
 export function extensionFacts(input: FactsInput): string {
-	const { state, config, mainRoot, stage, story: id } = input;
+	const { state, config, mainRoot, story: id } = input;
+	const step = findStep(state.steps, input.step);
 	const dir = epicDir(mainRoot, state.slug);
 	const lines = ["## From the pstack extension", "", `Epic: ${state.name} (${state.slug}), size ${state.size}.`];
 	if (state.size === "epic") {
 		const spec = join(dir, "spec.md");
-		lines.push(stage === "spec" ? `Write the spec to ${spec}.` : `The spec: ${spec}`);
+		lines.push(step?.kind === "spec" ? `Write the spec to ${spec}.` : `The spec: ${spec}`);
 	}
 	const s = id === undefined ? undefined : state.stories[id];
 	if (id !== undefined && s) {
@@ -84,19 +96,19 @@ export function extensionFacts(input: FactsInput): string {
 		if (s.worktree) lines.push(`Worktree: ${s.worktree}, on branch ${s.branch}, based on ${s.base}. Work only there.`);
 		if (state.size !== "tiny") {
 			const plan = join(dir, "plans", `${id}.md`);
-			lines.push(stage === "impl" ? `Write the plan to ${plan}.` : `The plan: ${plan}`);
+			lines.push(step?.kind === "plan" ? `Write the plan to ${plan}.` : `The plan: ${plan}`);
 		}
-		if (TEST_STAGES.has(stage)) {
+		if (step && getsTestCommand(state.steps, step)) {
 			lines.push(
 				input.testCommand
 					? `Test command: ${input.testCommand}. The extension runs it itself after each code and deslop round.`
 					: "Test command: none known yet.",
 			);
 		}
-		if (stage === "proof") lines.push(`Proof folder: ${join(dir, "proof", id)}. Save every log, response and screenshot there.`);
-		if (SANDBOX_STAGES.has(stage)) lines.push(sandboxLine(config));
+		if (step?.kind === "proof") lines.push(`Proof folder: ${join(dir, "proof", id)}. Save every log, response and screenshot there.`);
+		if (step && getsSandboxes(state.steps, step)) lines.push(sandboxLine(config));
 	}
-	if (stage === "curator") {
+	if (step?.kind === "curate") {
 		lines.push(
 			"",
 			`Lessons file: ${input.lessonsPath}`,
