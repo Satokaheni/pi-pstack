@@ -88,6 +88,7 @@ export function nextSteps(board: Board): string {
 	for (const id of state.order) {
 		const s = state.stories[id];
 		if (s.testsPending) items.push(`story ${id}: tests running`);
+		if (s.checkPending) items.push(`story ${id}: ${s.stage} check running`);
 		if (s.running.length > 0) items.push(`story ${id}: ${s.stage} running (${s.running.join(", ")})`);
 		if (s.stage === "stuck") items.push(`story ${id} is stuck: ${s.stuckReason ?? "a loop hit its limit"}`);
 	}

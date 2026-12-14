@@ -7,6 +7,7 @@ import type { EpicState } from "../extensions/pstack/epic.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
 import { ALL_MODELS, dirs, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
+import { SMALL } from "./workflow-helpers.ts";
 
 beforeEach(freshDirs);
 after(removeDirs);
@@ -187,6 +188,44 @@ test("restart with testsPending re-runs tests", async () => {
 	assert.equal(saved.stage, "code-review");
 	assert.equal(saved.testsPending, undefined);
 	assert.deepEqual(saved.running, []);
+});
+
+test("run-check runs the step's command in the story worktree with the test timeout", async () => {
+	const state = saveSmall({ stage: "lint", checkPending: true, worktree: dirs.wt, branch: "pstack/s1", started: true }, { steps: SMALL });
+	const { start, calls, nextMessage } = setup();
+	const message = nextMessage();
+	await start();
+	await message;
+	assert.deepEqual(calls.commands, [{ command: "npm run lint", cwd: dirs.wt, timeoutMs: 600_000 }]);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "review");
+	assert.equal(saved.checkPending, undefined);
+});
+
+test("a check that times out fails", async () => {
+	const state = saveSmall({ stage: "lint", checkPending: true, worktree: dirs.wt, branch: "pstack/s1", started: true }, { steps: SMALL });
+	const { start, nextMessage } = setup(ALL_MODELS, { code: 1, output: "partial", timedOut: true });
+	const message = nextMessage();
+	await start();
+	const text = await message;
+	assert.match(text, /timed out after 600 s/);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "code");
+	assert.equal(saved.rounds.code, 1);
+});
+
+test("a check command that would merge is refused, never run, and the story is stuck without a round", async () => {
+	const steps = { ...SMALL, story: SMALL.story.map((st) => (st.id === "lint" ? { ...st, command: "gh pr merge 3" } : st)) };
+	const state = saveSmall({ stage: "lint", checkPending: true, worktree: dirs.wt, branch: "pstack/s1", started: true }, { steps });
+	const { start, calls, nextMessage } = setup();
+	const message = nextMessage();
+	await start();
+	await message;
+	assert.deepEqual(calls.commands, []);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "stuck");
+	assert.match(saved.stuckReason ?? "", /refused: gh pr merge.*workflow\.json/);
+	assert.equal(saved.rounds.code, undefined);
 });
 
 test("test command: configured, then reported, then detected", () => {

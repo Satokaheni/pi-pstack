@@ -253,6 +253,7 @@ function restingReason(state: EpicState, s: StoryState, id: string): string | un
 /** Checks for a story step once the stage itself matches. */
 function storySpawnProblem(state: EpicState, config: WorkflowConfig, step: WorkflowStep, id: string, s: StoryState): string | undefined {
 	if (s.testsPending) return `Story ${id} is waiting for its test run to finish.`;
+	if (s.checkPending) return `Story ${id} is waiting for its ${s.stage} check to finish.`;
 	const slots = isPanel(step) ? agentsOf(step).length - s.interrogateResults.length : 1;
 	if (s.running.length >= slots) return `Story ${id} already has ${step.id} running (${s.running.join(", ")}).`;
 
@@ -377,8 +378,7 @@ function enterFrom(draft: EpicState, id: string, index: number): Effect[] {
 	s.stage = step.id;
 	if (isPanel(step)) s.interrogateResults = [];
 	if (step.kind === "check") {
-		s.checkPending = true;
-		return [{ type: "run-check", story: id, step: step.id }];
+		return startCheck(draft, id, step.id);
 	}
 	return step.kind === "pr" ? [{ type: "open-pr", story: id, draft: false }] : [];
 }
@@ -394,6 +394,11 @@ export function passFrom(draft: EpicState, id: string, stage: string): Effect[] 
 		return enterFrom(draft, id, storyIndex(draft, back));
 	}
 	return enterFrom(draft, id, storyIndex(draft, stage) + 1);
+}
+
+export function startCheck(draft: EpicState, id: string, step: string): Effect[] {
+	draft.stories[id].checkPending = true;
+	return [{ type: "run-check", story: id, step }];
 }
 
 export function startTests(draft: EpicState, id: string): Effect[] {
@@ -653,6 +658,15 @@ export function storyTestCommand(story: StoryState, config: WorkflowConfig): str
 	return config.testCommand !== "detect" ? config.testCommand : story.testCommand;
 }
 
+/** The story cannot run its tests or check: it is stuck without a round, and `retry` runs it again. */
+function stickTests(draft: EpicState, id: string, at: string, reason: string, what: string): Effect {
+	const s = draft.stories[id];
+	s.stage = "stuck";
+	s.stuckAt = { loop: counterFor(draft.steps, at), stage: at, tests: true };
+	s.stuckReason = reason;
+	return notify(`Story ${id} is stuck: ${reason}. ${what} could not run, and no round was used. Report it to the user.`);
+}
+
 /**
  * Records the extension's test run for a story at a tested write step. A fail fails at that step.
  * `refused` says why the test command was not run (the remote guard): the story is stuck, as with no test command.
@@ -671,14 +685,32 @@ export function recordTests(state: EpicState, config: WorkflowConfig, id: string
 	}
 	if (passed && !refused) return { state: draft, effects: passFrom(draft, id, at) };
 	if (refused || !storyTestCommand(s, config)) {
-		s.stage = "stuck";
-		s.stuckAt = { loop: counterFor(draft.steps, at), stage: at, tests: true };
-		s.stuckReason = `${refused ?? "no test command"}: set testCommand in workflow.json, then /story ${id} retry`;
-		const text = `Story ${id} is stuck: ${s.stuckReason}. Its tests could not run, and no round was used. Report it to the user.`;
-		return { state: draft, effects: [notify(text)] };
+		return { state: draft, effects: [stickTests(draft, id, at, `${refused ?? "no test command"}: set testCommand in workflow.json, then /story ${id} retry`, "Its tests")] };
 	}
 	const tail = output.trim().slice(-600);
 	return { state: draft, effects: failRound(draft, id, at, `The tests failed after ${at} (story ${id}). Output: ${tail}`) };
+}
+
+/**
+ * Records the extension's run of a check step's command for a story. A pass enters the next step, a fail fails at the check.
+ * `refused` says why the command was not run (the remote guard): the story is stuck, and no round is used.
+ */
+export function recordCheck(state: EpicState, config: WorkflowConfig, id: string, passed: boolean, output: string, refused?: string): Step {
+	const draft = structuredClone(state);
+	const s = storyOf(draft, id);
+	if (!s?.checkPending) {
+		return { state: draft, effects: [notify(`Ignored a check result for story ${id}: no check was pending.`)] };
+	}
+	delete s.checkPending;
+	const at = s.stage;
+	const step = findStep(draft.steps, at);
+	if (step?.kind !== "check") {
+		return { state: draft, effects: [notify(`Ignored a check result for story ${id}: it is at ${at} now.`)] };
+	}
+	if (refused) return { state: draft, effects: [stickTests(draft, id, at, `${refused}: fix the ${at} command in workflow.json, then /story ${id} retry`, `Its ${at} check`)] };
+	if (passed) return { state: draft, effects: passFrom(draft, id, at) };
+	const tail = output.trim().slice(-600);
+	return { state: draft, effects: failRound(draft, id, at, `The ${at} check failed (story ${id}). Output: ${tail}`) };
 }
 
 function applyPlan(draft: EpicState, config: WorkflowConfig, step: WorkflowStep, id: string, plan: PlanResult): Effect[] {

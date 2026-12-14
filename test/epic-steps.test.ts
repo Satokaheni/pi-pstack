@@ -5,6 +5,7 @@ import {
 	checkSpawn,
 	recordExit,
 	recordReview,
+	recordCheck,
 	recordSpawn,
 	recordTests,
 	setRisky,
@@ -15,6 +16,7 @@ import {
 } from "../extensions/pstack/epic.ts";
 import type { PlanResult } from "../extensions/pstack/results.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
+import { storyCommand } from "../extensions/pstack/epic-stories.ts";
 import { DEFAULT_STEPS, preApprovalSteps } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
 import { SMALL, withoutStep, withSteps } from "./workflow-helpers.ts";
@@ -162,4 +164,69 @@ test("only a small epic's plan and its reviews run before approval", () => {
 	assert.deepEqual(preApprovalSteps(SMALL, "small"), ["plan"]);
 	assert.deepEqual(preApprovalSteps(DEFAULT_STEPS, "epic"), []);
 	assert.deepEqual(preApprovalSteps(DEFAULT_STEPS, "tiny"), []);
+});
+
+// ---- check steps ----
+
+/** A small epic with story s1 entered into its lint check. */
+function atLint(): EpicState {
+	const code = exit(smallAt("code"), "code", "s1", {}, small);
+	return recordTests(code.state, small, "s1", true, "ok").state;
+}
+
+test("a failing check sends the work back and counts a round", () => {
+	const out = recordCheck(atLint(), small, "s1", false, "lint error");
+	const s = out.state.stories.s1;
+	assert.equal(s.stage, "code");
+	assert.equal(s.rounds.code, 1);
+	assert.equal(s.checkPending, undefined);
+	assert.ok(notices(out.effects).some((t) => t.includes("The lint check failed (story s1). Output: lint error")), JSON.stringify(out.effects));
+	const again = recordTests(exit(out.state, "code", "s1", {}, small).state, small, "s1", true, "ok");
+	assert.equal(again.state.stories.s1.stage, "lint");
+	assert.equal(again.state.stories.s1.checkPending, true);
+});
+
+test("a passing check moves on", () => {
+	const out = recordCheck(atLint(), small, "s1", true, "clean");
+	assert.equal(out.state.stories.s1.stage, "review");
+	assert.equal(out.state.stories.s1.checkPending, undefined);
+});
+
+test("check output is cut to its last 600 characters", () => {
+	const output = `FIRSTLINE${"x".repeat(4000)}${"y".repeat(991)}`;
+	const text = notices(recordCheck(atLint(), small, "s1", false, output).effects).join("\n");
+	assert.ok(text.includes(output.slice(-600)));
+	assert.ok(!text.includes(output.slice(-601)));
+	assert.ok(!text.includes("FIRSTLINE"));
+});
+
+test("a refused check command makes the story stuck without a round", () => {
+	const out = recordCheck(atLint(), small, "s1", false, "", "git push is refused");
+	const s = out.state.stories.s1;
+	assert.equal(s.stage, "stuck");
+	assert.equal(s.rounds.code, undefined);
+	assert.deepEqual(s.stuckAt, { loop: "code", stage: "lint", tests: true });
+	assert.equal(s.stuckReason, "git push is refused: fix the lint command in workflow.json, then /story s1 retry");
+});
+
+test("retry on a story stuck on a refused check runs the check again", () => {
+	const stuck = recordCheck(atLint(), small, "s1", false, "", "git push is refused").state;
+	const out = storyCommand(stuck, small, "s1", "retry");
+	assert.equal(out.state.stories.s1.stage, "lint");
+	assert.equal(out.state.stories.s1.checkPending, true);
+	assert.ok(out.effects.some((e) => e.type === "run-check" && e.story === "s1" && e.step === "lint"));
+});
+
+test("a check result with no check pending is ignored", () => {
+	const idle = smallAt("lint");
+	const out = recordCheck(idle, small, "s1", false, "boom");
+	assert.equal(out.state.stories.s1.stage, "lint");
+	assert.equal(out.state.stories.s1.rounds.code, undefined);
+	assert.ok(notices(out.effects).some((t) => t.includes("no check was pending")));
+});
+
+test("dropping a story clears its pending check", () => {
+	const out = storyCommand(atLint(), small, "s1", "drop");
+	assert.equal(out.state.stories.s1.stage, "dropped");
+	assert.equal(out.state.stories.s1.checkPending, undefined);
 });

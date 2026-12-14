@@ -11,6 +11,7 @@ import {
 	notify,
 	passFrom,
 	phaseAfter,
+	startCheck,
 	startTests,
 	stepForPhase,
 	stepOf,
@@ -148,6 +149,7 @@ export function storyCommand(state: EpicState, config: WorkflowConfig, id: strin
 		s.stage = "dropped";
 		delete s.stuckAt;
 		delete s.testsPending;
+		delete s.checkPending;
 		const blocked = blockDependents(draft);
 		const also = blocked.length > 0 ? ` Blocked until dropped or re-planned: ${blocked.join(", ")}.` : "";
 		return { state: draft, effects: [notify(`Story ${id} was dropped.${also}`), ...finishIfComplete(draft)] };
@@ -161,6 +163,9 @@ export function storyCommand(state: EpicState, config: WorkflowConfig, id: strin
 	delete s.stuckReason;
 	if (action === "retry" && tests) {
 		s.stage = stage;
+		if (stepOf(draft, stage).kind === "check") {
+			return { state: draft, effects: [notify(`Story ${id}: running its ${stage} check again.`), ...startCheck(draft, id, stage)] };
+		}
 		return { state: draft, effects: [notify(`Story ${id}: running its tests again.`), ...startTests(draft, id)] };
 	}
 	if (noResult && action === "retry") {

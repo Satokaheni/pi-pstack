@@ -257,6 +257,7 @@ export class Orchestrator {
 		for (const id of epic.order) {
 			const s = epic.stories[id];
 			if (s.testsPending) effects.push({ type: "run-tests", story: id });
+			else if (s.checkPending) effects.push({ type: "run-check", story: id, step: s.stage });
 			else if (s.stage === "pr") effects.push({ type: "open-pr", story: id, draft: false });
 		}
 		if (effects.length > 0 || notes.length > 0) {

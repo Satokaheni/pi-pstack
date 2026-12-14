@@ -3,13 +3,14 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lineDiff, proofSummary, resolveTestCommand, reviewSummary } from "./briefs.ts";
-import { recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
+import { recordCheck, recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
 import { appendLessons } from "./lessons.ts";
 import { prBody, type CommandResult, type OpenPrOptions, type ToolOutput } from "./mechanics.ts";
 import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult } from "./results.ts";
 import { parseRole, type Role } from "./roles.ts";
+import { findStep } from "./steps.ts";
 import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
@@ -67,7 +68,7 @@ interface PendingEdit {
 }
 
 export class Effects {
-	/** run-tests and open-pr effects now running, as "story kind": the same one never runs twice at once. */
+	/** run-tests, run-check and open-pr effects now running, as "story kind": the same one never runs twice at once. */
 	private readonly inFlight = new Set<string>();
 	/** Curator edits that change a role's settings, by role, until the user picks Apply. */
 	private readonly pendingEdits = new Map<string, PendingEdit>();
@@ -94,6 +95,9 @@ export class Effects {
 				case "run-tests":
 					lines.push(...(await this.once(effect.story, "run-tests", () => this.runTests(effect.story))));
 					break;
+				case "run-check":
+					lines.push(...(await this.once(effect.story, "run-check", () => this.runCheck(effect.story, effect.step))));
+					break;
 				case "open-pr":
 					lines.push(...(await this.once(effect.story, "open-pr", () => this.openStoryPr(effect.story, effect.draft))));
 					break;
@@ -105,9 +109,9 @@ export class Effects {
 		return lines;
 	}
 
-	private async once(story: string, kind: "run-tests" | "open-pr", work: () => Promise<string[]>): Promise<string[]> {
+	private async once(story: string, kind: "run-tests" | "run-check" | "open-pr", work: () => Promise<string[]>): Promise<string[]> {
 		const key = `${story} ${kind}`;
-		if (this.inFlight.has(key)) return [`Story ${story}: ${kind === "run-tests" ? "its tests are" : "its PR is"} already being handled.`];
+		if (this.inFlight.has(key)) return [`Story ${story}: ${kind === "run-tests" ? "its tests are" : kind === "run-check" ? "its check is" : "its PR is"} already being handled.`];
 		this.inFlight.add(key);
 		try {
 			return await work();
@@ -142,6 +146,31 @@ export class Effects {
 			const passed = run.code === 0 && !run.timedOut;
 			lead = `Story ${id}: \`${command}\` ${passed ? "passed" : run.timedOut ? "timed out after 10 minutes" : `failed (exit ${run.code})`}.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, passed, run.output);
+		}
+		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+	}
+
+	/** Runs a check step's command from the epic's own steps in the story's worktree. Exit 0 passes; a timeout fails. */
+	private async runCheck(id: string, stepId: string): Promise<string[]> {
+		const epic = this.host.epic() as EpicState;
+		const s = storyOf(epic, id);
+		if (!s) return [];
+		const command = findStep(epic.steps, stepId)?.command;
+		const record = (passed: boolean, output: string, refused?: string) => recordCheck(this.host.epic() as EpicState, this.host.config(), id, passed, output, refused);
+		let step: Step;
+		let lead: string;
+		const refused = command ? isForbiddenRemote(command) : undefined;
+		if (refused) {
+			lead = `Story ${id}: refused to run the ${stepId} command \`${command}\`: ${refused}.`;
+			step = record(false, "", `the ${stepId} command was refused: ${refused}`);
+		} else if (!command || !s.worktree) {
+			lead = s.worktree ? `Story ${id}: the ${stepId} step has no command.` : `Story ${id} has no worktree, so its ${stepId} check cannot run.`;
+			step = record(false, "", `no ${stepId} command`);
+		} else {
+			const run = await this.deps.runCommand(command, s.worktree, TEST_TIMEOUT);
+			const passed = run.code === 0 && !run.timedOut;
+			lead = `Story ${id}: \`${command}\` ${passed ? "passed" : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : `failed (exit ${run.code})`}.`;
+			step = record(passed, run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : run.output);
 		}
 		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
 	}
