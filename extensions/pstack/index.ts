@@ -262,8 +262,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	};
 	if (manager) mount(manager);
 
+	// The main session's own runs: the session's sandbox once its check answers, or why requireIsolation refuses them.
+	// A core made by an older pstack (before a /reload) has neither method.
+	const ownSandbox = (orchestrator: Orchestrator): Promise<Sandbox | string> => orchestrator.ownSandbox?.() ?? Promise.resolve(orchestrator.sessionSandbox?.() ?? plain);
 	const makeDucks = (m: SubagentManager, link: PiLink, orchestrator: Orchestrator): Ducks =>
-		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => orchestrator.sessionSandbox() });
+		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => ownSandbox(orchestrator) });
 
 	const newCore = (key: string, root: string | undefined): Core => {
 		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
@@ -272,7 +275,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			new SubagentManager(({ provider, model, usage, note }) => {
 				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
 			});
-		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config) => choose({ home: deps.home, mainRoot, pkgDir: PKG_DIR, config, deps }));
+		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config, generation) =>
+			choose({ home: deps.home, mainRoot, pkgDir: PKG_DIR, config, deps, generation }),
+		);
 		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {} };
 		// Subagents report their PR; only the main session asks GitHub how it stands.
 		made.stopWatch = watchPrStates(m, deps.fetchPrState, 60_000, made.orchestrator.prWatch());
@@ -472,11 +477,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				if (!general && !agents.has(type)) {
 					return text(`Unknown subagent_type "${type}". Use generalPurpose or one of: ${[...agents.keys()].join(", ")}.`);
 				}
+				// The main session's runs go where the session's agents run; a subagent's run where the subagent runs.
+				const sandbox = core ? await ownSandbox(core.orchestrator) : plain;
+				if (typeof sandbox === "string") return text(sandbox);
 
 				const id = manager.reserveId();
 				const cwd = path.resolve(ctx.cwd, params.cwd ?? ".");
-				// The main session's runs go where the session's agents run; a subagent's run where the subagent runs.
-				const sandbox = core ? core.orchestrator.sessionSandbox() : plain;
 				let worktree: { branch: string; dir: string } | undefined;
 				if (params.worktree) {
 					try {

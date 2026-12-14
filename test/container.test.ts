@@ -9,7 +9,7 @@ import { type ContainerConfig, ContainerSandbox, execArgs, repoHash, runArgs, sa
 import { type ExecLike, defaultExec } from "../extensions/pstack/engine.ts";
 import { type SpawnOptions, SubagentManager } from "../extensions/pstack/runner.ts";
 import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
-import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
+import { type PiLaunch, type Sandbox, SandboxPaused } from "../extensions/pstack/sandbox.ts";
 import { epicDir } from "../extensions/pstack/store.ts";
 
 // A container start creates the bind sources under it, so it is a fresh folder, removed at the end.
@@ -243,16 +243,41 @@ test("ensureStarted shares one check between concurrent calls, trusts it for 10 
 	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup]);
 });
 
-test("runCommand and git check the container first, and a container that cannot start is a failure, not a throw", async () => {
+test("runCommand and git check the container first; a container that cannot start throws SandboxPaused, and the sandbox stays lost", async () => {
 	const calls: Call[] = [];
 	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? { code: 1, stdout: "" } : { code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), calls));
-	const result = await sandbox.runCommand("npm test", "/work/trees/a", 1000);
-	assert.equal(result.code, null);
-	assert.equal(result.timedOut, false);
-	assert.match(result.output, /Cannot connect to the Docker daemon/);
-	const read = await sandbox.git(["status"], "/work/trees/a");
-	assert.match(String(read.error?.message), /Cannot connect to the Docker daemon/);
+	assert.equal(sandbox.lost, false);
+	await assert.rejects(sandbox.runCommand("npm test", "/work/trees/a", 1000), (error: Error) => error instanceof SandboxPaused && /Cannot connect to the Docker daemon/.test(error.message));
+	assert.equal(sandbox.lost, true);
+	const before = calls.length;
+	await assert.rejects(sandbox.git(["status"], "/work/trees/a"), SandboxPaused);
+	assert.equal(calls.length, before, "a lost sandbox makes no engine call");
 	assert.ok(!calls.some((c) => c.args[0] === "exec"), "nothing is exec'd into a container that is not there");
+});
+
+test("an engine that stops answering mid-session makes the sandbox lost; a failing or timed-out command does not", async () => {
+	const lostBy = async (reply: Reply | "throw") => {
+		const sandbox = new ContainerSandbox(
+			config(),
+			running(() => {
+				if (reply === "throw") throw new Error("spawn docker ENOENT");
+				return reply;
+			}, []),
+		);
+		await assert.rejects(sandbox.runCommand("npm test", "/work/trees/a", 1000), SandboxPaused);
+		return sandbox.lost;
+	};
+	assert.equal(await lostBy({ code: 125, stdout: "", stderr: "Error response from daemon: connection refused\n" }), true);
+	assert.equal(await lostBy({ code: null, stdout: "" }), true);
+	assert.equal(await lostBy("throw"), true);
+
+	const calls: Call[] = [];
+	let reply: Reply = { code: 1, stdout: "1 failing\n" };
+	const sandbox = new ContainerSandbox(config(), running(() => reply, calls));
+	assert.deepEqual(await sandbox.runCommand("npm test", "/work/trees/a", 1000), { code: 1, output: "1 failing\n", timedOut: false });
+	reply = { code: null, stdout: "", timedOut: true };
+	assert.equal((await sandbox.runCommand("npm test", "/work/trees/a", 1000)).timedOut, true);
+	assert.equal(sandbox.lost, false);
 });
 
 test("image and container names that could read as a flag or carry a separator are refused", () => {
@@ -328,7 +353,8 @@ test("after shutdown the sandbox starts nothing, and a start that was under way 
 	const closed = new ContainerSandbox(config(), fakeRun(() => ({ code: 0, stdout: "" }), calls));
 	await closed.shutdown();
 	await assert.rejects(closed.ensureStarted(), { message: "the sandbox is shut down" });
-	assert.equal((await closed.runCommand("true", "/work", 1000)).output, "the sandbox is shut down");
+	await assert.rejects(closed.runCommand("true", "/work", 1000), (error: Error) => error instanceof SandboxPaused && /the sandbox is shut down/.test(error.message));
+	assert.equal(closed.lost, true);
 	assert.deepEqual(calls.map((c) => c.args[0]), ["rm"], "no engine call after the shutdown");
 
 	// Quit while `run` is still starting the container: once it answers, the container goes.
@@ -699,7 +725,7 @@ test("createWorktree fails with git's output, and refuses a start it cannot map"
 	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a/../b", "main"), /is not a valid branch name/);
 });
 
-test("removeWorktree removes the tree and its branch in the clone, and reports a failure instead of throwing", async () => {
+test("removeWorktree removes the tree and its branch in the clone, and reports a failure instead of throwing (but a lost engine throws)", async () => {
 	const calls: Call[] = [];
 	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("branch") ? { code: 1, stdout: "", stderr: "error: branch not found\n" } : { code: 0, stdout: "" }), calls), Date.now, home, noHostBranch([]));
 	const tree = { branch: "pstack/s1-x-a1", dir: "/work/trees/s1-x-a1" };
@@ -714,7 +740,7 @@ test("removeWorktree removes the tree and its branch in the clone, and reports a
 	assert.equal(await sandbox.removeWorktree(config().mainRoot, { branch: "main", dir: "/work/trees/a" }), "Could not remove worktree /work/trees/a: main is not a pstack/ branch");
 	assert.equal(calls.length, 0);
 	const down = new ContainerSandbox(config(), fakeRun(() => ({ code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), []));
-	assert.match((await down.removeWorktree(config().mainRoot, tree)) ?? "", /Could not remove worktree .*Cannot connect/);
+	await assert.rejects(down.removeWorktree(config().mainRoot, tree), (error: Error) => error instanceof SandboxPaused && /Cannot connect/.test(error.message));
 });
 
 // A failed host git call, as runTool reports one: the error carries git's exit code.

@@ -9,14 +9,14 @@ import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT } from "./engi
 import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
 import { slugify } from "./runner.ts";
-import { killLocal, type PiLaunch, pathUnder, type Sandbox, type Tree } from "./sandbox.ts";
+import { killLocal, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
 import { epicDir } from "./store.ts";
 
 export interface ContainerConfig {
 	engine: Engine;
 	enginePath: string;
 	image: string;
-	/** pstack-<repo-hash>-<pid> */
+	/** pstack-<repo-hash>-<pid>-<generation>: a fresh container for each choice. */
 	name: string;
 	repoHash: string;
 	mainRoot: string;
@@ -24,7 +24,7 @@ export interface ContainerConfig {
 	outbox: string;
 	/** This container's own host folder of run briefs, mounted read-only at /briefs, so nothing can be planted in it. */
 	briefs: string;
-	/** /roles/user, and the lessons file's folder when outside mainRoot. */
+	/** /roles/user. */
 	readOnly: { host: string; sandbox: string }[];
 	/** ANTHROPIC_API_KEY / OPENAI_API_KEY */
 	keys: Record<string, string>;
@@ -65,6 +65,10 @@ const STOP_TIMEOUT_MS = 20_000;
 // An engine restart removes the container, so a start is trusted this long and then checked again.
 const RECHECK_MS = 10_000;
 const SHUT_DOWN = "the sandbox is shut down";
+/** The exit code docker and podman give for a failure of the engine itself, as opposed to the command run. */
+const ENGINE_FAILED = 125;
+
+const firstLine = (text: string): string => text.trim().split(/\r?\n/)[0];
 
 export function repoHash(mainRoot: string): string {
 	return createHash("sha256").update(realpathSync(mainRoot)).digest("hex").slice(0, 12);
@@ -207,6 +211,8 @@ export class ContainerSandbox implements Sandbox {
 	private cloned = false;
 	/** Set by shutdown: the session is over, so nothing starts again. */
 	private closed = false;
+	/** Why the engine stopped answering, once it did. */
+	private lostWhy: string | undefined;
 
 	constructor(
 		private readonly c: ContainerConfig,
@@ -222,9 +228,43 @@ export class ContainerSandbox implements Sandbox {
 		return probeStatus(this.c.engine, [], this.c.outside);
 	}
 
-	/** The engine and container name: two sandboxes with the same one share a container. */
-	get container(): string {
-		return `${this.c.engine} ${this.c.name}`;
+	get engine(): Engine {
+		return this.c.engine;
+	}
+
+	/** True once the engine stopped answering or the sandbox was shut down: every call throws SandboxPaused from then on. */
+	get lost(): boolean {
+		return this.lostWhy !== undefined || this.closed;
+	}
+
+	/** Marks the engine gone and returns the error every call throws from now on. */
+	private paused(why?: string): SandboxPaused {
+		this.lostWhy ??= why ?? SHUT_DOWN;
+		return new SandboxPaused(`the ${this.c.engine} engine stopped answering (${this.lostWhy})`);
+	}
+
+	/** Starts the container if needed. A container that cannot start means the engine is gone for this sandbox. */
+	private async ready(): Promise<void> {
+		if (this.lost) throw this.paused();
+		try {
+			await this.ensureStarted();
+		} catch (error) {
+			throw this.paused(firstLine((error as Error).message));
+		}
+	}
+
+	/** One engine call. The engine failing (no exit code without a timeout, or its own exit 125) throws SandboxPaused; a command's failure does not. */
+	private async engineCall(args: string[], timeoutMs: number, opts?: { env?: Record<string, string> }): ReturnType<ExecLike> {
+		if (this.lost) throw this.paused();
+		let out: Awaited<ReturnType<ExecLike>>;
+		try {
+			out = await this.run(this.c.enginePath, args, timeoutMs, opts);
+		} catch (error) {
+			throw this.paused(firstLine((error as Error).message));
+		}
+		if (out.code === null && !out.timedOut) throw this.paused(`${this.c.enginePath} ended without an exit code`);
+		if (out.code === ENGINE_FAILED) throw this.paused(`${this.c.engine} exited ${ENGINE_FAILED}: ${firstLine(`${out.stderr ?? ""}${out.stdout}`) || "no output"}`);
+		return out;
 	}
 
 	/** Starts the session's container unless it is running, checked at most every 10 s. Concurrent callers share one check. */
@@ -281,31 +321,23 @@ export class ContainerSandbox implements Sandbox {
 		if (removed.code !== 0 && !/no such container/i.test(output)) throw new Error(`Could not remove container ${this.c.name}: ${output}`);
 	}
 
-	/** Never rejects, as the host's runCommand: a container that cannot start is a failed command with the reason. */
+	/** A failing command is a result; a container that cannot start, or an engine that stops answering, throws SandboxPaused. */
 	async runCommand(command: string, dir: string, timeoutMs: number): Promise<CommandResult> {
-		try {
-			await this.ensureStarted();
-		} catch (error) {
-			return { code: null, output: (error as Error).message, timedOut: false };
-		}
+		await this.ready();
 		// A fresh id per call names the process group run-agent.sh records, so a timeout can stop all of it.
 		const runId = `cmd-${randomBytes(8).toString("hex")}`;
 		// Test and check commands are agent-written and call no model, so they get no API key.
 		const env = sandboxEnv(process.env, {});
-		const out = await this.run(this.c.enginePath, execArgs(this.c, { dir, env, interactive: false }, [RUN_AGENT, runId, "bash", "-c", command]), timeoutMs, { env });
+		const out = await this.engineCall(execArgs(this.c, { dir, env, interactive: false }, [RUN_AGENT, runId, "bash", "-c", command]), timeoutMs, { env });
 		// Killing the engine client leaves the command running in the container.
-		if (out.timedOut || out.code === null) await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);
+		if (out.timedOut) await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);
 		const timedOut = out.timedOut === true;
 		return { code: timedOut ? null : out.code, output: `${out.stdout}${out.stderr ?? ""}`.slice(-MAX_OUTPUT), timedOut };
 	}
 
 	async git(args: string[], dir: string): Promise<ToolOutput> {
-		try {
-			await this.ensureStarted();
-		} catch (error) {
-			return { stdout: "", stderr: "", error: error as Error };
-		}
-		const out = await this.run(this.c.enginePath, execArgs(this.c, { dir, env: {}, interactive: false }, ["git", "-c", "safe.directory=*", ...args]), GIT_TIMEOUT_MS);
+		await this.ready();
+		const out = await this.engineCall(execArgs(this.c, { dir, env: {}, interactive: false }, ["git", "-c", "safe.directory=*", ...args]), GIT_TIMEOUT_MS);
 		const result: ToolOutput = { stdout: out.stdout, stderr: out.stderr ?? "" };
 		if (out.code !== 0) result.error = new Error(`git ${args.join(" ")} failed in the container (exit ${out.code ?? "none"})`);
 		return result;
@@ -341,7 +373,7 @@ export class ContainerSandbox implements Sandbox {
 		const branch = checkBranch(`pstack/${name}`);
 		const dir = `${TREES}/${name}`;
 		treeName(dir);
-		await this.ensureStarted();
+		await this.ready();
 		await this.ensureCloned();
 		// /src's HEAD too: the clone's own HEAD is the one it had when cloned.
 		await this.mustGit(["-C", REPO, "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*", "+HEAD:refs/src/HEAD"], "/work");
@@ -351,7 +383,7 @@ export class ContainerSandbox implements Sandbox {
 
 	/**
 	 * Removes the worktree and its branch from the clone, and the branch exportBranch fetched into the host repo if it is
-	 * there. Each branch is deleted even when the worktree was not removed. Never throws.
+	 * there. Each branch is deleted even when the worktree was not removed. Throws only SandboxPaused.
 	 */
 	async removeWorktree(mainRoot: string, tree: Tree): Promise<string | undefined> {
 		try {
@@ -385,7 +417,7 @@ export class ContainerSandbox implements Sandbox {
 		const branch = checkBranch(tree.branch);
 		if (since !== undefined) checkRef(since);
 		treeName(tree.dir);
-		await this.ensureStarted();
+		await this.ready();
 		// A name of its own per call: two exports of one branch, or of a/b and a__b, never remove each other's bundle.
 		const file = `${branch.replace(/\//g, "__")}-${randomBytes(8).toString("hex")}.bundle`;
 		await this.mustGit(["-C", tree.dir, "bundle", "create", `/outbox/${file}`, `refs/heads/${branch}`, ...(since ? [`^${since}`] : [])], tree.dir);
@@ -420,7 +452,7 @@ export class ContainerSandbox implements Sandbox {
 
 	/** Writes `files` to the run's briefs folder and runs Pi by exec, through run-agent.sh so stopRun can stop it. */
 	async launchPi(runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): Promise<PiLaunch> {
-		await this.ensureStarted();
+		await this.ready();
 		// The id names a folder on the host and a file in the container.
 		if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runId)) throw new Error(`${runId} is not a valid run id`);
 		const paths = Object.fromEntries(Object.keys(files).map((name) => [name, `/briefs/${runId}/${name}`]));
@@ -508,7 +540,7 @@ export class ContainerSandbox implements Sandbox {
 	 */
 	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
 		const work = `/work/epics/${checkSlug(slug)}`;
-		await this.ensureStarted();
+		await this.ready();
 		await this.mustRun(["mkdir", "-p", `${work}/plans`, `${work}/proof`]);
 		await this.mustRun(["cp", "-RPu", `/src/.pi/pstack/epics/${slug}/.`, `${work}/`]);
 	}
@@ -519,7 +551,7 @@ export class ContainerSandbox implements Sandbox {
 	 */
 	async syncEpic(mainRoot: string, slug: string): Promise<string[]> {
 		checkSlug(slug);
-		await this.ensureStarted();
+		await this.ready();
 		const out = await this.mustRun(["node", EXPORT_FILES, "--max-total", String(EPIC_EXPORT_TOTAL), `/work/epics/${slug}`, ...EPIC_EXPORTS]);
 		let listing: { files?: unknown; skipped?: unknown };
 		try {
@@ -579,7 +611,7 @@ export class ContainerSandbox implements Sandbox {
 
 	/** A command in the container, outside any tree, that must succeed: returns its stdout, else throws with its output. */
 	private async mustRun(command: string[]): Promise<string> {
-		const out = await this.run(this.c.enginePath, execArgs(this.c, { dir: "/work", env: {}, interactive: false }, command), EPIC_COPY_TIMEOUT_MS);
+		const out = await this.engineCall(execArgs(this.c, { dir: "/work", env: {}, interactive: false }, command), EPIC_COPY_TIMEOUT_MS);
 		if (out.code !== 0) throw new Error(`${command.join(" ")} failed in the container (exit ${out.code ?? "none"}): ${`${out.stderr ?? ""}${out.stdout}`.trim().slice(-2000)}`);
 		return out.stdout;
 	}

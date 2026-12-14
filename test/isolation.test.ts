@@ -8,9 +8,9 @@ import { ContainerSandbox, repoHash } from "../extensions/pstack/container.ts";
 import type { OrchestratorDeps } from "../extensions/pstack/effects.ts";
 import type { ExecLike } from "../extensions/pstack/engine.ts";
 import { startEpic } from "../extensions/pstack/epic.ts";
-import { chooseSandbox, epicSandboxProblem } from "../extensions/pstack/isolation.ts";
+import { chooseSandbox, epicSandboxProblem, PausedSandbox, sessionSandboxProblem } from "../extensions/pstack/isolation.ts";
 import { canaryPathEnv } from "../extensions/pstack/probe.ts";
-import { PlainSandbox } from "../extensions/pstack/sandbox.ts";
+import { PlainSandbox, SandboxPaused } from "../extensions/pstack/sandbox.ts";
 import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import { epicDir, loadActiveEpic, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
@@ -82,8 +82,9 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 	const w = world();
 	const calls: Call[] = [];
 	const config = { ...DEFAULT_WORKFLOW, isolation: { image: "python:3.12" } };
-	const chosen = await chooseSandbox({ ...w, config, deps: deps(), run: engine(calls) });
+	const chosen = await chooseSandbox({ ...w, config, deps: deps(), run: engine(calls), generation: 3 });
 	assert.equal(chosen.status, "isolated: docker");
+	assert.equal(chosen.engine, "docker");
 	assert.ok(chosen.sandbox instanceof ContainerSandbox);
 	assert.deepEqual(chosen.skipped, ["../local-thing"]);
 
@@ -93,8 +94,8 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 	const containerfile = readFileSync(valuesOf(build.args, "-f")[0], "utf8");
 	assert.match(containerfile, /"pi", "install", "npm:pi-tuck@1\.18\.1"/);
 
-	// The container: its name, and host folders of its own.
-	const name = `pstack-${repoHash(w.mainRoot)}-${process.pid}`;
+	// The container: a name of its own for each choice, and host folders of its own.
+	const name = `pstack-${repoHash(w.mainRoot)}-${process.pid}-3`;
 	const run = calls.find((c) => c.args[0] === "run") as Call;
 	assert.deepEqual(valuesOf(run.args, "--name"), [name]);
 	const mounts = valuesOf(run.args, "--mount");
@@ -102,7 +103,7 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 	assert.ok(mounts.includes(`type=bind,src=${join(pstack, "outbox", name)},dst=/outbox`), mounts.join("\n"));
 	assert.ok(mounts.includes(`type=bind,src=${join(pstack, "briefs", name)},dst=/briefs,readonly`), mounts.join("\n"));
 	assert.ok(mounts.includes(`type=bind,src=${join(pstack, "agents")},dst=/roles/user,readonly`), mounts.join("\n"));
-	assert.equal(mounts.filter((m) => m.startsWith("type=bind")).length, 4, "the lessons file is inside the checkout, so it needs no mount of its own");
+	assert.equal(mounts.filter((m) => m.startsWith("type=bind")).length, 4, "/src, /outbox, /briefs and /roles/user only");
 
 	// The probe: last, right after the start, through the agents' exec path, by its real path.
 	const probe = calls.at(-1) as Call;
@@ -120,7 +121,7 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 });
 
 test("chooseSandbox falls back with 'not isolated: probe found <what>'", async () => {
-	const name = (w: { mainRoot: string }) => `pstack-${repoHash(w.mainRoot)}-${process.pid}`;
+	const name = (w: { mainRoot: string }) => `pstack-${repoHash(w.mainRoot)}-${process.pid}-1`;
 	const cases: [Reply, string][] = [
 		[{ code: 0, stdout: '{"found":["~/.ssh is readable","GH_TOKEN is set"]}' }, "not isolated: probe found ~/.ssh is readable, GH_TOKEN is set"],
 		[{ code: 0, stdout: "Segmentation fault" }, "not isolated: probe found the probe gave no result"],
@@ -158,8 +159,9 @@ test("a failed image build falls back to plain with a status naming it", async (
 });
 
 const plain = new PlainSandbox(deps());
-const container = { sandbox: { mode: "container" } as never, status: "isolated: docker" };
+const container = { sandbox: { mode: "container" } as never, status: "isolated: docker", engine: "docker" as const };
 const noEngine = { sandbox: plain, status: "not isolated: no container engine answered" };
+const PLAIN_REFUSED = "requireIsolation is on in workflow.json and this epic started without isolation; start a new epic to run it in a container.";
 
 test("epicSandboxProblem: a container epic pauses without a container; requireIsolation refuses plain agents", () => {
 	assert.equal(
@@ -169,7 +171,42 @@ test("epicSandboxProblem: a container epic pauses without a container; requireIs
 	assert.equal(epicSandboxProblem("container", container, true), undefined);
 	assert.equal(epicSandboxProblem("plain", noEngine, false), undefined);
 	assert.equal(epicSandboxProblem("plain", container, false), undefined, "a plain epic stays plain when an engine appears");
-	assert.equal(epicSandboxProblem("plain", noEngine, true), "requireIsolation is on in workflow.json and agents are not isolated (not isolated: no container engine answered).");
+	// A plain epic under requireIsolation is refused whatever the session has now.
+	assert.equal(epicSandboxProblem("plain", noEngine, true), PLAIN_REFUSED);
+	assert.equal(epicSandboxProblem("plain", container, true), PLAIN_REFUSED);
+	// The session's own agents: refused only under requireIsolation without a container.
+	assert.equal(sessionSandboxProblem(noEngine, true), "requireIsolation is on in workflow.json and agents are not isolated (not isolated: no container engine answered).");
+	assert.equal(sessionSandboxProblem(container, true), undefined);
+	assert.equal(sessionSandboxProblem(noEngine, false), undefined);
+});
+
+test("a container epic runs only with a container of the engine whose volume holds its work", () => {
+	assert.equal(epicSandboxProblem("container", container, false, "docker"), undefined, "same engine");
+	assert.equal(epicSandboxProblem("container", container, false), undefined, "an epic saved without an engine takes the current one");
+	assert.equal(
+		epicSandboxProblem("container", { ...container, status: "isolated: podman", engine: "podman" }, false, "docker"),
+		"This epic runs in a container, and none is available now (not isolated: this epic's work is in docker's volume). It is paused until the engine answers; type /isolation to check again.",
+	);
+	assert.equal(startEpic("Other", "small", 0, DEFAULT_STEPS, "container", "podman").engine, "podman");
+	assert.equal(startEpic("Other", "small", 0, DEFAULT_STEPS, "plain", "podman").engine, undefined);
+});
+
+test("a paused epic's sandbox throws SandboxPaused for every call but stopRun", async () => {
+	const why = "This epic runs in a container, and none is available now.";
+	const paused = new PausedSandbox(why);
+	const calls: (() => Promise<unknown>)[] = [
+		() => paused.runCommand(),
+		() => paused.git(),
+		() => paused.createWorktree(),
+		() => paused.removeWorktree(),
+		() => paused.exportBranch(),
+		() => paused.launchPi(),
+		() => paused.seedEpic(),
+		() => paused.syncEpic(),
+	];
+	for (const call of calls) await assert.rejects(call(), (error: Error) => error instanceof SandboxPaused && error.message === why);
+	assert.throws(() => paused.toSandboxPath(), SandboxPaused);
+	await paused.stopRun();
 });
 
 test("an epic saved without isolation loads as plain", () => {

@@ -1,20 +1,21 @@
 // Which sandbox a session's agents run in, and whether an epic can run in it now: a probed container when an engine
 // answers, else the host.
 import { mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { type ContainerConfig, ContainerSandbox, execArgs, PROVIDER_KEYS, repoHash, sandboxEnv } from "./container.ts";
 import type { OrchestratorDeps } from "./effects.ts";
-import { defaultExec, type ExecLike, type Mention, readIsolation, resolveEngine } from "./engine.ts";
+import { defaultExec, type Engine, type ExecLike, type Mention, readIsolation, resolveEngine } from "./engine.ts";
 import { buildContext, ensureImage, piVersion } from "./image.ts";
 import type { CommandResult, ToolOutput } from "./mechanics.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "./probe.ts";
-import { pathUnder, type PiLaunch, PlainSandbox, type Sandbox, type SandboxMode, type Tree } from "./sandbox.ts";
-import { lessonsFile } from "./store.ts";
+import { type PiLaunch, PlainSandbox, type Sandbox, type SandboxMode, SandboxPaused, type Tree } from "./sandbox.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
 export interface Chosen {
 	sandbox: Sandbox;
 	status: string;
+	/** The engine of a chosen container: a container epic's work is in that engine's volume. */
+	engine?: Engine;
 	/** Packages in ~/.pi/agent/settings.json the agent image leaves out. */
 	skipped?: string[];
 	/** The whole failure when the status names only its first line, such as a build's output. */
@@ -23,11 +24,16 @@ export interface Chosen {
 
 /** The session's status while chooseSandbox runs. */
 export const CHECKING = "checking isolation...";
+/** The status once the chosen container's engine stops answering. */
+export const NO_ENGINE = "not isolated: no container engine answered";
 const PROBE = "/opt/pstack/sandbox/probe.mjs";
 // The probe walks the mounts for credential files, up to 200,000 of them.
 const PROBE_TIMEOUT_MS = 300_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** A failure's status: its first line, so a build log or a stack stays out of the dashboard. */
+export const notIsolated = (error: unknown): string => `not isolated: ${errorText(error).trim().split(/\r?\n/)[0].replace(/:\s*$/, "")}`;
 
 function readJson(file: string): unknown {
 	try {
@@ -65,8 +71,19 @@ export async function shutdownSandbox(sandbox: Sandbox): Promise<void> {
 	}
 }
 
-/** resolveEngine, ensureImage, ensureStarted, writeCanary, probe. Any failure or probe hit gives PlainSandbox with the reason as status. */
-export async function chooseSandbox(o: { home: string; mainRoot: string; pkgDir: string; config: WorkflowConfig; deps: OrchestratorDeps; run?: ExecLike }): Promise<Chosen> {
+/**
+ * resolveEngine, ensureImage, ensureStarted, writeCanary, probe. Any failure or probe hit gives PlainSandbox with the reason as status.
+ * `generation` counts the choices of a session, so each gets a fresh container that no run has used.
+ */
+export async function chooseSandbox(o: {
+	home: string;
+	mainRoot: string;
+	pkgDir: string;
+	config: WorkflowConfig;
+	deps: OrchestratorDeps;
+	run?: ExecLike;
+	generation?: number;
+}): Promise<Chosen> {
 	const plain = new PlainSandbox(o.deps);
 	const pstackDir = join(o.home, ".pi", "agent", "pstack");
 	const userAgents = join(pstackDir, "agents");
@@ -84,12 +101,10 @@ export async function chooseSandbox(o: { home: string; mainRoot: string; pkgDir:
 		await ensureImage(engine, enginePath, context, base, o.run);
 
 		const hash = repoHash(o.mainRoot);
-		const name = `pstack-${hash}-${process.pid}`;
+		const name = `pstack-${hash}-${process.pid}-${o.generation ?? 1}`;
 		const readOnly = [{ host: userAgents, sandbox: "/roles/user" }];
-		const lessons = dirname(lessonsFile(o.mainRoot));
-		if (pathUnder(o.mainRoot, "/src", lessons) === undefined) readOnly.push({ host: lessons, sandbox: "/lessons" });
 		// Both engines refuse a bind mount whose source is missing.
-		for (const mount of readOnly) mkdirSync(mount.host, { recursive: true });
+		mkdirSync(userAgents, { recursive: true });
 		const config: ContainerConfig = {
 			engine,
 			enginePath,
@@ -112,27 +127,40 @@ export async function chooseSandbox(o: { home: string; mainRoot: string; pkgDir:
 		const out = await run(enginePath, execArgs(config, { dir: "/work", env, interactive: false }, ["node", PROBE]), PROBE_TIMEOUT_MS, { env });
 		const found = out.timedOut || out.code === null ? ["the probe did not finish"] : out.code !== 0 ? [`the probe exited ${out.code}`] : parseProbe(out.stdout);
 		const status = probeStatus(engine, found, config.outside);
-		if (found.length === 0) return { sandbox, status, skipped };
+		if (found.length === 0) return { sandbox, status, engine, skipped };
 		await shutdownSandbox(sandbox);
 		return { sandbox: plain, status, skipped };
 	} catch (error) {
 		if (sandbox) await shutdownSandbox(sandbox);
-		const text = errorText(error);
-		return { sandbox: plain, status: `not isolated: ${text.split(/\r?\n/)[0].replace(/:\s*$/, "")}`, skipped, detail: text };
+		return { sandbox: plain, status: notIsolated(error), skipped, detail: errorText(error) };
 	}
 }
 
-/** Why this epic cannot run now, if it cannot. */
-export function epicSandboxProblem(epicMode: SandboxMode, current: Chosen, requireIsolation: boolean): string | undefined {
-	if (current.sandbox.mode === "container") return undefined;
-	if (epicMode === "container") return `This epic runs in a container, and none is available now (${current.status}). It is paused until the engine answers; type /isolation to check again.`;
-	if (requireIsolation) return `requireIsolation is on in workflow.json and agents are not isolated (${current.status}).`;
+const paused = (status: string): string => `This epic runs in a container, and none is available now (${status}). It is paused until the engine answers; type /isolation to check again.`;
+
+/**
+ * Why this epic cannot run now, if it cannot. A container epic needs a container of the engine whose volume holds its
+ * work; a plain epic cannot run at all under requireIsolation.
+ */
+export function epicSandboxProblem(epicMode: SandboxMode, current: Chosen, requireIsolation: boolean, epicEngine?: Engine): string | undefined {
+	if (epicMode === "plain") {
+		return requireIsolation ? "requireIsolation is on in workflow.json and this epic started without isolation; start a new epic to run it in a container." : undefined;
+	}
+	if (current.sandbox.mode !== "container") return paused(current.status);
+	if (epicEngine && current.engine && epicEngine !== current.engine) return paused(`not isolated: this epic's work is in ${epicEngine}'s volume`);
 	return undefined;
 }
 
-/** A paused container epic's sandbox: every call fails with why, so its work never falls back to the host. */
+/** Why the session's own agents (a new epic, the rubber duck, the task tool) cannot run now, if they cannot. */
+export function sessionSandboxProblem(current: Chosen, requireIsolation: boolean): string | undefined {
+	if (!requireIsolation || current.sandbox.mode === "container") return undefined;
+	return `requireIsolation is on in workflow.json and agents are not isolated (${current.status}).`;
+}
+
+/** A paused container epic's sandbox: every call throws SandboxPaused, so its work never falls back to the host. */
 export class PausedSandbox implements Sandbox {
 	readonly mode = "container";
+	readonly lost = true;
 
 	constructor(private readonly why: string) {}
 
@@ -141,42 +169,42 @@ export class PausedSandbox implements Sandbox {
 	}
 
 	async runCommand(): Promise<CommandResult> {
-		return { code: null, output: this.why, timedOut: false };
+		throw new SandboxPaused(this.why);
 	}
 
 	async git(): Promise<ToolOutput> {
-		return { stdout: "", stderr: "", error: new Error(this.why) };
+		throw new SandboxPaused(this.why);
 	}
 
 	async createWorktree(): Promise<Tree> {
-		throw new Error(this.why);
+		throw new SandboxPaused(this.why);
 	}
 
 	async removeWorktree(): Promise<string | undefined> {
-		return this.why;
+		throw new SandboxPaused(this.why);
 	}
 
 	async exportBranch(): Promise<void> {
-		throw new Error(this.why);
+		throw new SandboxPaused(this.why);
 	}
 
 	async launchPi(): Promise<PiLaunch> {
-		throw new Error(this.why);
+		throw new SandboxPaused(this.why);
 	}
 
 	// A run keeps the sandbox it started in, and stops through that.
 	async stopRun(): Promise<void> {}
 
 	async seedEpic(): Promise<void> {
-		throw new Error(this.why);
+		throw new SandboxPaused(this.why);
 	}
 
 	async syncEpic(): Promise<string[]> {
-		throw new Error(this.why);
+		throw new SandboxPaused(this.why);
 	}
 
 	toSandboxPath(): string {
-		throw new Error(this.why);
+		throw new SandboxPaused(this.why);
 	}
 }
 

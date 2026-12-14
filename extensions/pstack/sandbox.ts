@@ -9,6 +9,14 @@ import { epicDir } from "./store.ts";
 
 export type SandboxMode = "plain" | "container";
 
+/**
+ * The sandbox cannot be used now: its engine stopped answering, or the epic is paused. Nothing ran, so no result, round
+ * or failure is recorded for it.
+ */
+export class SandboxPaused extends Error {
+	override name = "SandboxPaused";
+}
+
 export interface Tree {
 	branch: string;
 	dir: string;
@@ -22,8 +30,11 @@ export interface PiLaunch {
 	cleanup(): void;
 }
 
+/** Every method but status and stopRun throws SandboxPaused when the sandbox cannot be used. */
 export interface Sandbox {
 	readonly mode: SandboxMode;
+	/** True once its engine stopped answering: every call throws SandboxPaused from then on. */
+	readonly lost?: boolean;
 	status(): string;
 	runCommand(command: string, dir: string, timeoutMs: number): Promise<CommandResult>;
 	/** A local, credential-free git read in an agent tree (status, rev-list, rev-parse). */

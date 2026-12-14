@@ -11,7 +11,7 @@ import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult, IssueDraft } from "./results.ts";
 import { parseRole, type Role } from "./roles.ts";
-import type { Sandbox, Tree } from "./sandbox.ts";
+import { type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
 import { findStep } from "./steps.ts";
 import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
@@ -120,9 +120,9 @@ export class Effects {
 		return lines;
 	}
 
-	/** True while a test run, check or PR is under way: it may be using the sandbox. */
-	busy(): boolean {
-		return this.inFlight.size > 0;
+	/** The pause text when `error` is SandboxPaused: nothing ran, so nothing is recorded. Undefined for any other error. */
+	private pausedBy(error: unknown): string | undefined {
+		return error instanceof SandboxPaused ? (this.host.sandboxProblem() ?? error.message) : undefined;
 	}
 
 	private async once(story: string, kind: "run-tests" | "run-check" | "open-pr", work: () => Promise<string[]>): Promise<string[]> {
@@ -161,7 +161,17 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: no test command could be found in ${s.worktree}.` : `Story ${id} has no worktree, so its tests cannot run.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, false, "no test command");
 		} else {
-			const run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
+			let run: CommandResult;
+			try {
+				run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
+			} catch (error) {
+				const why = this.pausedBy(error);
+				if (why) return [`Story ${id}: its tests did not run: ${why}`];
+				throw error;
+			}
+			// The engine went away while they ran: the result says nothing about the code.
+			const lost = this.host.sandboxProblem();
+			if (lost) return [`Story ${id}: its tests did not run: ${lost}`];
 			const passed = run.code === 0 && !run.timedOut;
 			lead = `Story ${id}: \`${command}\` ${passed ? "passed" : run.timedOut ? "timed out after 10 minutes" : `failed (exit ${run.code})`}.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, passed, run.output);
@@ -188,10 +198,20 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: the ${stepId} step has no command.` : `Story ${id} has no worktree, so its ${stepId} check cannot run.`;
 			step = record(false, "", `no ${stepId} command`);
 		} else {
-			const run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
+			let run: CommandResult;
+			let left: string | undefined;
+			try {
+				run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
+				// A check must not write files: they would block the push, or go out in the PR.
+				left = run.code === 0 && !run.timedOut ? await this.dirtyProblem(s.worktree) : undefined;
+			} catch (error) {
+				const why = this.pausedBy(error);
+				if (why) return [`Story ${id}: its ${stepId} check did not run: ${why}`];
+				throw error;
+			}
+			const lost = this.host.sandboxProblem();
+			if (lost) return [`Story ${id}: its ${stepId} check did not run: ${lost}`];
 			const passed = run.code === 0 && !run.timedOut;
-			// A check must not write files: they would block the push, or go out in the PR.
-			const left = passed ? await this.dirtyProblem(s.worktree) : undefined;
 			lead = `Story ${id}: \`${command}\` ${left ? "exited 0 but left files behind" : passed ? "passed" : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : `failed (exit ${run.code})`}.`;
 			const output = left ? `the check left files behind (${left}); a check must not write tracked or untracked files` : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : run.output;
 			step = record(passed && !left, output);
@@ -292,12 +312,19 @@ export class Effects {
 		const s = storyOf(state, id);
 		if (!s) return [];
 		if (!s.branch || !s.worktree || !s.base) return [`Story ${id} has no branch, so no PR was opened.`];
+		const notPushed = (why: string) =>
+			`Story ${id}: not pushed: ${why} A push first exports the story's branch from the sandbox, so its PR waits too. The story stays at ${s.stage}; once the epic can run, ask the user to type /story ${id} retry.`;
 		const paused = this.host.sandboxProblem();
-		if (paused) {
-			return [`Story ${id}: not pushed: ${paused} A push first exports the story's branch from the sandbox, so its PR waits too. The story stays at ${s.stage}; once the epic can run, ask the user to type /story ${id} retry.`];
-		}
+		if (paused) return [notPushed(paused)];
 		// Never push a dirty tree, and never open a PR with nothing in it.
-		const problem = await this.worktreeProblem(s);
+		let problem: string | undefined;
+		try {
+			problem = await this.worktreeProblem(s);
+		} catch (error) {
+			const why = this.pausedBy(error);
+			if (why) return [notPushed(why)];
+			throw error;
+		}
 		if (problem && draft) return [`Story ${id}: no draft PR: ${problem}.`];
 		if (problem) {
 			return [`Story ${id}: not pushed: ${problem}. The story stays at ${s.stage}. Have the work committed (or the stray files removed) in ${s.worktree}, then ask the user to type /story ${id} retry.`];
@@ -322,6 +349,8 @@ export class Effects {
 				url = await this.deps.openPr({ cwd: this.host.mainRoot(), branch: s.branch, base: s.base as string, title: s.spec.title, body, draft });
 			}
 		} catch (error) {
+			const why = this.pausedBy(error);
+			if (why) return [...notes, notPushed(why)];
 			const retry = draft ? "" : ` Fix the cause (gh auth status, the origin remote), then ask the user to type /story ${id} retry.`;
 			return [...notes, `Story ${id}: the ${draft ? "draft " : ""}PR could not be opened: ${errorText(error)} The story stays at ${s.stage}.${retry}`];
 		}
@@ -360,7 +389,7 @@ export class Effects {
 	/** A new worktree for the story. A single dependency's branch is its base, else the default branch, fetched first. */
 	async makeWorktree(id: string, s: StoryState, runId: string): Promise<{ branch: string; dir: string; base: string; start?: string; note?: string }> {
 		const paused = this.host.sandboxProblem();
-		if (paused) throw new Error(paused);
+		if (paused) throw new SandboxPaused(paused);
 		const state = this.host.epic() as EpicState;
 		const root = this.host.mainRoot();
 		let base: string;
@@ -393,15 +422,16 @@ export class Effects {
 		return { ...made, base, start, note };
 	}
 
-	/** Brings the story's branch from its tree into the host repo. Returns why it could not, or undefined. */
+	/** Brings the story's branch from its tree into the host repo. Returns why it could not, or undefined; throws SandboxPaused. */
 	async exportBranch(id: string, s: StoryState): Promise<string | undefined> {
 		if (!s.branch || !s.worktree) return undefined;
 		const paused = this.host.sandboxProblem();
+		if (paused) throw new SandboxPaused(paused);
 		try {
-			if (paused) throw new Error(paused);
 			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
 			return undefined;
 		} catch (error) {
+			if (error instanceof SandboxPaused) throw error;
 			return `Story ${id}: could not export branch ${s.branch} to the host repo: ${errorText(error).replace(/[.\s]*$/, "")}. It is exported again before its push.`;
 		}
 	}
@@ -410,8 +440,14 @@ export class Effects {
 	async removeWorktree(dir: string, branch: string): Promise<string[]> {
 		const paused = this.host.sandboxProblem();
 		if (paused) return [`Could not remove worktree ${dir}: ${paused}`];
-		const failed = await this.host.sandbox().removeWorktree(this.host.mainRoot(), { branch, dir });
-		return failed ? [failed] : [];
+		try {
+			const failed = await this.host.sandbox().removeWorktree(this.host.mainRoot(), { branch, dir });
+			return failed ? [failed] : [];
+		} catch (error) {
+			const why = this.pausedBy(error);
+			if (why) return [`Could not remove worktree ${dir}: ${why}`];
+			throw error;
+		}
 	}
 
 	userAgentsDir(): string {
@@ -523,7 +559,14 @@ export class Effects {
 		if (s.worktree && s.branch) {
 			// Closing the PR and issue needs only the host; the worktree needs the sandbox.
 			const paused = this.host.sandboxProblem();
-			const failed = paused ? `Could not remove worktree ${s.worktree}: ${paused}` : await this.host.sandbox().removeWorktree(root, { branch: s.branch, dir: s.worktree });
+			let failed: string | undefined;
+			try {
+				failed = paused ? `Could not remove worktree ${s.worktree}: ${paused}` : await this.host.sandbox().removeWorktree(root, { branch: s.branch, dir: s.worktree });
+			} catch (error) {
+				const why = this.pausedBy(error);
+				if (!why) throw error;
+				failed = `Could not remove worktree ${s.worktree}: ${why}`;
+			}
 			lines.push(...(failed ? [failed] : [`Removed worktree ${s.worktree}.`, `Deleted local branch ${s.branch}.`]));
 		}
 		return lines;

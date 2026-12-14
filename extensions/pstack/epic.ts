@@ -17,6 +17,7 @@ import {
 } from "./results.ts";
 import type { NormalizedReview } from "./review.ts";
 import { slugify } from "./runner.ts";
+import type { Engine } from "./engine.ts";
 import type { SandboxMode } from "./sandbox.ts";
 import {
 	agentsOf,
@@ -98,6 +99,8 @@ export interface EpicState extends Track {
 	createdAt: number;
 	/** Where the epic's agents run, fixed when it starts: its code lives in the container's volume or on the host. Missing means plain. */
 	isolation?: SandboxMode;
+	/** A container epic's engine: its work is in that engine's volume, so another engine cannot run it. */
+	engine?: Engine;
 }
 
 export type Effect =
@@ -159,7 +162,7 @@ function firstStage(state: EpicState): string {
 	return (state.steps.story.find((step) => appliesTo(step, state.size, false)) as WorkflowStep).id;
 }
 
-export function startEpic(name: string, size: EpicSize, now: number, steps: Steps, isolation: SandboxMode = "plain"): EpicState {
+export function startEpic(name: string, size: EpicSize, now: number, steps: Steps, isolation: SandboxMode = "plain", engine?: Engine): EpicState {
 	const state: EpicState = {
 		slug: `${isoDate(now)}-${slugify(name)}`,
 		name,
@@ -175,6 +178,7 @@ export function startEpic(name: string, size: EpicSize, now: number, steps: Step
 		createdAt: now,
 		isolation,
 	};
+	if (isolation === "container" && engine) state.engine = engine;
 	// With no project step before the stories, the epic waits at awaiting-approval, already approved (a tiny epic), and its first spawn moves it on.
 	const first = phaseAfter(state, -1);
 	state.phase = first === "running" ? "awaiting-approval" : first;
@@ -454,6 +458,17 @@ function failRound(draft: EpicState, story: string | undefined, at: string, head
 		),
 	);
 	return effects;
+}
+
+/**
+ * Records the exit of a run whose sandbox could not be used (its engine stopped answering, say): what it did cannot be
+ * checked, so it counts for nothing. No round, no no-result count; the story stays where it was.
+ */
+export function recordPaused(state: EpicState, stage: string, story: string | undefined, runId: string, why: string): Step {
+	const ignored = unknownRun(state, story, runId);
+	if (ignored) return ignored;
+	const draft = finishRun(state, story, runId);
+	return { state: draft, effects: [notify(`${label(stage, story)} was not recorded: ${why} Spawn ${roleName(draft, stage)} again once the epic can run.`)] };
 }
 
 /** Records the exit of a non-review run. A review run that ended without a result also comes here. */

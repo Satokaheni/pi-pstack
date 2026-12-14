@@ -272,11 +272,6 @@ export class SubagentManager {
 		return this.runs.filter((run) => run.status === "running");
 	}
 
-	/** True while a run started in `sandbox` is live. */
-	uses(sandbox: Sandbox): boolean {
-		return [...this.processes.values()].some((live) => live.sandbox === sandbox);
-	}
-
 	/** Record a PR's state on every run that links to it. */
 	setPrState(url: string, state: PrState): void {
 		let changed = false;
