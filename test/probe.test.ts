@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TOKEN_VARS } from "../extensions/pstack/credentials.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "../extensions/pstack/probe.ts";
-import { mountRoots, TOKEN_VARS as PROBE_TOKEN_VARS } from "../sandbox/probe.mjs";
+import { mountsToWalk, mountTable, TOKEN_VARS as PROBE_TOKEN_VARS, walkMounts } from "../sandbox/probe.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const base = mkdtempSync(join(tmpdir(), "pstack-probe-"));
@@ -45,7 +46,7 @@ test("canaryPathEnv gives the canary's host path with forward slashes and no dri
 	assert.equal(canaryPathEnv("/home/z"), "home/z/.pi/agent/pstack/canary");
 });
 
-test("mountRoots keeps bind mounts and drops the overlay root, pseudo filesystems and engine volumes", () => {
+test("mountsToWalk sweeps every mount but kernel ones for sockets, and host binds for credential paths", () => {
 	const info = [
 		"612 540 0:52 / / rw,relatime master:1 - overlay overlay rw,lowerdir=/x",
 		"613 612 0:55 / /proc rw,nosuid - proc proc rw",
@@ -63,9 +64,87 @@ test("mountRoots keeps bind mounts and drops the overlay root, pseudo filesystem
 		"625 619 8:1 /home/zach/Work/my\\040repo/sub /src/sub ro - ext4 /dev/sda1 rw",
 		"626 613 0:56 /null /proc/kcore rw - tmpfs tmpfs rw",
 		"627 612 0:61 / /mnt/my\\040host rw - 9p drvfs rw",
+		"628 612 0:25 /user/1000 /run/user/1000 rw - tmpfs tmpfs rw",
+		"629 612 0:25 /docker.sock /var/run/docker.sock rw - tmpfs tmpfs rw",
 		"",
 	].join("\n");
-	assert.deepEqual(mountRoots(info), ["/etc/hostname", "/mnt/my host", "/outbox", "/src"]);
+	const table = mountTable(info);
+	assert.deepEqual(table.find((mount) => mount.point === "/src"), { root: "/home/zach/Work/my repo", point: "/src", options: ["ro", "relatime"], type: "ext4" });
+	const walk = mountsToWalk(table);
+	// point -> whether credential paths are searched there (every listed mount is swept for sockets).
+	assert.deepEqual(Object.fromEntries(walk.map((mount) => [mount.point, mount.credentials])), {
+		"/dev": false,
+		"/src": true,
+		"/work": false,
+		"/cache": false,
+		"/outbox": true,
+		"/etc/hostname": true,
+		"/tmp": false,
+		"/src/sub": true,
+		"/proc/kcore": false,
+		"/mnt/my host": true,
+		"/run/user/1000": true,
+		"/var/run/docker.sock": true,
+		"/run": false,
+		"/var/run": false,
+	});
+	assert.equal(walk.find((mount) => mount.point === "/src/sub")?.root, "/home/zach/Work/my repo/sub");
+});
+
+test("credential paths are matched by host name too, and a credential-named link counts without being followed", () => {
+	const keys = mkdtempSync(join(base, "keys-"));
+	const file = join(base, "bound-gitconfig");
+	writeFileSync(file, "[user]\n");
+	const named = mkdtempSync(join(base, "named-"));
+	mkdirSync(join(named, ".config", "git"), { recursive: true });
+	writeFileSync(join(named, ".config", "git", "credentials"), "x");
+	writeFileSync(join(named, ".netrc"), "x");
+	let link: string | undefined = join(named, ".git-credentials");
+	try {
+		symlinkSync(join(named, "nowhere"), link);
+	} catch {
+		link = undefined; // Windows without symlink rights
+	}
+	const found: string[] = [];
+	walkMounts(
+		[
+			{ point: keys, root: "/home/z/.ssh", credentials: true },
+			{ point: file, root: "/home/z/.gitconfig", credentials: true },
+			{ point: named, root: "/home/z/stuff", credentials: true },
+		],
+		1000,
+		found,
+	);
+	const expected = [`${keys} is readable`, `${file} is readable`, `${join(named, ".config", "git", "credentials")} is readable`, `${join(named, ".netrc")} is readable`];
+	if (link) expected.push(`${link} is readable`);
+	assert.deepEqual(found.sort(), expected.sort());
+	const sweptOnly: string[] = [];
+	walkMounts([{ point: named, root: undefined, credentials: false }], 1000, sweptOnly);
+	assert.deepEqual(sweptOnly, [], "a socket-only sweep ignores credential names");
+});
+
+test("a socket under a mount is reported", async (t) => {
+	const dir = mkdtempSync(join(base, "sock-"));
+	const path = join(dir, "agent.sock");
+	const server = createServer();
+	const listening = await new Promise<boolean>((done) => {
+		server.once("error", () => done(false));
+		server.listen(path, () => done(true));
+	});
+	try {
+		let isSocket = false;
+		try {
+			isSocket = listening && lstatSync(path).isSocket();
+		} catch {
+			// no socket file
+		}
+		if (!isSocket) return t.skip("node cannot make a unix socket file here");
+		const other = mkdtempSync(join(base, "other-home-"));
+		const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: dir });
+		assert.deepEqual(found, [`${path} is a socket`]);
+	} finally {
+		server.close();
+	}
 });
 
 // A PATH that has git but never gh: the test must not run gh.
@@ -128,6 +207,13 @@ test("the probe finds a planted token, a .git-credentials file and a canary", ()
 	assert.deepEqual(readdirSync(src).sort(), [".env", ".git", ".gitignore", "readme.md"], "the write test removes its file");
 });
 
+test("engine and agent sockets named in the environment are found", () => {
+	const other = mkdtempSync(join(base, "other-home-"));
+	const clean = mkdtempSync(join(base, "clean-"));
+	const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: clean, DOCKER_HOST: "unix:///x", CONTAINER_HOST: "unix:///y", GPG_AGENT_INFO: "/z" });
+	assert.deepEqual(found, ["DOCKER_HOST is set", "CONTAINER_HOST is set", "GPG_AGENT_INFO is set"]);
+});
+
 test("the probe finds the canary under whichever ancestor of home is mounted, at its exact path only", () => {
 	const tmp = mkdtempSync(join(base, "mounted-"));
 	const home = join(tmp, "fakehome");
@@ -180,4 +266,42 @@ test("a token in a remote URL is a credential; an ssh or plain https remote is n
 		const found = runProbe({ ...env, PSTACK_PROBE_ROOTS: src, PSTACK_PROBE_SRC: src });
 		assert.equal(found.includes("a credential in /src's git config"), credential, `${url}: ${JSON.stringify(found)}`);
 	}
+	for (const [key, value] of [
+		["remote.origin.pushurl", "https://me:tok@github.com/o/r"],
+		["submodule.lib.url", "https://me:tok@github.com/o/lib"],
+		["user.note", "ghs_abcdefabcdef"],
+	]) {
+		const src = gitRepo();
+		execFileSync("git", ["-C", src, "config", key, value], { stdio: "ignore" });
+		const found = runProbe({ ...env, PSTACK_PROBE_ROOTS: src, PSTACK_PROBE_SRC: src });
+		assert.ok(found.includes("a credential in /src's git config"), `${key}: ${JSON.stringify(found)}`);
+	}
+});
+
+test("an untracked file that is not ignored is scanned for a token too", () => {
+	const src = gitRepo();
+	writeFileSync(join(src, "notes.txt"), "token ghu_abcdefabcdef\n");
+	const other = mkdtempSync(join(base, "other-home-"));
+	const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: src, PSTACK_PROBE_SRC: src });
+	assert.ok(found.includes(`a GitHub token in ${join(src, "notes.txt")}`), JSON.stringify(found));
+});
+
+test("a mount nested at node_modules is checked on its own, for the canary and by the walk", () => {
+	const root = mkdtempSync(join(base, "nested-"));
+	const nested = join(root, "node_modules");
+	// The nested mount is the host's /home/z: the canary is at its exact path only under the nested mount point.
+	const env = { PSTACK_CANARY: writeCanary(nested), PSTACK_CANARY_PATH: canaryPathEnv("/home/z") };
+	mkdirSync(join(nested, ".ssh"));
+	// As a plain folder, node_modules is skipped by the walk; as a mount point it is walked.
+	assert.deepEqual(runProbe({ ...env, PSTACK_PROBE_ROOTS: root }), []);
+	assert.deepEqual(runProbe({ ...env, PSTACK_PROBE_ROOTS: [root, nested].join(delimiter) }), ["the host home is mounted", `${join(nested, ".ssh")} is readable`]);
+});
+
+test("the test overrides are ignored inside a container", (t) => {
+	if (existsSync("/proc/self/mountinfo")) return t.skip("this host has a real mountinfo, which the probe would walk");
+	const planted = mkdtempSync(join(base, "planted-"));
+	writeFileSync(join(planted, ".git-credentials"), "x");
+	const found = runProbe({ PSTACK_IN_SANDBOX: "1", PSTACK_PROBE_ROOTS: planted, PSTACK_CANARY: "0123456789abcdef0123", PSTACK_CANARY_PATH: "home/z/.pi/agent/pstack/canary" });
+	assert.ok(!found.some((phrase) => phrase.includes(planted)), JSON.stringify(found));
+	assert.ok(found.some((phrase) => phrase.startsWith("no answer from the mount scan")), JSON.stringify(found));
 });

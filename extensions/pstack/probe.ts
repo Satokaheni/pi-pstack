@@ -1,6 +1,6 @@
 // The host side of the isolation probe (sandbox/probe.mjs): the canary it looks for, and what its answer means.
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Engine } from "./engine.ts";
 
@@ -22,6 +22,8 @@ export function writeCanary(home: string): string {
 	mkdirSync(dirname(file), { recursive: true });
 	const token = randomBytes(16).toString("hex");
 	writeFileSync(file, token, { mode: 0o600 });
+	// mode only applies when the file is created.
+	chmodSync(file, 0o600);
 	return token;
 }
 
