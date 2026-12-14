@@ -36,10 +36,10 @@ import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts"
 import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
-import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, type Step as WorkflowStep } from "./steps.ts";
+import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 import { ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
-import { DEFAULT_WORKFLOW, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, EPIC_PAUSED, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
 
 export interface RoleTaskParams {
 	role: string;
@@ -133,12 +133,19 @@ export class Orchestrator {
 
 	/**
 	 * Reads workflow.json and the role files again, so edits apply without a restart. Throws on a bad file.
-	 * A writer subagent can edit these files too, so a change to the approval gate, the orchestrator's tools or a role's
-	 * model is shown to the user.
+	 * While an epic is active its stored steps run, so a step rule the file breaks does not stop it; a file that does not
+	 * parse or fit the schema pauses it. A writer subagent can edit these files too, so a change to the approval gate,
+	 * the orchestrator's tools or a role's model is shown to the user.
 	 */
 	private settings(): { config: WorkflowConfig; roles: Map<string, Role> } {
 		const dirs = this.dirs();
-		this.config = loadWorkflow(dirs);
+		const active = this.epic !== undefined && this.epic.phase !== "done";
+		try {
+			this.config = loadWorkflow(dirs, { stepRules: !active });
+		} catch (error) {
+			if (active) throw new Error(`${errorText(error).replace(/\.$/, "")}. ${EPIC_PAUSED}`);
+			throw error;
+		}
 		const roles = loadRoles(dirs);
 		this.noticeSettingChanges(roles);
 		return { config: this.config, roles };
@@ -586,6 +593,9 @@ export class Orchestrator {
 		if (params.size === "epic" && !steps.project.some((step) => step.kind === "split" && appliesTo(step, "epic", false))) {
 			return "This workflow has no split step, so it runs tiny and small changes only.";
 		}
+		// While an epic is active the file's steps load unchecked; a new epic takes only steps that pass every rule.
+		const invalid = workflowProblems(steps);
+		if (invalid.length > 0) return `Refused: no epic was started. The workflow does not load: ${invalid.join("; ")}.`;
 		const problems = agentProblems(steps, roles);
 		if (problems.length > 0) return `Refused: the workflow names agents with no role file, so no epic was started: ${problems.join("; ")}.`;
 		const active = this.epic && this.epic.phase !== "done" ? this.epic : loadActiveEpic(root).epic;

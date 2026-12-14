@@ -130,9 +130,15 @@ export function parseWorkflow(json: string, source: string): WorkflowConfig {
 	return checked(layer(DEFAULT_FILE, json, source), [source]);
 }
 
-/** Layers every workflow.json in `dirs` (most specific first) over the defaults, the last dir lowest. */
-export function loadWorkflow(dirs: string[]): WorkflowConfig {
+/** What pstack says when workflow.json does not parse, or fails its schema, while an epic is active. */
+export const EPIC_PAUSED = "The active epic is paused until workflow.json loads: fix the file, and the epic goes on with the steps it started with.";
+
+/**
+ * Layers every workflow.json in `dirs` (most specific first) over the defaults, the last dir lowest.
+ * With `stepRules: false` the step lists are not checked: an active epic runs its stored steps and takes only the other settings.
+ */
+export function loadWorkflow(dirs: string[], { stepRules = true }: { stepRules?: boolean } = {}): WorkflowConfig {
 	const files = dirs.map((dir) => path.join(dir, "workflow.json")).filter((file) => fs.existsSync(file));
 	const merged = files.reduceRight((base, file) => layer(base, fs.readFileSync(file, "utf8"), file), DEFAULT_FILE);
-	return checked(merged, files);
+	return stepRules ? checked(merged, files) : toConfig(merged);
 }

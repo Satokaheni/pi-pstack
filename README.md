@@ -275,7 +275,7 @@ When an epic starts, pstack also checks that every agent the workflow names has 
 ### Layers and running epics
 
 - **Files layer.** The package default comes first, then `~/.pi/agent/pstack/workflow.json`, then the repo's `.pi/pstack/workflow.json`, each over the one before. Settings merge field by field. The `project` and `story` lists replace whole: a file that has one replaces that list, and a file without it keeps the list below it. So a repo can turn on `autoMode` and keep the machine's steps. The rules run on the merged result, and an error names every file used, most specific first.
-- **An epic keeps the steps it started with.** It stores a copy of the workflow, so editing the file mid-epic changes only new epics. While an epic is active, the orchestrator is shown that epic's copy.
+- **An epic keeps the steps it started with.** It stores a copy of the workflow, so editing the file mid-epic changes only new epics. While an epic is active, the orchestrator is shown that epic's copy. A file that breaks a step rule mid-epic doesn't stop the active epic: it runs its stored steps and takes the other settings from the file, and no new epic starts until the file is fixed. A file that isn't valid JSON or doesn't fit the schema pauses the active epic: pstack spawns no role until the file loads.
 - **The old format is refused.** A file with `roles`, `maxRounds` or the `trackIssues`, `interrogateRisky` and `curator` switches won't load. Move each into the steps: a role becomes a step's `agent`, a round limit its `rounds`, and a switch whether the step is in the list. `interrogateRisky` is the `interrogate` review step with `"when": "risky"`.
 
 ## Cheap test runs

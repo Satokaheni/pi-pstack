@@ -40,7 +40,7 @@ import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
-import { DEFAULT_WORKFLOW, DUCK_STAGE, loadWorkflow } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
@@ -120,16 +120,26 @@ function replanDescription(home: string): string {
  * otherwise the repository's workflow.json. A file that does not load is reported either way.
  */
 function workflowSection(cwd: string, home: string, epicSteps: Steps | undefined): string {
+	const dirs = configDirs(mainCheckoutRoot(cwd), home, PKG_DIR);
 	let steps: Steps | undefined;
 	let error: string | undefined;
 	try {
-		steps = loadWorkflow(configDirs(mainCheckoutRoot(cwd), home, PKG_DIR)).steps;
+		steps = loadWorkflow(dirs).steps;
 	} catch (caught) {
 		error = caught instanceof Error ? caught.message : String(caught);
 	}
 	if (epicSteps) {
 		const lines = [workflowBrief(epicSteps), "", "These are the steps the active epic started with. Edits to workflow.json apply to the next epic."];
-		if (error) lines.push(`workflow.json does not load: ${error}`, "Fix workflow.json before starting another epic.");
+		if (error) {
+			// A step rule the file breaks matters only to the next epic; a file that does not parse stops the active one too.
+			let paused = false;
+			try {
+				loadWorkflow(dirs, { stepRules: false });
+			} catch {
+				paused = true;
+			}
+			lines.push(`workflow.json does not load: ${error}`, paused ? EPIC_PAUSED : "Fix workflow.json before starting another epic.");
+		}
 		return lines.join("\n");
 	}
 	if (steps) return workflowBrief(steps);

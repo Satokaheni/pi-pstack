@@ -637,3 +637,30 @@ test("a broken workflow during an epic still lists the epic's steps and speaks o
 	assert.match(section, /Fix workflow\.json before starting another epic\./);
 	assert.doesNotMatch(section, /before starting an epic/);
 });
+
+// ---- workflow.json edited mid-epic ----
+
+test("a workflow.json that breaks a step rule mid-epic does not stop the active epic", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
+	const { start, tool } = setup();
+	await start();
+	writeWorkflow({ story: DEFAULT_STEPS.story.filter((s) => s.kind !== "pr") });
+	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
+	const refused = await tool("epic", { action: "start", name: "Another", size: "small" });
+	assert.match(refused, /Refused/);
+});
+
+test("a workflow.json that does not parse mid-epic pauses the active epic", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
+	const { start, tool, emit, ctx, manager } = setup();
+	await start();
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), "{ not json");
+	const text = await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" });
+	assert.match(text, /invalid JSON/);
+	assert.match(text, /The active epic is paused until workflow\.json loads/);
+	assert.equal(manager.started.length, 0);
+	const section = await pstackSection(emit, ctx);
+	assert.match(section, /The active epic is paused until workflow\.json loads/);
+	assert.doesNotMatch(section, /before starting another epic/);
+});

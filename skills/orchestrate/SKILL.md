@@ -44,7 +44,7 @@ When torn between two sizes, pick the larger. A question that changes no code (e
 
 ## 2. The steps
 
-The extension adds a section to your prompt, "This repository's workflow". It lists the workflow's steps in order: the project steps, run once per epic, then the story steps, run for each story. Each line gives the step's id, kind and agents, and where a failure sends the work. Follow that section. Never invent, skip or reorder a step. The extension refuses a step out of order and names the step that is ready instead. If the section says the workflow does not load, tell the user to fix `workflow.json`, and start no epic.
+The extension adds a section to your prompt, "This repository's workflow". It lists the workflow's steps in order: the project steps, run once per epic, then the story steps, run for each story. Each line gives the step's id, kind and agents, and where a failure sends the work. Follow that section. Never invent, skip or reorder a step. The extension refuses a step out of order and names the step that is ready instead. If the section says the workflow does not load, tell the user to fix `workflow.json`, and start no epic. If it says the active epic is paused, spawn nothing until the user fixes the file.
 
 Spawn a step's agents with `task` and `role`, one run per agent. A story review step with several agents (a panel) runs them in parallel. Project steps have one agent each. What the brief gives depends on the step's kind:
 
