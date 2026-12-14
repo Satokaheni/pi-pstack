@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { storyTestCommand, type EpicState, type StoryState } from "./epic.ts";
 import type { Role } from "./roles.ts";
-import { failTarget, findStep, type Step as WorkflowStep, type StepKind, type Steps } from "./steps.ts";
+import { agentsOf, failTarget, findStep, type Step as WorkflowStep, type StepKind, type Steps } from "./steps.ts";
 import { epicDir } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
@@ -118,6 +118,43 @@ export function extensionFacts(input: FactsInput): string {
 		);
 	}
 	return lines.join("\n");
+}
+
+function stepLine(step: WorkflowStep): string {
+	const agents = agentsOf(step);
+	const parts = [step.id, step.kind, agents.length > 0 ? agents.join(" and ") : "the extension"];
+	if (step.onFail !== undefined) parts.push(`on fail: ${step.onFail}`);
+	if (step.sizes !== undefined) parts.push(`sizes: ${step.sizes.join(", ")}`);
+	if (step.when === "risky") parts.push("risky stories only");
+	if (step.command !== undefined) parts.push(`runs: ${step.command}`);
+	return parts.join(" — ");
+}
+
+const SAFETY_RULES =
+	"Safety rules, enforced in code whatever the file says: no step merges a PR; the user merges. " +
+	"For small and epic work, nothing past planning runs before the plan is approved, and a story runs a plan step and then a proof step before its PR. " +
+	"Cleanup runs only after the proof. " +
+	"No harness gets built unless the accepted plan makes the case for it. " +
+	"Only issues steps get the user's GitHub credentials. " +
+	"Every decision you put to the user goes through a rubber duck first. " +
+	"The workflow file is never an agent's to change: the extension refuses a curator edit to it.";
+
+/** The orchestrator's view of the loaded workflow: every step in order, then the safety rules. */
+export function workflowBrief(steps: Steps): string {
+	const list = (items: WorkflowStep[]) => (items.length > 0 ? items.map(stepLine) : ["(none)"]);
+	return [
+		"## This repository's workflow",
+		"",
+		`These are the steps from workflow.json, in order. The extension refuses a step out of order. Follow them. Never add, skip or reorder a step. A step with sizes runs only for those sizes. Each line reads: id — kind — agents ("the extension" when it runs the step itself) — then any of on fail, sizes, risky stories only, and the command a check runs.`,
+		"",
+		"Project steps, once per epic:",
+		...list(steps.project),
+		"",
+		"Story steps, for each story:",
+		...list(steps.story),
+		"",
+		SAFETY_RULES,
+	].join("\n");
 }
 
 /** The PR body's review section. */

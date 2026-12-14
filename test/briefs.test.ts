@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { extensionFacts } from "../extensions/pstack/briefs.ts";
+import { extensionFacts, workflowBrief } from "../extensions/pstack/briefs.ts";
 import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
@@ -79,4 +79,21 @@ test("the default workflow pins which steps get the test command and the sandbox
 		assert.equal(text.includes("Test command:"), testCommand.includes(id), `${id}: test command`);
 		assert.equal(text.includes("Allowed sandbox targets"), sandbox.includes(id), `${id}: sandbox line`);
 	}
+});
+
+test("workflowBrief lists the steps in order", () => {
+	const text = workflowBrief(SMALL);
+	assert.match(text, /^## This repository's workflow/);
+	const lines = text.split("\n");
+	const lint = lines.find((line) => line.startsWith("lint "));
+	assert.ok(lint, text);
+	for (const part of ["check", "the extension", "npm run lint"]) assert.ok(lint.includes(part), `${part} in ${lint}`);
+	assert.equal(lint, "lint — check — the extension — on fail: code — runs: npm run lint");
+	const ids = lines.map((line) => line.split(" — ")[0]).filter((id) => [...SMALL.project, ...SMALL.story].some((step) => step.id === id));
+	assert.deepEqual(ids, ["approval", "plan", "code", "lint", "review", "proof", "pr"]);
+	assert.ok(lines.includes("plan — plan — planner — sizes: small, epic"), text);
+	const interrogate = workflowBrief(DEFAULT_STEPS).split("\n").find((line) => line.startsWith("interrogate "));
+	assert.equal(interrogate, "interrogate — review — interrogator-a and interrogator-b — on fail: code — sizes: small, epic — risky stories only");
+	assert.match(text, /merge/i);
+	assert.match(text, /rubber duck/);
 });

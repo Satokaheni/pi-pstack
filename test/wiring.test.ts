@@ -567,3 +567,35 @@ test("/replan goes back to the workflow's spec or split step by id", async () =>
 	await command("replan", "stories");
 	assert.equal(readState(state.slug).phase, "stories");
 });
+
+// ---- the orchestrator's prompt ----
+
+async function pstackSection(emit: (event: string, payload: unknown, ctx: unknown) => Promise<unknown>, ctx: unknown): Promise<string> {
+	const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+	await emit("before_agent_start", event, ctx);
+	return event.systemPromptOptions.sections.pstack;
+}
+
+test("orchestrator mode adds the workflow to the system prompt", async () => {
+	writeWorkflow(SMALL);
+	writeRole("planner", "impl-planner");
+	writeRole("coder", "code-writer");
+	writeRole("reviewer", "code-reviewer");
+	const { start, emit, ctx, command } = setup();
+	await start();
+	const section = await pstackSection(emit, ctx);
+	assert.match(section, /This repository's workflow/);
+	assert.match(section, /lint — check — the extension — on fail: code — runs: npm run lint/);
+	await command("orchestrator", "off");
+	assert.doesNotMatch(await pstackSection(emit, ctx), /This repository's workflow/);
+});
+
+test("a broken workflow is reported in the prompt", async () => {
+	const { start, emit, ctx } = setup();
+	await start();
+	writeWorkflow({ story: DEFAULT_STEPS.story.filter((s) => s.kind !== "pr") });
+	const section = await pstackSection(emit, ctx);
+	assert.match(section, /exactly one pr step/);
+	assert.match(section, /Fix workflow\.json before starting an epic\./);
+	assert.doesNotMatch(section, /This repository's workflow/);
+});

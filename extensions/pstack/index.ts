@@ -23,6 +23,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
+import { workflowBrief } from "./briefs.ts";
 import { captureUserConfig, emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
@@ -112,6 +113,15 @@ function replanDescription(home: string): string {
 	}
 	const targets = replanTargets(steps);
 	return `Send a plan awaiting approval back to a spec or split step: /replan ${targets.join(" | ") || "<step id>"}`;
+}
+
+/** The orchestrator's view of the workflow in the session's repository, or why it does not load. */
+function workflowSection(cwd: string, home: string): string {
+	try {
+		return workflowBrief(loadWorkflow(configDirs(mainCheckoutRoot(cwd), home, PKG_DIR)).steps);
+	} catch (error) {
+		return [`The workflow does not load: ${error instanceof Error ? error.message : String(error)}`, "Fix workflow.json before starting an epic."].join("\n");
+	}
 }
 
 /**
@@ -353,7 +363,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		} else if (event.reason === "quit" || event.reason === "reload") manager?.stopAll();
 	});
 
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		const rules = modelRules();
 		const lines = [
 			`pstack is installed at ${PKG_DIR}. Its skills use Cursor tool names. Before you follow any pstack skill, read ${ADAPTER} once per session. It maps those names to Pi.`,
@@ -377,6 +387,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		if (helperTools) lines.push("", HELPER_REASON);
 		if (core) lines.push(...core.orchestrator.promptLines());
+		if (core?.orchestrator.mode) lines.push("", workflowSection(ctx.cwd, deps.home));
 		event.systemPromptOptions.sections.pstack = lines.join("\n");
 	});
 
