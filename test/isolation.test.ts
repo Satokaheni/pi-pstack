@@ -95,9 +95,9 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 	assert.match(containerfile, /"pi", "install", "npm:pi-tuck@1\.18\.1"/);
 
 	// The container: a name of its own for each choice, and host folders of its own.
-	const name = `pstack-${repoHash(w.mainRoot)}-${process.pid}-3`;
 	const run = calls.find((c) => c.args[0] === "run") as Call;
-	assert.deepEqual(valuesOf(run.args, "--name"), [name]);
+	const name = valuesOf(run.args, "--name")[0];
+	assert.match(name, new RegExp(`^pstack-${repoHash(w.mainRoot)}-${process.pid}-3-[0-9a-f]{8}$`));
 	const mounts = valuesOf(run.args, "--mount");
 	const pstack = join(w.home, ".pi", "agent", "pstack");
 	assert.ok(mounts.includes(`type=bind,src=${join(pstack, "outbox", name)},dst=/outbox`), mounts.join("\n"));
@@ -121,7 +121,6 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 });
 
 test("chooseSandbox falls back with 'not isolated: probe found <what>'", async () => {
-	const name = (w: { mainRoot: string }) => `pstack-${repoHash(w.mainRoot)}-${process.pid}-1`;
 	const cases: [Reply, string][] = [
 		[{ code: 0, stdout: '{"found":["~/.ssh is readable","GH_TOKEN is set"]}' }, "not isolated: probe found ~/.ssh is readable, GH_TOKEN is set"],
 		[{ code: 0, stdout: "Segmentation fault" }, "not isolated: probe found the probe gave no result"],
@@ -134,7 +133,8 @@ test("chooseSandbox falls back with 'not isolated: probe found <what>'", async (
 		const chosen = await chooseSandbox({ ...w, config: DEFAULT_WORKFLOW, deps: deps(), run: engine(calls, { probe }) });
 		assert.equal(chosen.status, status);
 		assert.ok(chosen.sandbox instanceof PlainSandbox);
-		const removed = calls.findIndex((c) => c.args[0] === "rm" && c.args.includes(name(w)));
+		const name = valuesOf((calls.find((c) => c.args[0] === "run") as Call).args, "--name")[0];
+		const removed = calls.findIndex((c) => c.args[0] === "rm" && c.args.includes(name));
 		assert.ok(removed > calls.findIndex((c) => c.args.includes(PROBE)), `${status}: the container that failed the probe is removed`);
 	}
 });
@@ -223,22 +223,26 @@ test("reapDeadContainers removes only dead sessions' containers and their host f
 	const w = world();
 	const hash = repoHash(w.mainRoot);
 	const pstack = join(w.home, ".pi", "agent", "pstack");
-	const own = `pstack-${hash}-${process.pid}-1`;
-	const live = `pstack-${hash}-111-1`;
-	const dead = `pstack-${hash}-222-2`;
+	// All three name forms: <pid>-<generation>-<random> now, and the older <pid>-<generation> and <pid>.
+	const own = `pstack-${hash}-${process.pid}-1-0a1b2c3d`;
+	const live = `pstack-${hash}-111-1-0a1b2c3d`;
+	const dead = `pstack-${hash}-222-2-deadbeef`;
+	const genDead = `pstack-${hash}-444-2`;
 	const oldDead = `pstack-${hash}-333`;
 	for (const name of [own, live, dead]) for (const kind of ["outbox", "briefs"]) mkdirSync(join(pstack, kind, name), { recursive: true });
+	const listing = [own, live, dead, genDead, oldDead, `pstack-ffffffffffff-222-1`, `pstack-${hash}-abc`, `pstack-${hash}-555-1-XYZ`, ""].join("\n");
 	const calls: Call[] = [];
 	const run: ExecLike = async (file, args) => {
 		calls.push({ file, args });
-		if (args[0] === "ps") return { code: 0, stdout: [own, live, dead, oldDead, `pstack-ffffffffffff-222-1`, `pstack-${hash}-abc`, ""].join("\n") };
+		if (args[0] === "ps") return { code: 0, stdout: listing };
 		return { code: 0, stdout: "" };
 	};
 	const removed = await reapDeadContainers({ enginePath: "/usr/bin/docker", home: w.home, mainRoot: w.mainRoot, run, alive: (pid) => pid === 111 });
-	assert.deepEqual(removed, [dead, oldDead]);
+	assert.deepEqual(removed, [dead, genDead, oldDead]);
 	assert.deepEqual(calls.map((c) => c.args), [
 		["ps", "-a", "--filter", `name=^pstack-${hash}-`, "--format", "{{.Names}}"],
 		["rm", "-f", dead],
+		["rm", "-f", genDead],
 		["rm", "-f", oldDead],
 	]);
 	// Volumes hold cut-off runs' work, to be continued: the reaper never names one.
@@ -257,6 +261,47 @@ test("reapDeadContainers removes only dead sessions' containers and their host f
 		"pstack could not list old containers: error during connect",
 		"pstack could not clear old containers: spawn docker ENOENT",
 	]);
+
+	// At a core's first choice this process's containers are stale too: a /reload's old core, or a crashed session whose pid came back.
+	calls.length = 0;
+	assert.deepEqual(await reapDeadContainers({ enginePath: "/usr/bin/docker", home: w.home, mainRoot: w.mainRoot, run, own: true, alive: (pid) => pid === 111 }), [own, dead, genDead, oldDead]);
+	assert.ok(!existsSync(join(pstack, "outbox", own)));
+	assert.ok(existsSync(join(pstack, "outbox", live)), "a live pid's container is never touched");
+});
+
+test("a folder the reaper cannot remove is logged, and the next container is still reaped", async () => {
+	const w = world();
+	const hash = repoHash(w.mainRoot);
+	const first = `pstack-${hash}-222-1-aaaaaaaa`;
+	const second = `pstack-${hash}-333-1-bbbbbbbb`;
+	const calls: string[] = [];
+	const log: string[] = [];
+	const run: ExecLike = async (_file, args) => (calls.push(args.join(" ")), args[0] === "ps" ? { code: 0, stdout: `${first}\n${second}\n` } : { code: 0, stdout: "" });
+	const removedDirs: string[] = [];
+	const removeDir = (dir: string) => {
+		if (dir.includes(first)) throw new Error("EBUSY: resource busy or locked");
+		removedDirs.push(dir);
+	};
+	assert.deepEqual(await reapDeadContainers({ enginePath: "docker", home: w.home, mainRoot: w.mainRoot, run, alive: () => false, log: (line) => log.push(line), removeDir }), [first, second]);
+	assert.deepEqual(calls.slice(1), [`rm -f ${first}`, `rm -f ${second}`]);
+	const pstack = join(w.home, ".pi", "agent", "pstack");
+	assert.deepEqual(removedDirs, [join(pstack, "outbox", second), join(pstack, "briefs", second)]);
+	assert.deepEqual(log, [
+		`pstack could not remove ${join(pstack, "outbox", first)}: EBUSY: resource busy or locked`,
+		`pstack could not remove ${join(pstack, "briefs", first)}: EBUSY: resource busy or locked`,
+	]);
+});
+
+test("two choices with the same pid and generation, in two cores, get different containers", async () => {
+	const w = world();
+	const names: string[] = [];
+	for (let core = 0; core < 2; core++) {
+		const calls: Call[] = [];
+		await chooseSandbox({ ...w, config: DEFAULT_WORKFLOW, deps: deps(), run: engine(calls), generation: 1, alive: () => true });
+		names.push(valuesOf((calls.find((c) => c.args[0] === "run") as Call).args, "--name")[0]);
+	}
+	for (const name of names) assert.match(name, new RegExp(`^pstack-${repoHash(w.mainRoot)}-${process.pid}-1-[0-9a-f]{8}$`));
+	assert.notEqual(names[0], names[1]);
 });
 
 test("the session's first choice clears dead sessions' containers before it builds; a later one does not", async () => {

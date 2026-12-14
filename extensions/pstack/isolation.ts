@@ -1,5 +1,6 @@
 // Which sandbox a session's agents run in, and whether an epic can run in it now: a probed container when an engine
 // answers, else the host.
+import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type ContainerConfig, ContainerSandbox, execArgs, PROVIDER_KEYS, repoHash, sandboxEnv } from "./container.ts";
@@ -85,18 +86,23 @@ function pidAlive(pid: number): boolean {
 /**
  * Removes the containers of this repo's sessions whose Pi is gone (a crash, a reboot): `rm -f` each, and its host outbox and
  * briefs folders. Never a volume, a worktree or a branch: the repo volume keeps cut-off runs' work, to be picked up again.
- * This process's own containers, and a live pid's, are left alone. Never throws: a failure is logged.
+ * A live pid's containers are left alone, and this process's own unless `own` says they are stale. Never throws: a
+ * failure is logged and the next container is tried.
  */
 export async function reapDeadContainers(o: {
 	enginePath: string;
 	home: string;
 	mainRoot: string;
 	run: ExecLike;
+	/** Also this process's containers: at a core's first choice none is its own, as its names carry a fresh random part. */
+	own?: boolean;
 	alive?: (pid: number) => boolean;
 	log?: (line: string) => void;
+	removeDir?: (dir: string) => void;
 }): Promise<string[]> {
 	const log = o.log ?? (() => {});
 	const alive = o.alive ?? pidAlive;
+	const removeDir = o.removeDir ?? ((dir: string) => rmSync(dir, { recursive: true, force: true }));
 	const removed: string[] = [];
 	try {
 		const prefix = `pstack-${repoHash(o.mainRoot)}-`;
@@ -107,17 +113,24 @@ export async function reapDeadContainers(o: {
 			return removed;
 		}
 		for (const name of listed.stdout.split(/\r?\n/).map((line) => line.trim())) {
-			// pstack-<hash>-<pid>, or -<pid>-<generation>; the filter is a regex, so the prefix is checked again.
-			const pid = name.startsWith(prefix) ? /^(\d+)(?:-\d+)?$/.exec(name.slice(prefix.length))?.[1] : undefined;
-			if (!pid || Number(pid) === process.pid || alive(Number(pid))) continue;
+			// pstack-<hash>-<pid>-<generation>-<random>, or the older -<pid> and -<pid>-<generation>; the filter is a regex,
+			// so the prefix is checked again.
+			const pid = name.startsWith(prefix) ? /^(\d+)(?:-\d+(?:-[0-9a-f]{8})?)?$/.exec(name.slice(prefix.length))?.[1] : undefined;
+			if (!pid || (Number(pid) === process.pid ? !o.own : alive(Number(pid)))) continue;
 			const rm = await o.run(o.enginePath, ["rm", "-f", name], REAP_TIMEOUT_MS);
 			const output = `${rm.stderr ?? ""}${rm.stdout}`.trim();
 			if (rm.code !== 0 && !/no such container/i.test(output)) {
 				log(`pstack could not remove the old container ${name}: ${output || `exit ${rm.code}`}`);
 				continue;
 			}
-			for (const dir of [join(pstackDir, "outbox", name), join(pstackDir, "briefs", name)]) rmSync(dir, { recursive: true, force: true });
 			removed.push(name);
+			for (const dir of [join(pstackDir, "outbox", name), join(pstackDir, "briefs", name)]) {
+				try {
+					removeDir(dir);
+				} catch (error) {
+					log(`pstack could not remove ${dir}: ${errorText(error)}`);
+				}
+			}
 		}
 	} catch (error) {
 		log(`pstack could not clear old containers: ${errorText(error)}`);
@@ -152,7 +165,7 @@ export async function chooseSandbox(o: {
 		if (!engine) return { sandbox: plain, status: probeStatus(undefined, [], []) };
 		const enginePath = record.enginePath ?? engine;
 		// Before the session's first container: the ones crashed sessions left would otherwise stay forever.
-		if ((o.generation ?? 1) === 1) await reapDeadContainers({ enginePath, home: o.home, mainRoot: o.mainRoot, run: o.run ?? defaultExec, alive: o.alive, log: o.log });
+		if ((o.generation ?? 1) === 1) await reapDeadContainers({ enginePath, home: o.home, mainRoot: o.mainRoot, run: o.run ?? defaultExec, own: true, alive: o.alive, log: o.log });
 		const settingsDir = join(o.home, ".pi", "agent");
 		const base = o.config.isolation.image;
 		const context = buildContext(o.home, { piVersion: piVersion(), packages: settingsPackages(settingsDir), pkgDir: o.pkgDir, settingsDir, base });
@@ -160,7 +173,8 @@ export async function chooseSandbox(o: {
 		await ensureImage(engine, enginePath, context, base, o.run);
 
 		const hash = repoHash(o.mainRoot);
-		const name = `pstack-${hash}-${process.pid}-${o.generation ?? 1}`;
+		// The random part: a /reload's new core, or a crashed session whose pid came back, must never adopt a used container.
+		const name = `pstack-${hash}-${process.pid}-${o.generation ?? 1}-${randomBytes(4).toString("hex")}`;
 		const readOnly = [{ host: userAgents, sandbox: "/roles/user" }];
 		// Both engines refuse a bind mount whose source is missing.
 		mkdirSync(userAgents, { recursive: true });

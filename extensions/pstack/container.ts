@@ -16,7 +16,7 @@ export interface ContainerConfig {
 	engine: Engine;
 	enginePath: string;
 	image: string;
-	/** pstack-<repo-hash>-<pid>-<generation>: a fresh container for each choice. */
+	/** pstack-<repo-hash>-<pid>-<generation>-<8 random hex>: a fresh container for each choice, never one adopted from before. */
 	name: string;
 	repoHash: string;
 	mainRoot: string;
@@ -265,7 +265,7 @@ export class ContainerSandbox implements Sandbox {
 		}
 		if (out.code === 0) return out;
 		const down = await this.containerDown();
-		if (down !== undefined) throw this.paused(firstLine(`${out.stderr ?? ""}${out.stdout}`) || down);
+		if (down !== undefined) throw this.paused(down);
 		return out;
 	}
 

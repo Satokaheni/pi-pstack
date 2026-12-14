@@ -281,9 +281,14 @@ test("a failed exec while the inspect also fails means the engine is gone: the s
 	const lostBy = async (reply: Reply | "throw") => {
 		const calls: Call[] = [];
 		const sandbox = new ContainerSandbox(config(), confirmed(() => reply, () => false, calls));
-		await assert.rejects(sandbox.runCommand("npm test", "/work/trees/a", 1000), SandboxPaused);
-		return { lost: sandbox.lost, calls };
+		let message = "";
+		await assert.rejects(sandbox.runCommand("npm test", "/work/trees/a", 1000), (error: Error) => ((message = error.message), error instanceof SandboxPaused));
+		return { lost: sandbox.lost, calls, message };
 	};
+	// The reason is the inspect's, not whatever the command printed before the engine went.
+	const printed = await lostBy({ code: 1, stdout: "3 passing\n", stderr: "" });
+	assert.match(printed.message, /^the docker engine stopped answering \(error during connect: /);
+	assert.doesNotMatch(printed.message, /passing/);
 	// Docker's real failure when its engine is down: exit 1, "error during connect".
 	const down = await lostBy(DOWN);
 	assert.equal(down.lost, true);
