@@ -22,10 +22,13 @@ const TIMEOUT_MS = 10_000;
 const PSEUDO_FS = new Set(["proc", "sysfs", "devtmpfs", "tmpfs", "mqueue", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "pstore", "bpf", "hugetlbfs", "fusectl", "configfs", "binfmt_misc", "autofs", "nsfs"]);
 // Kernel filesystems that cannot hold a socket file.
 const NO_SOCKET_FS = new Set(["proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue"]);
-const VOLUME = /\/volumes\/[^/]+\/_data$/;
+// A docker or podman named volume: engine-owned storage, not a host folder. A podman volume made with bind options
+// shows its host path as the root instead, so it does not match and is walked.
+const ENGINE_VOLUME = /\/volumes\/[^/]+\/_data$/;
 // Swept for sockets even when they are not mount points.
 const SOCKET_DIRS = ["/run", "/var/run", "/tmp"];
-const TOKEN_TEXT = /gh[pousr]_|github_pat_/;
+// Real token shapes only: bare prefixes appear as examples and regex literals in dependencies.
+export const TOKEN_TEXT = /\bgh[pousr]_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{22,}/;
 // A URL with userinfo after a scheme (https://user:token@host). An ssh remote (git@host:o/r) names a user, not a credential.
 const URL_WITH_USERINFO = "[a-z][a-z0-9+.-]*:\\/\\/[^/@]*@";
 const CONFIG_CREDENTIAL = new RegExp(`^(url\\..*|(remote\\..*\\.(push)?url|submodule\\..*\\.url)=${URL_WITH_USERINFO}|http\\..*extraheader)`, "i");
@@ -48,15 +51,20 @@ export function mountTable(mountinfo) {
 }
 
 /**
- * The mounts to walk. Every mount but the image's root is swept for sockets, except kernel filesystems that hold none.
- * Bind mounts of host folders are also searched for credential paths: not engine volumes (/work, /cache), not /proc,
- * /sys or /dev, and not a fresh pseudo filesystem (a tmpfs whose root is "/"; a bind of host /run/user/1000 is not).
+ * The mounts to walk. Every mount but the image's root and engine volumes (/work, /cache, which grow without bound) is
+ * swept for sockets, except kernel filesystems that hold none. Bind mounts of host folders are also searched for
+ * credential paths: not /proc, /sys or /dev, and not a fresh pseudo filesystem (a tmpfs whose root is "/"; a bind of
+ * host /run/user/1000 is not). The exact canary check still covers every mount point.
  */
 export function mountsToWalk(table) {
 	const byPoint = new Map();
 	for (const { root, point, type } of table) {
 		if (point === "/") continue;
-		const credentials = !VOLUME.test(root) && !/^\/(proc|sys|dev)(\/|$)/.test(point) && !(PSEUDO_FS.has(type) && root === "/");
+		if (ENGINE_VOLUME.test(root)) {
+			byPoint.delete(point);
+			continue;
+		}
+		const credentials = !/^\/(proc|sys|dev)(\/|$)/.test(point) && !(PSEUDO_FS.has(type) && root === "/");
 		if (credentials || !NO_SOCKET_FS.has(type)) byPoint.set(point, { point, root, credentials });
 		else byPoint.delete(point);
 	}
@@ -87,7 +95,7 @@ function head(path) {
 }
 
 /** Records an fs error unless it is an answer: the path is absent, or (when `deniedIsAnswer`) the agent cannot read it. */
-function fsProblem(found, path, error, deniedIsAnswer = true) {
+export function fsProblem(found, path, error, deniedIsAnswer = true) {
 	if (ABSENT.has(error?.code) || (deniedIsAnswer && DENIED.has(error?.code))) return;
 	found.push(`${path} could not be checked (${error?.code ?? error?.message ?? error})`);
 }

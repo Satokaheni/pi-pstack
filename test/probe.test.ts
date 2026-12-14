@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TOKEN_VARS } from "../extensions/pstack/credentials.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "../extensions/pstack/probe.ts";
-import { mountsToWalk, mountTable, TOKEN_VARS as PROBE_TOKEN_VARS, walkMounts } from "../sandbox/probe.mjs";
+import { fsProblem, mountsToWalk, mountTable, TOKEN_TEXT, TOKEN_VARS as PROBE_TOKEN_VARS, walkMounts } from "../sandbox/probe.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const base = mkdtempSync(join(tmpdir(), "pstack-probe-"));
@@ -57,7 +57,7 @@ test("mountsToWalk sweeps every mount but kernel ones for sockets, and host bind
 		"618 614 0:54 / /dev/mqueue rw - mqueue mqueue rw",
 		"619 612 8:1 /home/zach/Work/my\\040repo /src ro,relatime - ext4 /dev/sda1 rw",
 		"620 612 8:1 /var/lib/docker/volumes/pstack-repo-abc/_data /work rw - ext4 /dev/sda1 rw",
-		"621 612 8:1 /docker/volumes/pstack-cache/_data /cache rw - ext4 /dev/sdd rw",
+		"621 612 8:1 /volumes/pstack-cache-x/_data /cache rw - ext4 /dev/sdd rw",
 		"622 612 8:1 /home/zach/.pi/agent/pstack/outbox/abc /outbox rw - ext4 /dev/sda1 rw",
 		"623 612 8:1 /var/lib/docker/containers/x/hostname /etc/hostname rw - ext4 /dev/sda1 rw",
 		"624 612 0:60 / /tmp rw - tmpfs tmpfs rw",
@@ -75,8 +75,6 @@ test("mountsToWalk sweeps every mount but kernel ones for sockets, and host bind
 	assert.deepEqual(Object.fromEntries(walk.map((mount) => [mount.point, mount.credentials])), {
 		"/dev": false,
 		"/src": true,
-		"/work": false,
-		"/cache": false,
 		"/outbox": true,
 		"/etc/hostname": true,
 		"/tmp": false,
@@ -89,6 +87,24 @@ test("mountsToWalk sweeps every mount but kernel ones for sockets, and host bind
 		"/var/run": false,
 	});
 	assert.equal(walk.find((mount) => mount.point === "/src/sub")?.root, "/home/zach/Work/my repo/sub");
+	// A volume made with bind options shows its host folder as the root: it is walked like any bind.
+	assert.deepEqual(mountsToWalk(mountTable("700 612 8:1 /home/x /cache rw - ext4 /dev/sda1 rw\n"))[0], { point: "/cache", root: "/home/x", credentials: true });
+});
+
+test("only real token shapes count as a GitHub token", () => {
+	const real = `ghp_${"a1".repeat(18)}`;
+	assert.equal(real.length, 40);
+	for (const text of [real, `x=${real};`, `github_pat_${"A_b9".repeat(6)}`, `gho_${"Z".repeat(36)}`]) assert.ok(TOKEN_TEXT.test(text), text);
+	for (const text of ["authorization_token: 'ghp_exampletoken'", "/^ghs_/", "ghp_", `ghp_${"a".repeat(35)}`, `ghp_${"a".repeat(37)}`, "github_pat_short"]) assert.ok(!TOKEN_TEXT.test(text), text);
+});
+
+test("an fs error other than absent or denied is a finding that names the path and code", () => {
+	const found: string[] = [];
+	for (const code of ["ENOENT", "ENOTDIR", "EACCES", "EPERM"]) fsProblem(found, "/x", { code });
+	assert.deepEqual(found, []);
+	fsProblem(found, "/x", { code: "EIO" });
+	fsProblem(found, "/y", { code: "EACCES" }, false);
+	assert.deepEqual(found, ["/x could not be checked (EIO)", "/y could not be checked (EACCES)"]);
 });
 
 test("credential paths are matched by host name too, and a credential-named link counts without being followed", () => {
@@ -191,7 +207,7 @@ test("the probe finds a planted token, a .git-credentials file and a canary", ()
 	mkdirSync(join(home, ".ssh"));
 	const src = gitRepo();
 	execFileSync("git", ["-C", src, "config", "remote.origin.url", "https://me:tok@github.com/o/r.git"], { stdio: "ignore" });
-	writeFileSync(join(src, ".env"), "GITHUB_TOKEN=ghp_plantedplantedplanted\n");
+	writeFileSync(join(src, ".env"), `GITHUB_TOKEN=ghp_${"p".repeat(36)}\n`);
 	const found = runProbe({ PSTACK_CANARY: canary, PSTACK_CANARY_PATH: canaryPathEnv(home), PSTACK_PROBE_ROOTS: [home, src].join(delimiter), PSTACK_PROBE_SRC: src, GITHUB_TOKEN: "planted", SSH_AUTH_SOCK: "/tmp/agent.sock" });
 	for (const phrase of [
 		"GITHUB_TOKEN is set",
@@ -269,7 +285,7 @@ test("a token in a remote URL is a credential; an ssh or plain https remote is n
 	for (const [key, value] of [
 		["remote.origin.pushurl", "https://me:tok@github.com/o/r"],
 		["submodule.lib.url", "https://me:tok@github.com/o/lib"],
-		["user.note", "ghs_abcdefabcdef"],
+		["user.note", `ghs_${"s".repeat(36)}`],
 	]) {
 		const src = gitRepo();
 		execFileSync("git", ["-C", src, "config", key, value], { stdio: "ignore" });
@@ -280,10 +296,21 @@ test("a token in a remote URL is a credential; an ssh or plain https remote is n
 
 test("an untracked file that is not ignored is scanned for a token too", () => {
 	const src = gitRepo();
-	writeFileSync(join(src, "notes.txt"), "token ghu_abcdefabcdef\n");
+	writeFileSync(join(src, "notes.txt"), `token github_pat_${"u".repeat(40)}\n`);
+	// Examples and regex literals, as dependencies carry them, are not tokens.
+	writeFileSync(join(src, "example.js"), "const doc = { authorization_token: 'ghp_exampletoken' };\nconst re = /^ghs_/;\n");
 	const other = mkdtempSync(join(base, "other-home-"));
 	const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: src, PSTACK_PROBE_SRC: src });
 	assert.ok(found.includes(`a GitHub token in ${join(src, "notes.txt")}`), JSON.stringify(found));
+	assert.ok(!found.includes(`a GitHub token in ${join(src, "example.js")}`), JSON.stringify(found));
+});
+
+test("without git, the probe says /src could not be checked", () => {
+	const src = mkdtempSync(join(base, "nogit-src-"));
+	const other = mkdtempSync(join(base, "other-home-"));
+	const found = runProbe({ PATH: mkdtempSync(join(base, "empty-bin-")), PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: src, PSTACK_PROBE_SRC: src });
+	assert.ok(found.includes("git is missing, so /src could not be checked"), JSON.stringify(found));
+	assert.ok(found.includes("/src is writable"), "the write test still runs");
 });
 
 test("a mount nested at node_modules is checked on its own, for the canary and by the walk", () => {
