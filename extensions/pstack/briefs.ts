@@ -74,6 +74,14 @@ function sandboxLine(config: WorkflowConfig): string {
 	return `Allowed sandbox targets (workflow.json): ${entries.length > 0 ? entries.join("; ") : "none configured"}.`;
 }
 
+/** How a review step's blockers are proven, as review.ts checks them: by rerunning a test command, or by a location and a change. */
+function proofRule(step: WorkflowStep): string {
+	if (step.rerunTests) {
+		return "Proof rule: a blocker counts only when it is marked proven and names a test command (command, with an excerpt of its output if you quote one); the extension reruns the command, and the blocker stands when the output contains the excerpt or, with no excerpt, when the command fails. Any other blocker is recorded as a note.";
+	}
+	return "Proof rule: a blocker counts only when it is marked proven and names the file location and the change to make (location and change). Any other blocker is recorded as a note.";
+}
+
 /** Facts the extension appends to the orchestrator's brief: paths, the story, the worktree, the test command. */
 export function extensionFacts(input: FactsInput): string {
 	const { state, config, mainRoot, story: id } = input;
@@ -108,6 +116,7 @@ export function extensionFacts(input: FactsInput): string {
 		if (step?.kind === "proof") lines.push(`Proof folder: ${join(dir, "proof", id)}. Save every log, response and screenshot there.`);
 		if (step && getsSandboxes(state.steps, step)) lines.push(sandboxLine(config));
 	}
+	if (step?.kind === "review") lines.push("", proofRule(step));
 	if (step?.kind === "curate") {
 		lines.push(
 			"",
@@ -130,6 +139,7 @@ function stepLine(step: WorkflowStep): string {
 	if (step.purpose !== undefined && step.purpose !== "code") parts.push(`purpose: ${step.purpose}`);
 	if (step.tested === true) parts.push("tested");
 	if (step.sendBackTo !== undefined) parts.push(`sends back to: ${step.sendBackTo}`);
+	if (step.rerunTests === true) parts.push("reruns tests");
 	return parts.join(" — ");
 }
 
@@ -149,7 +159,7 @@ export function workflowBrief(steps: Steps): string {
 	return [
 		"## This repository's workflow",
 		"",
-		`These are the workflow's steps, in order. The extension refuses a step out of order. Follow them. Never add, skip or reorder a step. A step with sizes runs only for those sizes. Each line reads: id — kind — agents ("the extension" when it runs the step itself) — then any of on fail, sizes, risky stories only, the command a check runs, a write step's purpose when it is not code, tested when the extension runs the tests after it, and the review a code writer sends a wrong test back to.`,
+		`These are the workflow's steps, in order. The extension refuses a step out of order. Follow them. Never add, skip or reorder a step. A step with sizes runs only for those sizes. Each line reads: id — kind — agents ("the extension" when it runs the step itself) — then any of on fail, sizes, risky stories only, the command a check runs, a write step's purpose when it is not code, tested when the extension runs the tests after it, the review a code writer sends a wrong test back to, and reruns tests when a review's blockers are proven by a test command the extension reruns.`,
 		"",
 		"Project steps, once per epic:",
 		...list(steps.project),

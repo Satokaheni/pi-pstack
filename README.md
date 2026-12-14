@@ -200,7 +200,7 @@ Each step has:
 | `afterFix` | For review, check and proof steps. `"walk"` (default): after a fix, the story walks forward through every step again. `"return"`: once the fix's test run passes, the story goes straight back to the step that failed. |
 | `tested` | For write steps: pstack runs the tests after the step, and a failure goes to the step's `onFail`. |
 | `purpose` | For write steps: `"tests"`, `"code"` (default) or `"cleanup"`. A tests writer reports the test command, which the story uses when `testCommand` is `"detect"`. A code writer may send the work back once (see `sendBackTo`). A cleanup writer reports a summary and must come after the proof. |
-| `rerunTests` | For review steps: pstack reruns the tests before it takes the verdict. |
+| `rerunTests` | For review steps: how a blocker is proven. With `true`, each blocker names a test command, and pstack reruns that command: the blocker stands only if the output contains the excerpt the reviewer quoted or, with no excerpt, the command fails. Without it, each blocker names a file location and the change to make. A blocker that isn't proven is kept as a note. pstack tells the reviewer which rule applies. |
 | `sizes` | The epic sizes the step runs for: `tiny`, `small`, `epic`. Default: all. |
 | `when` | `"risky"`: the step runs only for stories marked risky. |
 | `command` | For check steps: the command to run. |
