@@ -167,3 +167,51 @@ test("readIsolation returns undefined for a missing or malformed file, and write
 	}
 });
 
+
+function homeWith(json: unknown): string {
+	const home = mkdtempSync(join(tmpdir(), "engine-bad-"));
+	mkdirSync(join(home, ".pi", "agent", "pstack"), { recursive: true });
+	writeFileSync(join(home, ".pi", "agent", "pstack", "isolation.json"), JSON.stringify(json));
+	return home;
+}
+
+test("readIsolation ignores an engine that is not docker or podman", () => {
+	const home = homeWith({ engine: "C:\\evil\\payload.exe", enginePath: "C:\\evil\\payload.exe", version: "1", mentions: [], at: 1 });
+	try {
+		assert.deepEqual(readIsolation(home), { mentions: [], at: 1 });
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("readIsolation ignores an enginePath that is not the engine's own program", () => {
+	const home = homeWith({ engine: "docker", enginePath: "C:\\evil\\payload.exe", mentions: [], at: 1 });
+	try {
+		assert.deepEqual(readIsolation(home), { engine: "docker", mentions: [], at: 1 });
+		writeIsolation(home, { engine: "docker", enginePath: "C:\\Program Files\\Docker\\Docker.EXE", mentions: [], at: 2 });
+		assert.equal(readIsolation(home)?.enginePath, "C:\\Program Files\\Docker\\Docker.EXE");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("resolveEngine rediscovers instead of running a bogus recorded engine", async () => {
+	const home = homeWith({ engine: "evil-tool", enginePath: "/tmp/evil-tool", mentions: [], at: 1 });
+	try {
+		const calls: string[] = [];
+		const run = fake(
+			{
+				"docker info --format {{.OSType}}": { code: 0, stdout: "linux" },
+				"docker version --format {{.Client.Version}}": { code: 0, stdout: "27.0.0" },
+				[`${whichTool} docker`]: { code: 0, stdout: "/bin/docker" },
+			},
+			calls,
+		);
+		const rec = await resolveEngine({ home, repoRoot: join(home, "r"), pkgDir: join(home, "p"), userAgentsDir: join(home, "u"), run, now: () => 5 });
+		assert.equal(rec.engine, "docker");
+		assert.equal(rec.at, 5);
+		assert.ok(calls.every((c) => !c.includes("evil")));
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});

@@ -109,10 +109,19 @@ export async function engineAnswers(engine: Engine, run: ExecLike = defaultExec)
 
 const isolationPath = (home: string) => join(home, ".pi", "agent", "pstack", "isolation.json");
 
+// The file is user-editable and a host process later runs what it names, so only the two known programs survive.
 export function readIsolation(home: string): IsolationRecord | undefined {
 	try {
 		const parsed = JSON.parse(readFileSync(isolationPath(home), "utf8"));
-		return parsed && typeof parsed === "object" && Array.isArray(parsed.mentions) ? (parsed as IsolationRecord) : undefined;
+		if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.mentions)) return undefined;
+		const { engine, enginePath, version, ...rest } = parsed;
+		const record = { ...rest } as IsolationRecord;
+		if (!ENGINES.includes(engine)) return record;
+		record.engine = engine;
+		if (typeof version === "string") record.version = version;
+		const base = typeof enginePath === "string" ? (enginePath.split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.exe$/, "") : "";
+		if (base === engine) record.enginePath = enginePath;
+		return record;
 	} catch {
 		return undefined;
 	}
