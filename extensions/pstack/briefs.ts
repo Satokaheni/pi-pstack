@@ -95,6 +95,9 @@ export interface FactsInput {
 	toPath?: (host: string) => string;
 }
 
+const NO_CONTAINER_PROOFS =
+	"Agents run in an isolated container: proofs that start a container (podman, docker, compose) and sandbox targets are not available. Plan those as none with the reason: needs a container engine, which isolated agents do not have.";
+
 function sandboxLine(config: WorkflowConfig): string {
 	const entries = Object.entries(config.sandboxes).map(([name, targets]) => `${name}: ${targets.join(", ")}`);
 	return `Allowed sandbox targets (workflow.json): ${entries.length > 0 ? entries.join("; ") : "none configured"}.`;
@@ -142,7 +145,10 @@ export function extensionFacts(input: FactsInput): string {
 			);
 		}
 		if (step?.kind === "proof") lines.push(`Proof folder: ${p(join(dir, "proof", id))}. Save every log, response and screenshot there.`);
-		if (step && getsSandboxes(state.steps, step)) lines.push(sandboxLine(config));
+		if (step && getsSandboxes(state.steps, step)) {
+			lines.push(sandboxLine(config));
+			if (state.isolation === "container") lines.push(NO_CONTAINER_PROOFS);
+		}
 	}
 	if (step?.kind === "review") lines.push("", proofRule(step));
 	if (step?.kind === "curate") {

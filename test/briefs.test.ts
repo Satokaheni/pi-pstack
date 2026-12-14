@@ -194,3 +194,17 @@ test("a container worktree is printed as it is, even with a checkout at /work", 
 	const text = extensionFacts({ state, config: DEFAULT_WORKFLOW, mainRoot: "/work", step: "code", story: "s1", testCommand: "npm test", lessonsPath: "", roleFiles: [], userAgentsDir: "", toPath: briefPaths(sandbox, "/work", state.slug, "/opt/pkg") });
 	assert.ok(text.includes("Worktree: /work/trees/s1-one-a1, on branch pstack/s1-one-a1"), text);
 });
+
+test("container briefs tell planners and provers which proofs are unavailable", () => {
+	const line = "Agents run in an isolated container: proofs that start a container (podman, docker, compose) and sandbox targets are not available. Plan those as none with the reason: needs a container engine, which isolated agents do not have.";
+	const container = startEpic("Add a flag", "small", Date.UTC(2026, 11, 13), STEPS, "container");
+	const plain = startEpic("Add a flag", "small", Date.UTC(2026, 11, 13), STEPS);
+	for (const state of [container, plain]) {
+		state.stories = { s1: { spec: { id: "s1", title: "One", acceptance: [], dependsOn: [] }, wave: 1, stage: "plan", rounds: {}, extraRounds: {}, risky: false, running: [], interrogateResults: [] } };
+	}
+	for (const step of ["plan", "plan-check", "proof"]) {
+		assert.ok(facts(step, container).includes(line), `${step} in a container epic`);
+		assert.ok(!facts(step, plain).includes(line), `${step} in a plain epic`);
+	}
+	assert.ok(!facts("code", container).includes(line));
+});

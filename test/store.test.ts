@@ -115,3 +115,16 @@ test("recover clears running but keeps stage", () => {
 	assert.deepEqual(recovered.stories.s1.rounds, { code: 1 });
 	assert.deepEqual(checkSpawn(recovered, DEFAULT_WORKFLOW, "code-review", "s1", false), { ok: true });
 });
+
+test("a plan stored before the gate loads as none in a container epic only", () => {
+	const plan = { summary: "s", proofMethod: "sandbox" as const, proofDetail: "job", sandboxTarget: "dev", ports: [] };
+	const story = (stage: string) => ({ spec: { id: "s1", title: "One", acceptance: [], dependsOn: [] }, wave: 1, stage, rounds: {}, extraRounds: {}, risky: false, running: [], interrogateResults: [], plan });
+	for (const [mode, method] of [["container", "none"], ["plain", "sandbox"]] as const) {
+		const dir = join(base, `gate-${mode}`);
+		const epic = startEpic(`gate ${mode}`, "small", Date.UTC(2026, 8, 2), DEFAULT_STEPS, mode);
+		saveEpic(dir, { ...epic, stories: { s1: story("proof") } } as EpicState);
+		const loaded = loadActiveEpic(dir).epic;
+		assert.equal(loaded?.stories.s1.plan?.proofMethod, method);
+		if (mode === "container") assert.equal(loaded?.stories.s1.plan?.proofDetail, "needs a container engine, which isolated agents do not have");
+	}
+});

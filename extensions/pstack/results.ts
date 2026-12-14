@@ -1,4 +1,5 @@
 import { Type, type Static, type TSchema } from "typebox";
+import type { SandboxMode } from "./sandbox.ts";
 import type { ResultKind } from "./steps.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
@@ -118,7 +119,18 @@ export function schemaForResult(kind: ResultKind): TSchema {
 	}
 }
 
-export function validatePlan(plan: PlanResult, config: WorkflowConfig): string[] {
+const NO_ENGINE = "needs a container engine, which isolated agents do not have";
+
+/** In a container epic a sandbox proof, or a local one that starts a container, cannot run: it becomes none with the fixed reason. */
+export function gatePlan(plan: PlanResult, mode: SandboxMode): PlanResult {
+	if (mode !== "container") return plan;
+	const needsEngine = plan.proofMethod === "sandbox" || (plan.proofMethod === "local" && /\b(docker|podman)\b|\bcompose\b/.test(plan.proofDetail));
+	return needsEngine ? { ...plan, proofMethod: "none", proofDetail: NO_ENGINE, sandboxTarget: undefined } : plan;
+}
+
+/** The plan as it will be stored (gated for the epic's mode) and what is wrong with it. */
+export function validatePlan(plan: PlanResult, config: WorkflowConfig, mode: SandboxMode): { plan: PlanResult; problems: string[] } {
+	plan = gatePlan(plan, mode);
 	const problems: string[] = [];
 	const detail = plan.proofDetail.trim();
 	if (plan.proofMethod === "none" && !detail) problems.push("proofMethod none needs a reason in proofDetail");
@@ -136,5 +148,5 @@ export function validatePlan(plan: PlanResult, config: WorkflowConfig): string[]
 			if (!value.trim()) problems.push(`harness case is incomplete: ${field} is empty`);
 		}
 	}
-	return problems;
+	return { plan, problems };
 }

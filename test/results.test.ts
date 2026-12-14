@@ -9,31 +9,60 @@ const local: PlanResult = { summary: "s", proofMethod: "local", proofDetail: "np
 const config = { ...DEFAULT_WORKFLOW, sandboxes: { databricks: ["dev-sandbox"] } };
 
 test("none needs a reason", () => {
-	const problems = validatePlan({ ...local, proofMethod: "none", proofDetail: "" }, config);
+	const problems = validatePlan({ ...local, proofMethod: "none", proofDetail: "" }, config, "plain").problems;
 	assert.equal(problems.length, 1);
 });
 
 test("sandbox target must be configured", () => {
-	const problems = validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job", sandboxTarget: "prod" }, config);
+	const problems = validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job", sandboxTarget: "prod" }, config, "plain").problems;
 	assert.equal(problems.length, 1);
 	assert.match(problems[0], /prod/);
-	assert.equal(validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job" }, config).length, 1);
-	assert.deepEqual(validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job", sandboxTarget: "dev-sandbox" }, config), []);
+	assert.equal(validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job" }, config, "plain").problems.length, 1);
+	assert.deepEqual(validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job", sandboxTarget: "dev-sandbox" }, config, "plain").problems, []);
 });
 
 test("harness case must be complete", () => {
-	const problems = validatePlan({ ...local, harness: { ...harness, evidence: "" } }, config);
+	const problems = validatePlan({ ...local, harness: { ...harness, evidence: "" } }, config, "plain").problems;
 	assert.equal(problems.length, 1);
 	assert.match(problems[0], /evidence/);
 });
 
 test("valid local plan has no problems", () => {
-	assert.deepEqual(validatePlan({ ...local, harness }, config), []);
-	assert.equal(validatePlan({ ...local, proofDetail: " " }, config).length, 1);
+	assert.deepEqual(validatePlan({ ...local, harness }, config, "plain").problems, []);
+	assert.equal(validatePlan({ ...local, proofDetail: " " }, config, "plain").problems.length, 1);
 });
 
 test("schemaForResult maps reviews", () => {
 	assert.equal(Value.Check(schemaForResult("review"), { verdict: "pass", findings: [] }), true);
 	assert.equal(Value.Check(schemaForResult("review"), { verdict: "maybe", findings: [] }), false);
 	assert.equal(Value.Check(schemaForResult("curator"), { edits: [{ role: "a", content: "b" }] }), true);
+});
+
+const REASON = "needs a container engine, which isolated agents do not have";
+
+test("in a container epic a compose proof becomes none with the fixed reason", () => {
+	for (const detail of ["docker compose up && curl localhost", "podman run app", "compose up -d"]) {
+		const out = validatePlan({ ...local, proofDetail: detail }, config, "container");
+		assert.deepEqual(out.problems, []);
+		assert.equal(out.plan.proofMethod, "none");
+		assert.equal(out.plan.proofDetail, REASON);
+	}
+	assert.equal(validatePlan({ ...local, proofDetail: "npm run e2e" }, config, "container").plan.proofMethod, "local");
+});
+
+test("in a container epic a sandbox proof becomes none", () => {
+	const out = validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job", sandboxTarget: "dev-sandbox" }, config, "container");
+	assert.deepEqual(out.problems, []);
+	assert.equal(out.plan.proofMethod, "none");
+	assert.equal(out.plan.proofDetail, REASON);
+	assert.equal(out.plan.sandboxTarget, undefined);
+	// Even an unlisted target is no problem: the proof is not run.
+	assert.deepEqual(validatePlan({ ...local, proofMethod: "sandbox", proofDetail: "job", sandboxTarget: "prod" }, config, "container").problems, []);
+});
+
+test("in a plain epic nothing changes", () => {
+	const compose = { ...local, proofDetail: "docker compose up" };
+	assert.deepEqual(validatePlan(compose, config, "plain"), { plan: compose, problems: [] });
+	const sandbox = { ...local, proofMethod: "sandbox" as const, proofDetail: "job", sandboxTarget: "dev-sandbox" };
+	assert.deepEqual(validatePlan(sandbox, config, "plain"), { plan: sandbox, problems: [] });
 });

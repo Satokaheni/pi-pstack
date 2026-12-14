@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { EpicState } from "./epic.ts";
+import { gatePlan } from "./results.ts";
 import { DEFAULT_STEPS } from "./steps.ts";
 
 const EXCLUDE_LINE = ".pi/pstack/";
@@ -111,6 +112,8 @@ export function loadActiveEpic(mainRoot: string): { epic: EpicState | undefined;
 			state.steps ??= structuredClone(DEFAULT_STEPS);
 			// An epic saved before isolation ran its agents on the host.
 			state.isolation ??= "plain";
+			// A plan stored before the proof gate must not reach a prover in a container epic.
+			for (const story of Object.values(state.stories)) if (story.plan) story.plan = gatePlan(story.plan, state.isolation);
 			if (!epic || state.createdAt > epic.createdAt) epic = state;
 		} catch {
 			skipped.push(slug);

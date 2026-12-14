@@ -735,8 +735,10 @@ export function recordCheck(state: EpicState, config: WorkflowConfig, id: string
 }
 
 function applyPlan(draft: EpicState, config: WorkflowConfig, step: WorkflowStep, id: string, plan: PlanResult): Effect[] {
-	draft.stories[id].plan = plan;
-	const problems = validatePlan(plan, config);
+	// The epic's own mode, never the session's current sandbox.
+	const checked = validatePlan(plan, config, draft.isolation ?? "plain");
+	const problems = checked.problems;
+	draft.stories[id].plan = checked.plan;
 	if (problems.length === 0) return passStory(draft, id, step.id);
 	return failRound(draft, id, step.id, `The plan for story ${id} is invalid: ${problems.join("; ")}.`);
 }
