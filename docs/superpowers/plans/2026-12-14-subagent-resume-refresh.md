@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Save every subagent's conversation, offer to continue the ones a restart cut off, make `/reload` (and `/refresh`) restart running subagents at their next safe break with fresh skills and agent files, and tell herdr when pstack is waiting on the user.
+**Goal:** Save every subagent's conversation, offer to continue the ones a restart cut off, make `/reload` (and `/refresh`) restart running subagents at their next safe break with fresh skills and agent files, tell herdr when pstack is waiting on the user, let the main session send a finished subagent a follow-up, and make curator edits undoable.
 
 **Architecture:** Two new modules hold the shared state on disk: `owners.ts` (which Pi window is alive, a file lock, and who drives an epic) and `runs.ts` (one host-written record per subagent run in `.pi/pstack/runs.json`). `runner.ts` gains saved sessions, ids that survive a restart, a journal hook that writes the record, continuing a run from its session, and a refresh that stops a run at `turn_end` and continues it in place. The orchestrator and `index.ts` wire these into restart, `/resume-agents`, `/refresh` and Pi's `/reload`.
 
@@ -331,3 +331,58 @@ The facts this rests on (herdr 0.9.5, Pi integration version 9, read 2026-12-14)
 - [ ] **Step 3:** Implement. In `index.ts`, wire `pi.on("ui_prompt_start")` and `pi.on("ui_prompt_end")` to `prompt`, call `replay` on `session_start` with reason `reload`, and update `waiting` wherever the orchestrator saves the epic. A window that does not drive the epic (Task 6) holds no label.
 - [ ] **Step 4:** Run `npm test`; all pass.
 - [ ] **Step 5:** Commit: "herdr: show when pstack waits on the user".
+
+### Task 12: Follow-up messages to a finished subagent
+
+**Files:**
+- Modify: `extensions/pstack/index.ts` (the `task` tool's parameters and handler), `extensions/pstack/resume.ts` (shares the own-run continue path from Task 7), `README.md` (one paragraph in "Resume and refresh")
+- Test: `test/followup.test.ts`
+
+**Interfaces:**
+- Consumes: `loadRuns`, `claimRun` (Task 2), `SpawnOptions.continueNote` and `sessionFile` (Task 3), Task 7's own-run continue path (session file and worktree checks, environment rebuilt as at spawn, background report)
+- Produces:
+  - `task` tool parameter `followUp?: string` (a run id); with it, `prompt` is the message and `role` and `agent` must be unset
+  - `canFollowUp(record: RunRecord | undefined, sessionId: string): string | undefined` in `resume.ts` — undefined when allowed, else exactly one of: `no run <id>`, `<id> belongs to another conversation`, `<id> is an epic role; the epic drives it`, `<id> is a rubber duck`, `<id> is still running`, `<id> was cut off; use /resume-agents`, `<id> was dismissed`
+  - Tool error text: `Cannot follow up <id>: <reason>.`
+
+- [ ] **Step 1: Write the failing tests:**
+  - `a follow-up continues the finished run with the same id and the message as its only prompt` (fake manager sees `continueNote` equal to the message and the recorded `sessionFile`)
+  - `the answer comes back as a background report like a new task`
+  - `canFollowUp refuses each case with its exact reason` (one assertion per reason above)
+  - `a follow-up whose session file is gone refuses and starts nothing`
+  - `two follow-ups to one run at once: the second is refused` (`claimRun` already held)
+  - `followUp with role or agent set is refused`
+- [ ] **Step 2:** Run `npm test`; they fail.
+- [ ] **Step 3:** Implement. The record goes `finished` → `running` → `finished`; `lastActivity` updates as for any run.
+- [ ] **Step 4:** Run `npm test`; all pass.
+- [ ] **Step 5:** Commit: "Task: follow-up messages to a finished subagent".
+
+### Task 13: Undoable curator edits
+
+**Files:**
+- Create: `extensions/pstack/curator-history.ts`
+- Modify: `extensions/pstack/results.ts` (`CuratorResultSchema` edits gain `why: Type.Optional(Type.String())`), `extensions/pstack/effects.ts` (`writeRole` records before writing), `extensions/pstack/index.ts` (`/curator-history`, `/curator-undo`), the curator's role file and its brief text in `briefs.ts` (ask for a one-line `why`), `README.md`
+- Test: `test/curator-history.test.ts`, `test/effects.test.ts`
+
+**Interfaces:**
+- Consumes: `writeJsonAtomic` (Task 1)
+- Produces:
+  - `HISTORY_KEEP = 100`; `historyDir(home: string): string` — `<home>/.pi/agent/pstack/curator-history`
+  - `interface HistoryEntry { id: string; at: string; role: string; target: string; epic?: string; why?: string; before: string | null; after: string; undoes?: string }` — ids `h<n>`, one past the largest kept
+  - `recordEdit(home: string, entry: Omit<HistoryEntry, "id" | "at">, now: Date): HistoryEntry` — writes `<id>.json`, then deletes the oldest past `HISTORY_KEEP`
+  - `listHistory(home: string): HistoryEntry[]` — newest first; skips unreadable files
+  - `undoEdit(home: string, id: string, confirm: (diff: string) => Promise<boolean> | undefined, now: Date): Promise<string>` — the result line
+
+- [ ] **Step 1: Write the failing tests:**
+  - `writeRole records an entry with the file before and after, the epic and the why`
+  - `an edit to a role the user had no copy of records before: null, and undo removes the user copy`
+  - `undo restores the file and records an entry with undoes set, which can itself be undone`
+  - `undo when the file changed since the edit asks with the difference; no answer means nothing is written`
+  - `undo with no UI and a changed file refuses: Cannot undo <id>: <file> changed since that edit and there is no UI to confirm.`
+  - `undo of an unknown id: No curator edit <id>.`
+  - `history keeps the newest 100 entries`
+  - `curator output without why still parses`
+- [ ] **Step 2:** Run `npm test`; they fail.
+- [ ] **Step 3:** Implement. An entry is written before the role file; a failed history write stops the role write and says why. `/curator-history` shows `id`, time, role, epic and `why`, one line each.
+- [ ] **Step 4:** Run `npm test`; all pass.
+- [ ] **Step 5:** Commit: "Curator: undoable edits with a history".

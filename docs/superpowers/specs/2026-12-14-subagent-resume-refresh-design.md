@@ -167,6 +167,25 @@ Each window owns its own runs (section 3). A refresh in one window refreshes onl
 - After `/reload` herdr's extension starts again with nothing held, so pstack re-emits what it holds on `session_start` with reason `reload`.
 - It only emits events; it never runs herdr or talks to its socket, so it costs nothing outside herdr and cannot take over herdr's own reporting. Subagents never emit.
 
+### 10. Follow-up messages to a finished subagent
+
+(Added at the user's request, from Prime Agent's retained subagents.) Today a subagent's report comes back and its conversation is lost. Once every run is saved (section 1), the main session can send a finished subagent a follow-up ("a6, also check the error path") and it answers with its whole context, instead of briefing a new one from scratch.
+
+- The `task` tool takes `followUp: "<id>"` with `prompt` as the message. It continues that run with the same id, model, read-only setting and environment, and the answer comes back like any background report.
+- Only the conversation's own finished runs: `kind` own, `origin` equal to the current session id, state `finished`. Epic roles are driven by the epic, ducks answer once, and a running or cut-off run has its own path. (My call.)
+- It refuses with a reason when the session file or worktree is gone, or the run is running, cut off, dismissed or pruned. One follow-up at a time per run, claimed under the lock.
+
+### 11. Undoable curator edits
+
+(Added at the user's request, from Prime Agent's reversible refinements.) The curator's accepted edits overwrite the user's role files in `~/.pi/agent/pstack/agents/` and leave no trace. A bad edit can only be found and reverted by hand.
+
+- Every applied edit, whether accepted at once or applied later from the held list, writes one history entry first: id, time, role, file, the epic, the curator's reason, the full file before (or none when the user had no copy) and after.
+- The curator may give a one-line `why` with each edit; it is optional, so older curator output still parses.
+- `/curator-history` lists entries, newest first. `/curator-undo <id>` puts the file back as it was before that edit, or removes the user copy when there was none, so the packaged role applies again. Undo is itself an entry, so it can be undone.
+- If the file changed after that edit, undo shows the difference and asks before overwriting; with no UI it refuses. (My call.)
+- History lives in `~/.pi/agent/pstack/curator-history/`, one JSON file per entry, written atomically; the newest 100 are kept.
+- Not taken: automatic tracking of whether an edit helped. Prime Agent records an outcome per refinement; pstack has no reliable signal for that yet.
+
 ## Testing
 
 Unit tests with a fake `pi`:
