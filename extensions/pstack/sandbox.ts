@@ -32,9 +32,10 @@ export interface Sandbox {
 	removeWorktree(mainRoot: string, tree: Tree): Promise<string | undefined>;
 	/** Makes `tree.branch` in the host repo match the agent tree. Throws with the reason. */
 	exportBranch(mainRoot: string, tree: Tree, since?: string): Promise<void>;
-	/** `files` maps a name (task.md, agent.md) to content; `args` builds Pi's arguments from the paths they got. */
-	launchPi(runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): PiLaunch;
-	stopRun(runId: string, pid: number | undefined): void;
+	/** `files` maps a name (task.md, agent.md) to content; `args` builds Pi's arguments from the paths they got. Rejects with why the run cannot start. */
+	launchPi(runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): Promise<PiLaunch>;
+	/** Never rejects. `exited` says whether the local process has exited, so its pid is not signalled after reuse. */
+	stopRun(runId: string, pid: number | undefined, exited?: () => boolean): Promise<void>;
 	/** Copies the epic folder's agent-written files to the host epic folder. */
 	syncEpic(mainRoot: string, slug: string): Promise<void>;
 	/** The path an agent sees for a host path; the host path itself in plain mode. Throws for a path outside the mounts. */
@@ -50,6 +51,28 @@ function piInvocation(args: string[]): { command: string; args: string[] } {
 }
 
 const failure = (out: ToolOutput): string => `${out.stderr}${out.stdout}`.trim() || (out.error as Error).message;
+
+/** Stops a local process tree: taskkill on Windows, else TERM and then KILL after 5 s. Never throws. */
+export function killLocal(pid: number | undefined, exited?: () => boolean): void {
+	// An exited process's pid may already belong to another process.
+	if (pid === undefined || exited?.()) return;
+	if (process.platform === "win32") {
+		spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {});
+		return;
+	}
+	// A process that already exited has nothing to stop.
+	const kill = (signal: NodeJS.Signals): boolean => {
+		try {
+			return process.kill(pid, signal);
+		} catch {
+			return false;
+		}
+	};
+	if (!kill("SIGTERM")) return;
+	setTimeout(() => {
+		if (!exited?.()) kill("SIGKILL");
+	}, 5000).unref();
+}
 
 /** No isolation: agents run on the host, as pstack always did. */
 export class PlainSandbox implements Sandbox {
@@ -86,7 +109,7 @@ export class PlainSandbox implements Sandbox {
 	// The branch lives in the host repo already.
 	async exportBranch(): Promise<void> {}
 
-	launchPi(_runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): PiLaunch {
+	async launchPi(_runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): Promise<PiLaunch> {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pstack-"));
 		const paths: Record<string, string> = {};
 		for (const [name, content] of Object.entries(files)) {
@@ -103,21 +126,8 @@ export class PlainSandbox implements Sandbox {
 		return { ...piInvocation(args(paths)), cwd, env, cleanup };
 	}
 
-	stopRun(_runId: string, pid: number | undefined): void {
-		if (pid === undefined) return;
-		if (process.platform === "win32") {
-			spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-			return;
-		}
-		// A process that already exited has nothing to stop.
-		const kill = (signal: NodeJS.Signals): boolean => {
-			try {
-				return process.kill(pid, signal);
-			} catch {
-				return false;
-			}
-		};
-		if (kill("SIGTERM")) setTimeout(() => kill("SIGKILL"), 5000).unref();
+	async stopRun(_runId: string, pid: number | undefined, exited?: () => boolean): Promise<void> {
+		killLocal(pid, exited);
 	}
 
 	// The epic folder is on the host already.

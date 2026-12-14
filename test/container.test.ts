@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type ContainerConfig, ContainerSandbox, execArgs, repoHash, runArgs, sandboxEnv } from "../extensions/pstack/container.ts";
 import { type ExecLike, defaultExec } from "../extensions/pstack/engine.ts";
+import { type SpawnOptions, SubagentManager, sandboxFor } from "../extensions/pstack/runner.ts";
+import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
 
 const home = join(tmpdir(), "home-x");
 const config = (over: Partial<ContainerConfig> = {}): ContainerConfig => ({
@@ -62,7 +65,7 @@ test("runArgs carries every required flag and no forbidden one", () => {
 	assert.ok(mounts.includes(`type=bind,src=${config().mainRoot},dst=/src,readonly`));
 	assert.ok(mounts.includes(`type=bind,src=${config().outbox},dst=/outbox`));
 	assert.ok(mounts.includes(`type=bind,src=${config().readOnly[0].host},dst=/roles/user,readonly`));
-	assert.deepEqual(valuesOf(args, "-e"), ["HOME=/home/agent", "npm_config_cache=/cache/npm", "PSTACK_IN_SANDBOX=1"]);
+	assert.deepEqual(valuesOf(args, "-e"), ["HOME=/home/agent", "npm_config_cache=/cache/npm", "PSTACK_IN_SANDBOX=1", "PI_CODING_AGENT_DIR=/home/agent/pi-agent"]);
 	assert.deepEqual(args.slice(-3), ["pstack-agent:abc", "sleep", "infinity"]);
 	for (const forbidden of ["--privileged", "--network", "docker.sock", "podman.sock"]) {
 		assert.ok(!args.some((a) => a.includes(forbidden)), forbidden);
@@ -196,6 +199,7 @@ test("status names the engine, and the tools that run outside", () => {
 });
 
 const inspect = ["container", "inspect", "-f", "{{.State.Running}}", "pstack-0123456789ab-42"];
+const setup = ["exec", "pstack-0123456789ab-42", "/opt/pstack/sandbox/agent-dir.sh"];
 
 test("ensureStarted leaves a running container alone, replaces a stopped one, and starts a missing one", async () => {
 	const scenario = async (state: Reply) => {
@@ -205,8 +209,8 @@ test("ensureStarted leaves a running container alone, replaces a stopped one, an
 		return calls.map((c) => c.args);
 	};
 	assert.deepEqual(await scenario({ code: 0, stdout: "true\n" }), [inspect]);
-	assert.deepEqual(await scenario({ code: 0, stdout: "false\n" }), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config())]);
-	assert.deepEqual(await scenario({ code: 1, stdout: "", stderr: "Error: No such container" }), [inspect, runArgs(config())]);
+	assert.deepEqual(await scenario({ code: 0, stdout: "false\n" }), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup]);
+	assert.deepEqual(await scenario({ code: 1, stdout: "", stderr: "Error: No such container" }), [inspect, runArgs(config()), setup]);
 });
 
 test("ensureStarted shares one check between concurrent calls, trusts it for 10 s, then checks again", async () => {
@@ -225,7 +229,7 @@ test("ensureStarted shares one check between concurrent calls, trusts it for 10 
 	clock += 1;
 	state = "false\n";
 	await sandbox.ensureStarted();
-	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config())]);
+	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup]);
 });
 
 test("runCommand and git check the container first, and a container that cannot start is a failure, not a throw", async () => {
@@ -257,6 +261,7 @@ test("ensureStarted throws with the engine's output when run fails, and tries ag
 		config(),
 		fakeRun((call) => {
 			if (call.args[1] === "inspect") return { code: 1, stdout: "" };
+			if (call.args[0] !== "run") return { code: 0, stdout: "" };
 			runs++;
 			return runs === 1 ? { code: 125, stdout: "", stderr: "Unable to find image 'pstack-agent:abc'\n" } : { code: 0, stdout: "id\n" };
 		}, []),
@@ -283,4 +288,241 @@ test("repoHash is the first 12 hex characters of sha256 of the real path", () =>
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("a container whose agent folder setup fails is removed, so the next start makes it again", async () => {
+	const calls: Call[] = [];
+	let setups = 0;
+	const sandbox = new ContainerSandbox(
+		config(),
+		fakeRun((call) => {
+			if (call.args[1] === "inspect") return { code: 1, stdout: "" };
+			if (call.args.at(-1) === "/opt/pstack/sandbox/agent-dir.sh") return ++setups === 1 ? { code: 1, stdout: "", stderr: "cp: read-only\n" } : { code: 0, stdout: "" };
+			return { code: 0, stdout: "id\n" };
+		}, calls),
+	);
+	await assert.rejects(sandbox.ensureStarted(), { message: "Could not set up Pi's agent folder in container pstack-0123456789ab-42: cp: read-only" });
+	assert.deepEqual(calls.map((c) => c.args), [inspect, runArgs(config()), setup, ["rm", "-f", "pstack-0123456789ab-42"]]);
+	await sandbox.ensureStarted();
+	assert.equal(setups, 2);
+});
+
+test("agent-dir.sh makes the agent folder runArgs points Pi at, from the image's", () => {
+	const script = readFileSync(join(import.meta.dirname, "..", "sandbox", "agent-dir.sh"), "utf8");
+	assert.match(script, /^src=\/opt\/pi-agent$/m);
+	assert.match(script, /^dst=\/home\/agent\/pi-agent$/m);
+	assert.ok(runArgs(config()).includes("PI_CODING_AGENT_DIR=/home/agent/pi-agent"));
+	assert.match(readFileSync(join(import.meta.dirname, "..", "sandbox", "Containerfile"), "utf8"), /^ENV PI_CODING_AGENT_DIR=\/opt\/pi-agent$/m);
+});
+
+// A temp folder for the outbox and a host home with Pi's settings.json.
+function scratch(settings?: object): { dir: string; home: string; outbox: string; done: () => void } {
+	const dir = mkdtempSync(join(tmpdir(), "pstack-launch-"));
+	const home = join(dir, "home");
+	mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+	if (settings) writeFileSync(join(home, ".pi", "agent", "settings.json"), JSON.stringify(settings));
+	return { dir, home, outbox: join(dir, "outbox"), done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+const piArgs = (model?: string) => (paths: Record<string, string>) => [
+	"--mode", "json", "-p", ...(model ? ["--model", model] : []), ...(paths["agent.md"] ? ["--append-system-prompt", paths["agent.md"]] : []), `@${paths["task.md"]}`,
+];
+
+test("launchPi writes the brief to the outbox and runs pi through run-agent.sh by exec", async () => {
+	const s = scratch();
+	try {
+		const c = config({ outbox: s.outbox });
+		const calls: Call[] = [];
+		const sandbox = new ContainerSandbox(c, fakeRun((call) => (call.args[1] === "inspect" ? { code: 0, stdout: "true\n" } : { code: 0, stdout: "" }), calls), Date.now, s.home);
+		let given: Record<string, string> = {};
+		const launch = await sandbox.launchPi("a7", { "task.md": "the task", "agent.md": "the role" }, "/work/trees/story-1", { PSTACK_DEPTH: "2", PATH: "/host/bin", GH_TOKEN: "ghp_x" }, (paths) => {
+			given = paths;
+			return piArgs("anthropic/claude-haiku-4-5")(paths);
+		});
+		assert.deepEqual(calls.map((c) => c.args), [inspect], "the container is checked first, and nothing else runs");
+		assert.deepEqual(given, { "task.md": "/outbox/runs/a7/task.md", "agent.md": "/outbox/runs/a7/agent.md" });
+		const runDir = join(s.outbox, "runs", "a7");
+		assert.equal(readFileSync(join(runDir, "task.md"), "utf8"), "the task");
+		assert.equal(readFileSync(join(runDir, "agent.md"), "utf8"), "the role");
+
+		assert.equal(launch.command, "/usr/bin/docker");
+		assert.deepEqual(launch.args, [
+			"exec", "-i", "-w", "/work/trees/story-1", "-e", "PSTACK_DEPTH", "-e", "PSTACK_IN_SANDBOX", "-e", "ANTHROPIC_API_KEY", c.name,
+			"/opt/pstack/sandbox/run-agent.sh", "a7", "pi", "--mode", "json", "-p", "--model", "anthropic/claude-haiku-4-5",
+			"--append-system-prompt", "/outbox/runs/a7/agent.md", "@/outbox/runs/a7/task.md",
+		]);
+		assert.equal(launch.cwd, c.mainRoot);
+		// The engine client copies each -e name's value from its own environment: the key is there, never in the arguments.
+		assert.equal(launch.env.ANTHROPIC_API_KEY, "sk-ant-secret-value");
+		assert.ok(!launch.args.some((a) => a.includes("sk-ant-secret-value")));
+		assert.equal(launch.env.PSTACK_DEPTH, "2");
+		assert.equal(launch.env.PSTACK_IN_SANDBOX, "1");
+		// The client itself runs on the host, without GitHub credentials.
+		assert.equal(launch.env.GH_TOKEN, undefined);
+		assert.equal(launch.env.GH_CONFIG_DIR, join(s.home, ".pi", "agent", "pstack", "no-gh-config"));
+		assert.equal(launch.env.GIT_SSH_COMMAND, "false");
+
+		launch.cleanup();
+		assert.ok(!existsSync(runDir));
+	} finally {
+		s.done();
+	}
+});
+
+test("launchPi maps a host cwd into the sandbox and fails for one outside it", async () => {
+	const s = scratch();
+	try {
+		const c = config({ outbox: s.outbox });
+		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		const dirOf = async (cwd: string) => {
+			const launch = await sandbox.launchPi("a1", { "task.md": "t" }, cwd, {}, piArgs("anthropic/x"));
+			return launch.args[launch.args.indexOf("-w") + 1];
+		};
+		assert.equal(await dirOf("/work"), "/work");
+		assert.equal(await dirOf("/src/pkg"), "/src/pkg");
+		assert.equal(await dirOf(join(c.mainRoot, "pkg")), "/src/pkg");
+		const outside = join(home, "elsewhere");
+		await assert.rejects(dirOf(outside), { message: `${outside} is outside the sandbox` });
+	} finally {
+		s.done();
+	}
+});
+
+test("launchPi refuses a provider without an api_key, naming it", async () => {
+	const s = scratch({ defaultProvider: "openai" });
+	try {
+		const c = config({ outbox: s.outbox, keys: {} });
+		const calls: Call[] = [];
+		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
+		const refused = (provider: string) => ({ message: `${provider} has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)` });
+		// An OAuth login only: auth.json gave no key.
+		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("anthropic/claude-haiku-4-5")), refused("anthropic"));
+		// No model: Pi's defaultProvider.
+		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs()), refused("openai"));
+		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("claude-haiku-4-5")), refused("openai"));
+		// A provider pstack has no key name for.
+		const keyed = new ContainerSandbox(config({ outbox: s.outbox }), running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
+		await assert.rejects(keyed.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("google/gemini-2.5-pro")), refused("google"));
+		assert.equal(calls.length, 0, "nothing runs in the container");
+		assert.ok(!existsSync(join(s.outbox, "runs", "a1")), "nothing is written to the outbox");
+	} finally {
+		s.done();
+	}
+});
+
+test("launchPi refuses a run with no model when Pi has no defaultProvider", async () => {
+	const s = scratch({});
+	try {
+		const sandbox = new ContainerSandbox(config({ outbox: s.outbox }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs()), {
+			message: "the run names no model and ~/.pi/agent/settings.json has no defaultProvider, so pstack can't tell which API key to pass into the container",
+		});
+	} finally {
+		s.done();
+	}
+});
+
+test("launchPi refuses a run id that could leave the outbox", async () => {
+	const s = scratch();
+	try {
+		const sandbox = new ContainerSandbox(config({ outbox: s.outbox }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		await assert.rejects(sandbox.launchPi("../a1", { "task.md": "t" }, "/work", {}, piArgs("anthropic/x")), { message: "../a1 is not a valid run id" });
+	} finally {
+		s.done();
+	}
+});
+
+// The pid of a process that has exited.
+const gonePid = (): number => spawnSync(process.execPath, ["-e", ""]).pid as number;
+
+test("stopRun on a vanished container or client does not throw", async () => {
+	const calls: Call[] = [];
+	const vanished = new ContainerSandbox(config(), fakeRun(() => ({ code: 1, stdout: "", stderr: "Error: No such container: pstack-0123456789ab-42\n" }), calls));
+	await vanished.stopRun("a7", gonePid());
+	await vanished.stopRun("a7", undefined, () => true);
+	assert.deepEqual(calls[0].args, ["exec", "pstack-0123456789ab-42", "/opt/pstack/sandbox/stop-agent.sh", "a7"]);
+	assert.equal(calls[0].timeoutMs, 20_000);
+
+	// An engine call that throws still lets the client kill run.
+	const throwing = new ContainerSandbox(config(), async () => {
+		throw new Error("spawn docker ENOENT");
+	});
+	await throwing.stopRun("a7", gonePid());
+});
+
+test("inside the sandbox, subagents launch natively", () => {
+	const container = new ContainerSandbox(config(), defaultExec);
+	const options = { label: "l", agent: "general", prompt: "", cwd: ".", readonly: true, background: false, depth: 1, sandbox: container };
+	assert.equal(sandboxFor(options, { PSTACK_IN_SANDBOX: "1" }).mode, "plain");
+	assert.equal(sandboxFor(options, {}), container);
+	assert.equal(sandboxFor({ ...options, sandbox: undefined }, {}).mode, "plain");
+});
+
+// A sandbox for SubagentManager tests: only launchPi and stopRun are used.
+function fakeSandbox(launchPi: () => Promise<PiLaunch>, stops: { runId: string; pid?: number; exited?: () => boolean }[] = []): Sandbox {
+	return {
+		mode: "container",
+		launchPi,
+		stopRun: async (runId: string, pid?: number, exited?: () => boolean) => {
+			stops.push({ runId, pid, exited });
+		},
+	} as unknown as Sandbox;
+}
+
+const spawnOptions = (sandbox: Sandbox): SpawnOptions => ({ label: "l", agent: "general", prompt: "the task", cwd: ".", readonly: true, background: true, depth: 0, sandbox });
+
+test("a launchPi that throws ends the run as failed with its message", async () => {
+	const manager = new SubagentManager(() => {});
+	const message = "anthropic has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)";
+	const run = manager.start("a1", spawnOptions(fakeSandbox(async () => Promise.reject(new Error(message)))));
+	assert.equal(run.status, "running");
+	const done = await run.done;
+	assert.equal(done.status, "failed");
+	assert.equal(done.error, message);
+	assert.ok(done.endedAt !== undefined);
+	assert.equal(manager.stop("a1"), false, "nothing is left to stop");
+});
+
+test("a run stopped while its container starts is marked stopped and never spawned", async () => {
+	const manager = new SubagentManager(() => {});
+	let release!: (launch: PiLaunch) => void;
+	const stops: { runId: string }[] = [];
+	const run = manager.start("a1", spawnOptions(fakeSandbox(() => new Promise((resolve) => (release = resolve)), stops)));
+	assert.equal(manager.stop("a1"), true);
+	let spawned = false;
+	let cleaned = 0;
+	release({
+		get command() {
+			spawned = true;
+			return process.execPath;
+		},
+		args: [],
+		cwd: ".",
+		env: {},
+		cleanup: () => cleaned++,
+	});
+	const done = await run.done;
+	assert.equal(done.status, "stopped");
+	assert.equal(spawned, false);
+	assert.equal(cleaned, 1);
+	assert.deepEqual(stops, [], "there is no process to stop");
+});
+
+test("stop tells the sandbox whether the client has exited, so no late SIGKILL reaches a reused pid", async () => {
+	const manager = new SubagentManager(() => {});
+	const stops: { runId: string; pid?: number; exited?: () => boolean }[] = [];
+	const launch: PiLaunch = { command: process.execPath, args: ["-e", "setTimeout(() => {}, 30000)"], cwd: ".", env: { ...process.env }, cleanup: () => {} };
+	const run = manager.start("a1", spawnOptions(fakeSandbox(async () => launch, stops)));
+	// The launch resolves and the client spawns on a later tick.
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(manager.stop("a1"), true);
+	assert.equal(stops.length, 1);
+	const [stop] = stops;
+	assert.equal(stop.runId, "a1");
+	assert.equal(typeof stop.pid, "number");
+	assert.equal(stop.exited?.(), false);
+	process.kill(stop.pid as number);
+	const done = await run.done;
+	assert.equal(done.status, "stopped");
+	assert.equal(stop.exited?.(), true);
 });

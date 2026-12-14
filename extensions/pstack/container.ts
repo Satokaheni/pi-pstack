@@ -1,11 +1,13 @@
 // Container isolation: one hardened container per Pi session, and every agent-facing command is an `exec` into it.
 import { createHash, randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
+import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
 import { type Engine, type ExecLike, defaultExec } from "./engine.ts";
 import { type CommandResult, MAX_OUTPUT, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
-import type { PiLaunch, Sandbox, Tree } from "./sandbox.ts";
+import { killLocal, type PiLaunch, type Sandbox, type Tree } from "./sandbox.ts";
 
 export interface ContainerConfig {
 	engine: Engine;
@@ -26,7 +28,12 @@ export interface ContainerConfig {
 
 const RUN_AGENT = "/opt/pstack/sandbox/run-agent.sh";
 const STOP_AGENT = "/opt/pstack/sandbox/stop-agent.sh";
-const KEY_NAMES = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+const AGENT_DIR_SETUP = "/opt/pstack/sandbox/agent-dir.sh";
+/** Pi's agent folder in the container: writable, unlike the image's /opt/pi-agent. agent-dir.sh makes it. */
+const PI_AGENT_DIR = "/home/agent/pi-agent";
+/** The environment name each provider's API key goes in by. */
+const PROVIDER_KEYS: Record<string, string> = { anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY" };
+const KEY_NAMES = Object.values(PROVIDER_KEYS);
 const ENGINE_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 120_000;
 const GIT_TIMEOUT_MS = 120_000;
@@ -65,7 +72,7 @@ export function runArgs(c: ContainerConfig): string[] {
 		"--mount", bind(c.mainRoot, "/src", true),
 		"--mount", bind(c.outbox, "/outbox", false),
 		...c.readOnly.flatMap((r) => ["--mount", bind(r.host, r.sandbox, true)]),
-		"-e", "HOME=/home/agent", "-e", "npm_config_cache=/cache/npm", "-e", "PSTACK_IN_SANDBOX=1",
+		"-e", "HOME=/home/agent", "-e", "npm_config_cache=/cache/npm", "-e", "PSTACK_IN_SANDBOX=1", "-e", `PI_CODING_AGENT_DIR=${PI_AGENT_DIR}`,
 		c.image, "sleep", "infinity",
 	];
 }
@@ -103,6 +110,8 @@ export class ContainerSandbox implements Sandbox {
 		private readonly c: ContainerConfig,
 		private readonly run: ExecLike = defaultExec,
 		private readonly now: () => number = Date.now,
+		/** The host home: Pi's settings.json and pstack's empty gh config folder. */
+		private readonly home: string = homedir(),
 	) {}
 
 	status(): string {
@@ -132,6 +141,12 @@ export class ContainerSandbox implements Sandbox {
 		if (inspect.code === 0) await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
 		const started = await this.run(enginePath, args, START_TIMEOUT_MS);
 		if (started.code !== 0) throw new Error(`Could not start container ${name}: ${`${started.stderr ?? ""}${started.stdout}`.trim()}`);
+		const setup = await this.run(enginePath, ["exec", name, AGENT_DIR_SETUP], ENGINE_TIMEOUT_MS);
+		if (setup.code !== 0) {
+			// A running container is trusted as set up, so one whose setup failed must not stay.
+			await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
+			throw new Error(`Could not set up Pi's agent folder in container ${name}: ${`${setup.stderr ?? ""}${setup.stdout}`.trim()}`);
+		}
 	}
 
 	/** Removes the container; its volumes stay. */
@@ -183,12 +198,65 @@ export class ContainerSandbox implements Sandbox {
 		throw notYet();
 	}
 
-	launchPi(): PiLaunch {
-		throw notYet();
+	/** Writes `files` to the run's outbox folder and runs Pi by exec, through run-agent.sh so stopRun can stop it. */
+	async launchPi(runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): Promise<PiLaunch> {
+		await this.ensureStarted();
+		// The id names a folder on the host and a file in the container.
+		if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runId)) throw new Error(`${runId} is not a valid run id`);
+		const paths = Object.fromEntries(Object.keys(files).map((name) => [name, `/outbox/runs/${runId}/${name}`]));
+		const piArgs = args(paths);
+		this.requireKey(piArgs);
+		const dir = /^\/(work|src)(\/|$)/.test(cwd) ? cwd : this.toSandboxPath(cwd);
+
+		const runDir = path.join(this.c.outbox, "runs", runId);
+		mkdirSync(runDir, { recursive: true });
+		// Readable by the container's uid 1000, which need not be the host user. A brief holds no credential.
+		for (const [name, content] of Object.entries(files)) writeFileSync(path.join(runDir, name), content, { encoding: "utf8", mode: 0o644 });
+		const cleanup = () => {
+			try {
+				rmSync(runDir, { recursive: true, force: true });
+			} catch {
+				// A run folder left behind is harmless.
+			}
+		};
+		const inner = sandboxEnv(env, this.c.keys);
+		return {
+			command: this.c.enginePath,
+			args: execArgs(this.c, { dir, env: inner, interactive: true }, [RUN_AGENT, runId, "pi", ...piArgs]),
+			cwd: this.c.mainRoot,
+			// The engine client is a host process and needs the host env; it copies each -e name's value from it.
+			env: { ...withoutCredentials(USER_ENV, emptyGhConfigDir(this.home)), ...inner },
+			cleanup,
+		};
 	}
 
-	stopRun(): void {
-		throw notYet();
+	/** Throws unless the run's provider has an API key to pass in: Pi inside has no auth.json and cannot log in. */
+	private requireKey(piArgs: string[]): void {
+		const at = piArgs.indexOf("--model");
+		const model = at >= 0 ? piArgs[at + 1] : undefined;
+		const provider = model?.includes("/") ? model.slice(0, model.indexOf("/")) : this.defaultProvider();
+		if (!provider) throw new Error("the run names no model and ~/.pi/agent/settings.json has no defaultProvider, so pstack can't tell which API key to pass into the container");
+		const name = Object.hasOwn(PROVIDER_KEYS, provider) ? PROVIDER_KEYS[provider] : undefined;
+		if (!name || !this.c.keys[name]) throw new Error(`${provider} has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)`);
+	}
+
+	private defaultProvider(): string | undefined {
+		try {
+			const settings = JSON.parse(readFileSync(path.join(this.home, ".pi", "agent", "settings.json"), "utf8"));
+			return typeof settings?.defaultProvider === "string" && settings.defaultProvider ? settings.defaultProvider : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Stops the run inside the container, then the local engine client. Never rejects: either may be gone already. */
+	async stopRun(runId: string, pid: number | undefined, exited?: () => boolean): Promise<void> {
+		try {
+			await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);
+		} catch {
+			// The engine is gone, and the run's processes with it.
+		}
+		killLocal(pid, exited);
 	}
 
 	async syncEpic(): Promise<void> {

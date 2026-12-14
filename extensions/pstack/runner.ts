@@ -2,7 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as path from "node:path";
 import { assertTrustedRepo, emptyGhConfigDir, trustedEnv, trustedGitArgs, withHooksDir, withoutCredentials } from "./credentials.ts";
 import { runCommand, runTool } from "./mechanics.ts";
-import { PlainSandbox, type Sandbox } from "./sandbox.ts";
+import { type PiLaunch, PlainSandbox, type Sandbox } from "./sandbox.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
 /** A pull request's state on GitHub, as `gh pr view` last reported it. */
@@ -136,6 +136,12 @@ let hostSandbox: Sandbox | undefined;
 /** The sandbox of a run that names none. */
 const plainSandbox = (): Sandbox => (hostSandbox ??= new PlainSandbox({ runCommand, exec: runTool, createWorktree: async (...args) => createWorktree(...args) }));
 
+/** Where a run's Pi starts. Inside the container a run starts natively there: the container is the boundary already. */
+export function sandboxFor(options: SpawnOptions, env: NodeJS.ProcessEnv = process.env): Sandbox {
+	if (env.PSTACK_IN_SANDBOX === "1") return plainSandbox();
+	return options.sandbox ?? plainSandbox();
+}
+
 function describeTool(name: string, args: Record<string, unknown>): string {
 	const file = (args.path ?? args.file_path) as string | undefined;
 	switch (name) {
@@ -248,7 +254,8 @@ export class RunEvents {
 
 export class SubagentManager {
 	readonly runs: SubagentRun[] = [];
-	private readonly processes = new Map<string, { child: ChildProcess; sandbox: Sandbox }>();
+	/** Live runs; `child` is unset while the sandbox is still launching. */
+	private readonly processes = new Map<string, { child?: ChildProcess; sandbox: Sandbox }>();
 	private readonly stopped = new Set<string>();
 	private readonly listeners = new Set<() => void>();
 	private nextId = 1;
@@ -295,19 +302,11 @@ export class SubagentManager {
 	}
 
 	start(id: string, options: SpawnOptions): SubagentRun {
-		const sandbox = options.sandbox ?? plainSandbox();
+		const sandbox = sandboxFor(options);
 		const cwd = options.worktree?.dir ?? options.cwd;
 		const files: Record<string, string> = { "task.md": options.prompt };
 		if (options.agentPrompt) files["agent.md"] = options.agentPrompt;
-		const launch = sandbox.launchPi(id, files, cwd, childEnv(id, options, process.env, emptyGhConfigDir()), (paths) => {
-			const args = ["--mode", "json", "-p", "--no-session"];
-			if (options.model) args.push("--model", options.model);
-			if (options.thinking) args.push("--thinking", options.thinking);
-			if (options.readonly) args.push("--tools", "-edit,-write");
-			if (paths["agent.md"]) args.push("--append-system-prompt", paths["agent.md"]);
-			args.push(`@${paths["task.md"]}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
-			return args;
-		});
+		const env = childEnv(id, options, process.env, emptyGhConfigDir());
 
 		let resolveDone!: (run: SubagentRun) => void;
 		const run: SubagentRun = {
@@ -335,7 +334,50 @@ export class SubagentManager {
 			}),
 		};
 		this.runs.push(run);
+		this.processes.set(id, { sandbox });
+		const end = (status: RunStatus, error?: unknown) => {
+			if (error !== undefined) run.error = (error as Error).message;
+			this.processes.delete(id);
+			run.endedAt = Date.now();
+			run.status = this.stopped.has(id) ? "stopped" : status;
+			this.changed();
+			resolveDone(run);
+		};
 
+		// A container launch starts the container first, so the process spawns once the launch resolves.
+		void (async () => {
+			let launch: PiLaunch;
+			try {
+				launch = await sandbox.launchPi(id, files, cwd, env, (paths) => {
+					const args = ["--mode", "json", "-p", "--no-session"];
+					if (options.model) args.push("--model", options.model);
+					if (options.thinking) args.push("--thinking", options.thinking);
+					if (options.readonly) args.push("--tools", "-edit,-write");
+					if (paths["agent.md"]) args.push("--append-system-prompt", paths["agent.md"]);
+					args.push(`@${paths["task.md"]}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
+					return args;
+				});
+			} catch (error) {
+				return end("failed", error);
+			}
+			// Stopped while launching: nothing was started, so nothing is spawned.
+			if (this.stopped.has(id)) {
+				launch.cleanup();
+				return end("stopped");
+			}
+			try {
+				this.spawnRun(id, run, sandbox, launch, options.label, resolveDone);
+			} catch (error) {
+				launch.cleanup();
+				end("failed", error);
+			}
+		})();
+
+		this.changed();
+		return run;
+	}
+
+	private spawnRun(id: string, run: SubagentRun, sandbox: Sandbox, launch: PiLaunch, label: string, resolveDone: (run: SubagentRun) => void): void {
 		const child = spawn(launch.command, launch.args, {
 			cwd: launch.cwd,
 			shell: false,
@@ -346,7 +388,7 @@ export class SubagentManager {
 		this.processes.set(id, { child, sandbox });
 
 		let buffer = "";
-		const events = new RunEvents(run, () => this.changed(), this.onUsage, options.label);
+		const events = new RunEvents(run, () => this.changed(), this.onUsage, label);
 
 		child.stdout?.on("data", (chunk: Buffer) => {
 			const lines = chunk.toString().split("\n");
@@ -375,16 +417,20 @@ export class SubagentManager {
 		};
 		child.on("error", (error) => finish(null, error));
 		child.on("close", (code) => finish(code));
-
-		this.changed();
-		return run;
 	}
 
 	stop(id: string): boolean {
 		const live = this.processes.get(id);
-		if (!live?.child.pid) return false;
+		if (!live) return false;
+		const { child, sandbox } = live;
+		// Still launching: the launch sees the stop and spawns nothing.
+		if (!child) {
+			this.stopped.add(id);
+			return true;
+		}
+		if (!child.pid) return false;
 		this.stopped.add(id);
-		live.sandbox.stopRun(id, live.child.pid);
+		void sandbox.stopRun(id, child.pid, () => child.exitCode !== null || child.signalCode !== null);
 		return true;
 	}
 
