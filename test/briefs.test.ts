@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { extensionFacts } from "../extensions/pstack/briefs.ts";
 import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
-import type { Steps } from "../extensions/pstack/steps.ts";
+import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
 import { SMALL, withSteps } from "./workflow-helpers.ts";
 
@@ -67,4 +67,16 @@ test("spec and curate facts are keyed by kind", () => {
 	assert.match(at("split"), /The spec: /);
 	assert.match(at("lessons"), /Lessons file: \/repo\/lessons\.md/);
 	assert.doesNotMatch(at("design"), /Lessons file/);
+});
+
+test("the default workflow pins which steps get the test command and the sandbox line", () => {
+	const testCommand = ["tests", "tests-review", "code", "code-review", "deslop", "thermo", "interrogate"];
+	const sandbox = ["impl", "impl-review", "proof"];
+	const state = startEpic("Add a flag", "small", Date.UTC(2026, 11, 13), DEFAULT_STEPS);
+	const defaults = { ...DEFAULT_WORKFLOW, sandboxes: { databricks: ["dev-sandbox"] } };
+	for (const { id } of [...DEFAULT_STEPS.project, ...DEFAULT_STEPS.story]) {
+		const text = extensionFacts({ state, config: defaults, mainRoot: "/repo", step: id, story: "s1", testCommand: "npm test", lessonsPath: "/repo/lessons.md", roleFiles: [], userAgentsDir: "/home/agents" });
+		assert.equal(text.includes("Test command:"), testCommand.includes(id), `${id}: test command`);
+		assert.equal(text.includes("Allowed sandbox targets"), sandbox.includes(id), `${id}: sandbox line`);
+	}
 });
