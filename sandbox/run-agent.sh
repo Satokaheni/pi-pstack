@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-agent.sh <runId> <cmd...>: runs cmd as the leader of a new process group and records the group in
+# run-agent.sh <runId> <cmd...>: runs cmd in a new process group and records the group in
 # /tmp/pstack-runs/<runId>.pgid, so stop-agent.sh can stop the command and everything it started.
 set -eu
 
@@ -18,6 +18,17 @@ case "$run_id" in
 esac
 
 mkdir -p /tmp/pstack-runs
-# setsid makes the inner sh a session and group leader, so its pid is the pgid; -w keeps the exit status
-# when setsid has to fork.
-exec setsid -w sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "/tmp/pstack-runs/$run_id.pgid" "$@"
+# The leader shell stays as the group's leader (its pid is the pgid) and runs cmd in the foreground, so stdin, stdout
+# and the exit status pass through, and the pgid file goes when cmd ends. A stale file could name a reused pid later.
+# Signals reach cmd through the group (stop-agent.sh), not through this shell; the traps only turn them into an exit,
+# which runs the EXIT trap.
+leader='f=$1
+shift
+echo "$$" > "$f" || exit 1
+trap "rm -f \"\$f\"" EXIT
+trap "exit 129" HUP
+trap "exit 130" INT
+trap "exit 143" TERM
+"$@"'
+# -w keeps the exit status when setsid has to fork.
+exec setsid -w sh -c "$leader" sh "/tmp/pstack-runs/$run_id.pgid" "$@"

@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import type { Engine, ExecLike } from "./engine.ts";
@@ -40,13 +40,42 @@ export function piVersion(): string {
 	return VERSION;
 }
 
-function copyTree(from: string, to: string): void {
-	mkdirSync(to, { recursive: true });
-	for (const entry of readdirSync(from, { withFileTypes: true })) {
-		if (LEFT_OUT.has(entry.name)) continue;
-		// Links are left out: they would point outside the context, or at the host.
-		if (entry.isDirectory()) copyTree(join(from, entry.name), join(to, entry.name));
-		else if (entry.isFile()) copyFileSync(join(from, entry.name), join(to, entry.name));
+// Inside pi-pstack's own git work tree only tracked files go in, so a stray untracked file (an .env, say) never reaches
+// the image. Local reads only, with no fsmonitor.
+function trackedFiles(pkgDir: string): string[] | undefined {
+	const git = (args: string[]) =>
+		execFileSync("git", ["-c", "core.fsmonitor=false", ...args], { cwd: pkgDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+	try {
+		if (canonical(git(["rev-parse", "--show-toplevel"]).trim()) !== canonical(pkgDir)) return undefined;
+		return git(["ls-files", "-z"]).split("\0").filter(Boolean);
+	} catch {
+		return undefined;
+	}
+}
+
+function walkedFiles(dir: string, prefix = ""): string[] {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+		if (LEFT_OUT.has(entry.name)) return [];
+		const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+		return entry.isDirectory() ? walkedFiles(join(dir, entry.name), rel) : [rel];
+	});
+}
+
+// Regular files only: a link would point outside the context, or at the host.
+function copyPackage(pkgDir: string, to: string): void {
+	for (const rel of trackedFiles(pkgDir) ?? walkedFiles(pkgDir)) {
+		const parts = rel.split("/");
+		if (parts.some((part) => LEFT_OUT.has(part))) continue;
+		const from = join(pkgDir, ...parts);
+		let stat: Stats;
+		try {
+			stat = lstatSync(from);
+		} catch {
+			continue;
+		}
+		if (!stat.isFile()) continue;
+		mkdirSync(join(to, ...parts.slice(0, -1)), { recursive: true });
+		copyFileSync(from, join(to, ...parts));
 	}
 }
 
@@ -83,24 +112,52 @@ function canonical(path: string): string {
 
 const execForm = (args: string[]): string => `RUN [${args.map((a) => JSON.stringify(a)).join(", ")}]`;
 
-export function buildContext(home: string, inputs: ImageInputs): { dir: string; tag: string; skipped: string[] } {
-	const dir = join(home, ".pi", "agent", "pstack", "image");
-	rmSync(dir, { recursive: true, force: true });
-	copyTree(inputs.pkgDir, join(dir, "pstack"));
+// pi-pstack itself is installed from /opt/pstack, whatever source the settings name it by: a local path to pkgDir, or
+// any source whose last segment, less a scheme, .git and @version, is pi-pstack.
+function isPstack(source: string, pkgDir: string, settingsDir: string): boolean {
+	if (canonical(isAbsolute(source) ? source : resolve(settingsDir, source)) === canonical(pkgDir)) return true;
+	const last = source
+		.replace(/^(npm|git):/i, "")
+		.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+		.replace(/[?#].*$/, "")
+		.split(/[\\/:]/)
+		.filter(Boolean)
+		.at(-1);
+	return last?.replace(/(.)@.*$/, "$1").replace(/\.git$/i, "") === "pi-pstack";
+}
 
+export function buildContext(home: string, inputs: ImageInputs): { dir: string; tag: string; skipped: string[] } {
 	const installs: string[] = [];
 	const skipped: string[] = [];
-	const self = canonical(inputs.pkgDir);
 	for (const source of inputs.packages) {
+		if (isPstack(source, inputs.pkgDir, inputs.settingsDir)) continue;
 		if (source.startsWith("npm:")) installs.push(execForm(["pi", "install", source]));
-		else if (canonical(isAbsolute(source) ? source : resolve(inputs.settingsDir, source)) === self) continue;
 		else skipped.push(source);
 	}
 
-	const template = readFileSync(join(inputs.pkgDir, "sandbox", "Containerfile"), "utf8");
-	const containerfile = template.replaceAll("{{PI_VERSION}}", inputs.piVersion).replaceAll("{{PI_PACKAGES}}", installs.join("\n"));
-	writeFileSync(join(dir, "Containerfile"), containerfile);
-	return { dir, tag: `pstack-agent:${contextHash(dir, inputs.base)}`, skipped };
+	// Each context is written to a fresh folder and renamed to its tag's name, so concurrent sessions never share a
+	// half-written folder and a tag always names the folder that was built. Older folders are left in place.
+	const pstackDir = join(home, ".pi", "agent", "pstack");
+	mkdirSync(pstackDir, { recursive: true });
+	const tmp = mkdtempSync(join(pstackDir, "image-tmp-"));
+	try {
+		copyPackage(inputs.pkgDir, join(tmp, "pstack"));
+		const template = readFileSync(join(inputs.pkgDir, "sandbox", "Containerfile"), "utf8");
+		const containerfile = template.replaceAll("{{PI_VERSION}}", () => inputs.piVersion).replaceAll("{{PI_PACKAGES}}", () => installs.join("\n"));
+		writeFileSync(join(tmp, "Containerfile"), containerfile);
+		const hash = contextHash(tmp, inputs.base);
+		const dir = join(pstackDir, `image-${hash}`);
+		if (!existsSync(dir)) {
+			try {
+				renameSync(tmp, dir);
+			} catch (error) {
+				if (!existsSync(dir)) throw error;
+			}
+		}
+		return { dir, tag: `pstack-agent:${hash}`, skipped };
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
 }
 
 function lastLines(text: string, count: number): string {

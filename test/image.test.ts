@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ExecLike } from "../extensions/pstack/engine.ts";
 import { buildContext, ensureImage, type ImageInputs, piVersion } from "../extensions/pstack/image.ts";
+import { exportFiles as exportWith, nameProblem, pathProblem } from "../sandbox/export-files.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -35,9 +36,9 @@ function fixture(): { home: string; pkgDir: string; settingsDir: string; inputs:
 test("the image tag changes when any context file changes and not otherwise", () => {
 	const { home, pkgDir, inputs } = fixture();
 	const first = buildContext(home, inputs);
-	assert.equal(first.dir, join(home, ".pi", "agent", "pstack", "image"));
 	assert.match(first.tag, /^pstack-agent:[0-9a-f]{12}$/);
-	assert.equal(buildContext(home, inputs).tag, first.tag);
+	assert.equal(first.dir, join(home, ".pi", "agent", "pstack", `image-${first.tag.slice("pstack-agent:".length)}`));
+	assert.deepEqual(buildContext(home, inputs), first, "a second build reuses the folder");
 	assert.ok(existsSync(join(first.dir, "pstack", "extensions", "pstack", "a.ts")));
 	for (const left of ["node_modules", ".git", ".superpowers"]) assert.ok(!existsSync(join(first.dir, "pstack", left)), left);
 
@@ -64,18 +65,45 @@ test("the image tag changes when any context file changes and not otherwise", ()
 		buildContext(home, { ...inputs, base: "python:3.12-slim" }).tag,
 	]);
 	assert.equal(tags.size, 4, "Pi's pin, the packages and the base each change the tag");
+	const folders = readdirSync(join(home, ".pi", "agent", "pstack"));
+	assert.ok(folders.every((name) => /^image-[0-9a-f]{12}$/.test(name)), `no half-written folder is left: ${folders}`);
+	assert.ok(folders.includes(`image-${[...tags][1].slice("pstack-agent:".length)}`), "each tag has its own folder");
+});
+
+test("in a git work tree only tracked files go into the context", () => {
+	const { home, pkgDir, inputs } = fixture();
+	rmSync(join(pkgDir, ".git"), { recursive: true });
+	const git = (...args: string[]) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], { cwd: pkgDir, stdio: "ignore" });
+	git("init", "-q");
+	git("add", "package.json", "extensions", "sandbox");
+	write(join(pkgDir, ".env"), "GH_TOKEN=secret");
+	write(join(pkgDir, "scratch.md"), "untracked");
+	const ctx = buildContext(home, inputs);
+	assert.ok(existsSync(join(ctx.dir, "pstack", "extensions", "pstack", "a.ts")));
+	assert.ok(existsSync(join(ctx.dir, "pstack", "sandbox", "Containerfile")));
+	assert.ok(!existsSync(join(ctx.dir, "pstack", ".env")));
+	assert.ok(!existsSync(join(ctx.dir, "pstack", "scratch.md")));
 });
 
 test("local packages other than pi-pstack are skipped and reported", () => {
 	const { home, pkgDir, settingsDir, inputs } = fixture();
 	const other = join(dirname(pkgDir), "agentmemory");
 	mkdirSync(other, { recursive: true });
-	const packages = [relative(settingsDir, pkgDir), "npm:pi-tuck@1.18.1", other, "git:github.com/example/pi-tools@v1"];
+	const packages = [
+		relative(settingsDir, pkgDir),
+		"npm:pi-tuck@1.18.1",
+		other,
+		"git:github.com/example/pi-tools@v1",
+		"git:github.com/Satokaheni/pi-pstack",
+		"npm:pi-pstack@0.15.36",
+		"https://github.com/x/pi-pstack.git",
+	];
 	const ctx = buildContext(home, { ...inputs, packages });
 	assert.deepEqual(ctx.skipped, [other, "git:github.com/example/pi-tools@v1"]);
 	const containerfile = readFileSync(join(ctx.dir, "Containerfile"), "utf8");
 	assert.ok(!containerfile.includes("agentmemory"));
 	assert.ok(!containerfile.includes("git:github.com"));
+	assert.ok(!containerfile.includes("npm:pi-pstack"), "pi-pstack by any source is not installed twice");
 	assert.equal(containerfile.match(/"pi", "install", "\/opt\/pstack"/g)?.length, 1, "pi-pstack is installed once, from /opt/pstack");
 });
 
@@ -180,4 +208,33 @@ test("export-files skips symlinks, .., absolute paths and oversized files", () =
 	assert.match(why["hard.md"], /hard link/);
 	assert.match(why["big.bin"], /10 MiB/);
 	assert.ok(!JSON.stringify(result).includes(Buffer.from("ghp_secret").toString("base64")));
+});
+
+test("export-files refuses names a Windows host would read as another path or a device", () => {
+	for (const bad of ["..\\..\\workflow.json", "a:b", "C:", "ctl\u0001", "tab\tname", "trailing.", "trailing ", "CON", "nul.txt", "com1", "LPT9.log", "conin$", "a|b", "a?b", "a*b", "a<b", "", ".", ".."]) {
+		assert.ok(nameProblem(bad), `rejects ${JSON.stringify(bad)}`);
+	}
+	for (const good of ["spec.md", "proof", ".hidden", "console.log", "a b.md", "con-notes.md", "nul_ok", "com10"]) {
+		assert.equal(nameProblem(good), undefined, `accepts ${JSON.stringify(good)}`);
+	}
+	assert.equal(pathProblem("proof/s1/log.txt"), undefined);
+	assert.match(pathProblem("proof/..\\..\\workflow.json") ?? "", /\.\./);
+	assert.match(pathProblem("proof/../x") ?? "", /\.\./);
+	assert.match(pathProblem("/etc/passwd") ?? "", /absolute/);
+	assert.match(pathProblem("C:\\x") ?? "", /absolute/);
+	assert.match(pathProblem("\\\\server\\share\\x") ?? "", /absolute/);
+	assert.ok(pathProblem("proof/CON/x"));
+});
+
+test("export-files holds the total cap on bytes read, and a missing root still answers", () => {
+	const root = mkdtempSync(join(tmpdir(), "pstack-export-cap-"));
+	for (const name of ["a", "b", "c"]) write(join(root, name), "x".repeat(100));
+	write(join(root, "d"), "x".repeat(101));
+	const result = exportWith(root, ["."], { file: 100, total: 250 });
+	assert.deepEqual(result.files.map((f: { path: string }) => f.path), ["a", "b"]);
+	assert.deepEqual(result.skipped, [
+		{ path: "c", why: "over 250 bytes in total" },
+		{ path: "d", why: "over 100 bytes" },
+	]);
+	assert.deepEqual(exportFiles(join(root, "gone"), "spec.md"), { files: [], skipped: [{ path: "spec.md", why: "root missing" }] });
 });

@@ -36,7 +36,7 @@ ENV PI_CODING_AGENT_DIR=/opt/pi-agent
 
 # pi-pstack, its sandbox/ helpers included, at /opt/pstack.
 COPY pstack/ /opt/pstack/
-RUN chmod 0755 /opt/pstack/sandbox/*.sh
+RUN chmod -R a+rX /opt/pstack && chmod 0755 /opt/pstack/sandbox/*.sh
 
 RUN ["pi", "install", "/opt/pstack"]
 {{PI_PACKAGES}}
