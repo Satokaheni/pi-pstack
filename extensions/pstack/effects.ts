@@ -292,12 +292,13 @@ export class Effects {
 			}
 			if (s.prUrl && s.draft) {
 				// The story already has a draft PR: push the new commits, and mark it ready when the story passed.
-				await this.tool("git", ["push", "--no-verify", "-u", "origin", `refs/heads/${s.branch}:refs/heads/${s.branch}`], s.worktree);
-				if (!draft) await this.tool("gh", ["pr", "ready", s.prUrl], s.worktree);
+				// Credentialed calls run in the main checkout: linked worktrees share its refs, and a container story's tree is not on the host.
+				await this.tool("git", ["push", "--no-verify", "-u", "origin", `refs/heads/${s.branch}:refs/heads/${s.branch}`], this.host.mainRoot());
+				if (!draft) await this.tool("gh", ["pr", "ready", s.prUrl], this.host.mainRoot());
 				url = s.prUrl;
 			} else {
 				const body = prBody(state, s, reviewSummary(s), proofSummary(s, join(epicDir(this.host.mainRoot(), state.slug), "proof", id)));
-				url = await this.deps.openPr({ cwd: s.worktree, branch: s.branch, base: s.base as string, title: s.spec.title, body, draft });
+				url = await this.deps.openPr({ cwd: this.host.mainRoot(), branch: s.branch, base: s.base as string, title: s.spec.title, body, draft });
 			}
 		} catch (error) {
 			const retry = draft ? "" : ` Fix the cause (gh auth status, the origin remote), then ask the user to type /story ${id} retry.`;
@@ -321,7 +322,7 @@ export class Effects {
 	private async goneBase(id: string, s: StoryState): Promise<string | undefined> {
 		const state = this.host.epic() as EpicState;
 		if (!s.base || !s.worktree || !s.spec.dependsOn.some((dep) => storyOf(state, dep)?.branch === s.base)) return undefined;
-		const found = await this.deps.exec("git", ["ls-remote", "--exit-code", "--heads", "origin", s.base], s.worktree);
+		const found = await this.deps.exec("git", ["ls-remote", "--exit-code", "--heads", "origin", s.base], this.host.mainRoot());
 		// Exit 2 is "no such ref". Any other failure (no network, say) leaves the base alone; gh reports it.
 		if ((found.error as { code?: unknown } | undefined)?.code !== 2) return undefined;
 		const remote = await this.deps.exec("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], this.host.mainRoot());

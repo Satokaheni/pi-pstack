@@ -623,6 +623,26 @@ test("/story retry at pr opens the PR again, once, with a proof summary that has
 	assert.equal(readState(state.slug).stories.s1.stage, "done");
 });
 
+test("pushes, PR calls and ls-remote run in the main checkout, not the story worktree", async () => {
+	saveStories({
+		s1: { stage: "done", branch: "pstack/s1", prUrl: "https://github.com/o/r/pull/1", started: true },
+		// Stacked on s1 with no PR yet: ls-remote, then gh pr create.
+		s2: { stage: "pr", worktree: dirs.wt, branch: "pstack/s2", base: "pstack/s1", started: true, spec: { id: "s2", title: "s2", acceptance: [], dependsOn: ["s1"] } },
+		// A draft PR that already exists: push, then gh pr ready.
+		s3: { stage: "pr", worktree: dirs.wt, branch: "pstack/s3", base: "main", started: true, prUrl: "https://github.com/o/r/pull/3", draft: true },
+	});
+	const { start, calls, nextMessage } = setup();
+	const resumed = nextMessage();
+	await start();
+	await resumed;
+	// The stories' PRs open one after another: wait for the last call.
+	for (let i = 0; i < 200 && !calls.exec.some((call) => call.file === "gh" && call.args[0] === "pr"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	const credentialed = calls.exec.filter((call) => call.args[0] === "push" || call.args[0] === "ls-remote" || (call.file === "gh" && call.args[0] === "pr"));
+	assert.deepEqual(credentialed.map((call) => `${call.file} ${call.args[0]}`).sort(), ["gh pr", "git ls-remote", "git push"]);
+	assert.ok(credentialed.every((call) => call.cwd === dirs.repo), "git push, ls-remote and gh pr ready run in the main checkout");
+	assert.deepEqual(calls.prs.map((opts) => opts.cwd), [dirs.repo], "gh pr create runs in the main checkout");
+});
+
 test("drop without a UI needs auto mode", async () => {
 	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
 	const { start, command, calls } = setup(ALL_MODELS, OK, { hasUI: false });
