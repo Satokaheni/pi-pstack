@@ -491,7 +491,7 @@ test("worktree base: a single dependency's branch", async () => {
 	});
 	const made: (string | undefined)[] = [];
 	const { start, tool } = setup(ALL_MODELS, OK, {
-		deps: { createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s2-a1", dir: dirs.wt }) },
+		deps: { createWorktree: async (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s2-a1", dir: dirs.wt }) },
 	});
 	await start();
 	assert.match(await tool("task", { role: "impl-planner", story: "s2", description: "plan", prompt: "p" }), /Started/);
@@ -506,7 +506,7 @@ test("worktree base: origin/HEAD, fetched first; a failed fetch is reported", as
 	const { start, tool } = setup(ALL_MODELS, OK, {
 		deps: {
 			exec: execAnswers({ "git symbolic-ref": { stdout: "origin/main\n", stderr: "" }, "git fetch": failed("could not resolve host") }, seen),
-			createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
+			createWorktree: async (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
 		},
 	});
 	await start();
@@ -526,7 +526,7 @@ test("worktree base: the current branch without origin/HEAD, else a refusal", as
 	const { start, tool, manager } = setup(ALL_MODELS, OK, {
 		deps: {
 			exec: async (file, args, cwd) => (args[0] === "rev-parse" ? current : execAnswers({ "git symbolic-ref": failed("not a symbolic ref") }, seen)(file, args)),
-			createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
+			createWorktree: async (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
 		},
 	});
 	await start();

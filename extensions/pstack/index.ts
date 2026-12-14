@@ -38,6 +38,7 @@ import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
+import { PlainSandbox } from "./sandbox.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
@@ -211,10 +212,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		runCommand,
 		openPr,
 		exec: runTool,
-		createWorktree,
+		createWorktree: async (cwd, label, id, base) => createWorktree(cwd, label, id, base),
 		fetchPrState: ghPrState,
 		...overrides,
 	};
+	// This session's agents run on the host.
+	const sandbox = new PlainSandbox(deps);
 	// The main session orchestrates, from a core shared by every session of this process in the repository
 	// (core.ts): /new, /resume, /fork and /reload keep its runs and epic. Subagents never orchestrate and own their runs.
 	let core: Core | undefined;
@@ -248,7 +251,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	};
 	if (manager) mount(manager);
 
-	const makeDucks = (m: SubagentManager, link: PiLink): Ducks => new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home });
+	const makeDucks = (m: SubagentManager, link: PiLink): Ducks => new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox });
 
 	const newCore = (key: string, root: string | undefined): Core => {
 		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
@@ -261,7 +264,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			key,
 			link,
 			manager: m,
-			orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report),
+			orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report, sandbox),
 			ducks: makeDucks(m, link),
 			stopWatch: () => {},
 		};
@@ -467,7 +470,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				let worktree: { branch: string; dir: string } | undefined;
 				if (params.worktree) {
 					try {
-						worktree = createWorktree(cwd, params.description, id, params.base_branch);
+						worktree = await sandbox.createWorktree(cwd, params.description, id, params.base_branch);
 					} catch (error) {
 						return text(`Could not create a worktree in ${cwd}: ${(error as Error).message}`);
 					}
@@ -492,6 +495,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					agentPrompt: general ? undefined : agents.get(type),
 					worktree,
 					depth,
+					sandbox,
 				});
 
 				if (background) {

@@ -11,6 +11,7 @@ import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult, IssueDraft } from "./results.ts";
 import { parseRole, type Role } from "./roles.ts";
+import type { Sandbox, Tree } from "./sandbox.ts";
 import { findStep } from "./steps.ts";
 import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
@@ -23,7 +24,7 @@ export interface OrchestratorDeps {
 	openPr: (opts: OpenPrOptions) => Promise<string>;
 	/** git and gh, non-interactive with a 120 s timeout. Never rejects. */
 	exec: (file: string, args: string[], cwd: string) => Promise<ToolOutput>;
-	createWorktree: (cwd: string, label: string, id: string, base?: string) => { branch: string; dir: string };
+	createWorktree: (cwd: string, label: string, id: string, base?: string) => Promise<Tree>;
 	fetchPrState: PrStateFetcher;
 }
 
@@ -35,6 +36,8 @@ export interface EffectHost {
 	auto(): boolean;
 	ui(): ExtensionContext["ui"] | undefined;
 	roles(): Map<string, Role>;
+	/** Where agent-facing commands, git reads and worktrees run. */
+	sandbox(): Sandbox;
 	/** Saves the epic and returns notes for the orchestrator. */
 	commit(state: EpicState): string[];
 }
@@ -148,7 +151,7 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: no test command could be found in ${s.worktree}.` : `Story ${id} has no worktree, so its tests cannot run.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, false, "no test command");
 		} else {
-			const run = await this.deps.runCommand(command, s.worktree, TEST_TIMEOUT);
+			const run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
 			const passed = run.code === 0 && !run.timedOut;
 			lead = `Story ${id}: \`${command}\` ${passed ? "passed" : run.timedOut ? "timed out after 10 minutes" : `failed (exit ${run.code})`}.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, passed, run.output);
@@ -173,7 +176,7 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: the ${stepId} step has no command.` : `Story ${id} has no worktree, so its ${stepId} check cannot run.`;
 			step = record(false, "", `no ${stepId} command`);
 		} else {
-			const run = await this.deps.runCommand(command, s.worktree, TEST_TIMEOUT);
+			const run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
 			const passed = run.code === 0 && !run.timedOut;
 			// A check must not write files: they would block the push, or go out in the PR.
 			const left = passed ? await this.dirtyProblem(s.worktree) : undefined;
@@ -256,7 +259,7 @@ export class Effects {
 		if (dirty) return dirty;
 		const from = s.startSha ?? s.base;
 		if (!from) return undefined;
-		const ahead = await this.deps.exec("git", ["rev-list", "--count", `${from}..HEAD`], s.worktree);
+		const ahead = await this.host.sandbox().git(["rev-list", "--count", `${from}..HEAD`], s.worktree);
 		if (ahead.error) return `git rev-list failed in ${s.worktree}: ${toolFailure(ahead)}`;
 		if (!(Number(ahead.stdout.trim()) > 0)) return `no commits beyond ${s.startSha ? "the story's start" : s.base}`;
 		return undefined;
@@ -264,7 +267,7 @@ export class Effects {
 
 	/** Uncommitted or untracked files in a worktree, or why git could not tell. */
 	private async dirtyProblem(worktree: string): Promise<string | undefined> {
-		const status = await this.deps.exec("git", ["status", "--porcelain"], worktree);
+		const status = await this.host.sandbox().git(["status", "--porcelain"], worktree);
 		if (status.error) return `git status failed in ${worktree}: ${toolFailure(status)}`;
 		const files = status.stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
 		if (files.length === 0) return undefined;
@@ -363,21 +366,17 @@ export class Effects {
 				startPoint = base;
 			}
 		}
-		const made = this.deps.createWorktree(root, `${id} ${state.name}`, runId, startPoint);
-		const head = await this.deps.exec("git", ["rev-parse", "HEAD"], made.dir);
+		const sandbox = this.host.sandbox();
+		const made = await sandbox.createWorktree(root, `${id} ${state.name}`, runId, startPoint);
+		const head = await sandbox.git(["rev-parse", "HEAD"], made.dir);
 		const start = head.error ? undefined : head.stdout.trim() || undefined;
 		return { ...made, base, start, note };
 	}
 
 	/** Removes a worktree and its local branch that no run used. Returns what failed. */
 	async removeWorktree(dir: string, branch: string): Promise<string[]> {
-		const root = this.host.mainRoot();
-		const lines: string[] = [];
-		const removed = await this.deps.exec("git", ["worktree", "remove", "--force", dir], root);
-		if (removed.error) lines.push(`Could not remove the unused worktree ${dir}: ${`${removed.stderr}${removed.stdout}`.trim() || removed.error.message}`);
-		const deleted = await this.deps.exec("git", ["branch", "-D", branch], root);
-		if (deleted.error) lines.push(`Could not delete the unused branch ${branch}: ${`${deleted.stderr}${deleted.stdout}`.trim() || deleted.error.message}`);
-		return lines;
+		const failed = await this.host.sandbox().removeWorktree(this.host.mainRoot(), { branch, dir });
+		return failed ? [failed] : [];
 	}
 
 	userAgentsDir(): string {
@@ -486,8 +485,10 @@ export class Effects {
 		};
 		if (s.prUrl) await attempt(`Closed PR ${s.prUrl}`, `close PR ${s.prUrl}`, "gh", ["pr", "close", s.prUrl]);
 		if (s.issue !== undefined) await attempt(`Closed issue #${s.issue}`, `close issue #${s.issue}`, "gh", ["issue", "close", String(s.issue), "--reason", "not planned"]);
-		if (s.worktree) await attempt(`Removed worktree ${s.worktree}`, `remove worktree ${s.worktree}`, "git", ["worktree", "remove", "--force", s.worktree]);
-		if (s.branch) await attempt(`Deleted local branch ${s.branch}`, `delete local branch ${s.branch}`, "git", ["branch", "-D", s.branch]);
+		if (s.worktree && s.branch) {
+			const failed = await this.host.sandbox().removeWorktree(root, { branch: s.branch, dir: s.worktree });
+			lines.push(...(failed ? [failed] : [`Removed worktree ${s.worktree}.`, `Deleted local branch ${s.branch}.`]));
+		}
 		return lines;
 	}
 }

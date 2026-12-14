@@ -36,6 +36,7 @@ import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts"
 import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
+import { PlainSandbox, type Sandbox } from "./sandbox.ts";
 import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 import { ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
@@ -107,6 +108,8 @@ export class Orchestrator {
 		private readonly deps: OrchestratorDeps,
 		private readonly pkgDir: string,
 		private readonly report: (run: SubagentRun) => string,
+		/** The session's sandbox. */
+		private readonly plain: Sandbox = new PlainSandbox(deps),
 	) {
 		this.effects = new Effects(
 			{
@@ -116,6 +119,7 @@ export class Orchestrator {
 				auto: () => this.auto(),
 				ui: () => this.ui,
 				roles: () => this.settings().roles,
+				sandbox: () => this.sandbox(),
 				commit: (state) => this.commit(state),
 			},
 			deps,
@@ -125,6 +129,11 @@ export class Orchestrator {
 
 	auto(): boolean {
 		return this.autoOverride ?? this.config.autoMode;
+	}
+
+	/** Where the epic's agents, commands and worktrees run. */
+	sandbox(): Sandbox {
+		return this.plain;
 	}
 
 	private dirs(): string[] {
@@ -485,6 +494,7 @@ export class Orchestrator {
 			role: role.name,
 			story,
 			stage,
+			sandbox: this.sandbox(),
 		});
 		this.roleRuns.set(id, { role: role.name, stage, story });
 		notes.push(...this.commit(state));
@@ -525,7 +535,7 @@ export class Orchestrator {
 		if (workflowStep && kind === "review") {
 			if (result !== undefined && Value.Check(ReviewResultSchema, result)) {
 				const rerunTests = workflowStep.rerunTests === true;
-				const review = await normalizeReview(result, rerunTests, run.cwd, (command, cwd) => this.deps.runCommand(command, cwd, RERUN_TIMEOUT));
+				const review = await normalizeReview(result, rerunTests, run.cwd, (command, cwd) => this.sandbox().runCommand(command, cwd, RERUN_TIMEOUT));
 				step = recordReview(this.epic, this.config, stage, story, run.id, review, this.deps.now(), role);
 				blockers = review.blockers;
 				const s = story === undefined ? undefined : step.state.stories[story];

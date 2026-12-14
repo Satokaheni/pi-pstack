@@ -1,8 +1,8 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { assertTrustedRepo, emptyGhConfigDir, trustedEnv, trustedGitArgs, withHooksDir, withoutCredentials } from "./credentials.ts";
+import { runCommand, runTool } from "./mechanics.ts";
+import { PlainSandbox, type Sandbox } from "./sandbox.ts";
 
 export type RunStatus = "running" | "done" | "failed" | "stopped";
 /** A pull request's state on GitHub, as `gh pr view` last reported it. */
@@ -65,6 +65,8 @@ export interface SpawnOptions {
 	role?: string;
 	story?: string;
 	stage?: string;
+	/** Where the run's Pi starts and stops. Defaults to the host (PlainSandbox). */
+	sandbox?: Sandbox;
 }
 
 export interface AssistantUsage {
@@ -130,13 +132,9 @@ export function childEnv(id: string, options: SpawnOptions, base: NodeJS.Process
 	return withoutCredentials(env, ghConfigDir);
 }
 
-function piInvocation(args: string[]): { command: string; args: string[] } {
-	const script = process.argv[1];
-	const bunVirtual = script?.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(script ?? "");
-	if (script && !bunVirtual && fs.existsSync(script)) return { command: process.execPath, args: [script, ...args] };
-	if (!/^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))) return { command: process.execPath, args };
-	return { command: "pi", args };
-}
+let hostSandbox: Sandbox | undefined;
+/** The sandbox of a run that names none. */
+const plainSandbox = (): Sandbox => (hostSandbox ??= new PlainSandbox({ runCommand, exec: runTool, createWorktree: async (...args) => createWorktree(...args) }));
 
 function describeTool(name: string, args: Record<string, unknown>): string {
 	const file = (args.path ?? args.file_path) as string | undefined;
@@ -250,7 +248,7 @@ export class RunEvents {
 
 export class SubagentManager {
 	readonly runs: SubagentRun[] = [];
-	private readonly processes = new Map<string, ChildProcess>();
+	private readonly processes = new Map<string, { child: ChildProcess; sandbox: Sandbox }>();
 	private readonly stopped = new Set<string>();
 	private readonly listeners = new Set<() => void>();
 	private nextId = 1;
@@ -297,22 +295,20 @@ export class SubagentManager {
 	}
 
 	start(id: string, options: SpawnOptions): SubagentRun {
-		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pstack-"));
-		const promptFile = path.join(tmp, "task.md");
-		fs.writeFileSync(promptFile, options.prompt, { encoding: "utf8", mode: 0o600 });
-
-		const args = ["--mode", "json", "-p", "--no-session"];
-		if (options.model) args.push("--model", options.model);
-		if (options.thinking) args.push("--thinking", options.thinking);
-		if (options.readonly) args.push("--tools", "-edit,-write");
-		if (options.agentPrompt) {
-			const agentFile = path.join(tmp, "agent.md");
-			fs.writeFileSync(agentFile, options.agentPrompt, { encoding: "utf8", mode: 0o600 });
-			args.push("--append-system-prompt", agentFile);
-		}
-		args.push(`@${promptFile}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
-
+		const sandbox = options.sandbox ?? plainSandbox();
 		const cwd = options.worktree?.dir ?? options.cwd;
+		const files: Record<string, string> = { "task.md": options.prompt };
+		if (options.agentPrompt) files["agent.md"] = options.agentPrompt;
+		const launch = sandbox.launchPi(id, files, cwd, childEnv(id, options, process.env, emptyGhConfigDir()), (paths) => {
+			const args = ["--mode", "json", "-p", "--no-session"];
+			if (options.model) args.push("--model", options.model);
+			if (options.thinking) args.push("--thinking", options.thinking);
+			if (options.readonly) args.push("--tools", "-edit,-write");
+			if (paths["agent.md"]) args.push("--append-system-prompt", paths["agent.md"]);
+			args.push(`@${paths["task.md"]}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
+			return args;
+		});
+
 		let resolveDone!: (run: SubagentRun) => void;
 		const run: SubagentRun = {
 			id,
@@ -340,15 +336,14 @@ export class SubagentManager {
 		};
 		this.runs.push(run);
 
-		const invocation = piInvocation(args);
-		const child = spawn(invocation.command, invocation.args, {
-			cwd,
+		const child = spawn(launch.command, launch.args, {
+			cwd: launch.cwd,
 			shell: false,
 			windowsHide: true,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: childEnv(id, options, process.env, emptyGhConfigDir()),
+			env: launch.env,
 		});
-		this.processes.set(id, child);
+		this.processes.set(id, { child, sandbox });
 
 		let buffer = "";
 		const events = new RunEvents(run, () => this.changed(), this.onUsage, options.label);
@@ -374,7 +369,7 @@ export class SubagentManager {
 				run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
 			} else run.status = "done";
 			if (!run.prUrl && run.status === "done") run.prUrl = lastPrUrl(run.output);
-			fs.rm(tmp, { recursive: true, force: true }, () => {});
+			launch.cleanup();
 			this.changed();
 			resolveDone(run);
 		};
@@ -386,15 +381,10 @@ export class SubagentManager {
 	}
 
 	stop(id: string): boolean {
-		const child = this.processes.get(id);
-		if (!child?.pid) return false;
+		const live = this.processes.get(id);
+		if (!live?.child.pid) return false;
 		this.stopped.add(id);
-		if (process.platform === "win32") {
-			spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-		} else {
-			child.kill("SIGTERM");
-			setTimeout(() => child.exitCode === null && child.kill("SIGKILL"), 5000).unref();
-		}
+		live.sandbox.stopRun(id, live.child.pid);
 		return true;
 	}
 

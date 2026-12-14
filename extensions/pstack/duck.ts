@@ -8,6 +8,7 @@ import { resolveRoleModel, shortModel, type ModelContext } from "./models.ts";
 import { DuckResultSchema, type DuckResult } from "./results.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
+import type { Sandbox } from "./sandbox.ts";
 import { mainCheckoutRoot } from "./store.ts";
 import { DUCK_STAGE, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
 
@@ -117,6 +118,8 @@ export interface DuckDeps {
 	report: (run: SubagentRun) => string;
 	pkgDir: string;
 	home: string;
+	/** Where the duck's Pi runs. */
+	sandbox: Sandbox;
 }
 
 /** The duck runs and the last ask of the main session. It lives on the shared core, so both survive a session replacement. */
@@ -173,6 +176,7 @@ export class Ducks {
 			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: DUCK_STAGE, PSTACK_STORY: "", PSTACK_READONLY_HELPER: "1" },
 			role: role.name,
 			stage: DUCK_STAGE,
+			sandbox: this.deps.sandbox,
 		});
 		const pinned = isPinned();
 		this.runs.set(id, { seq: ++this.seq, model, pinned, finished: false, used: false });
