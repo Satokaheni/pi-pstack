@@ -245,7 +245,7 @@ test("ensureStarted shares one check between concurrent calls, trusts it for 10 
 
 test("runCommand and git check the container first; a container that cannot start throws SandboxPaused, and the sandbox stays lost", async () => {
 	const calls: Call[] = [];
-	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? { code: 1, stdout: "" } : { code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), calls));
+	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? DOWN : { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), calls));
 	assert.equal(sandbox.lost, false);
 	await assert.rejects(sandbox.runCommand("npm test", "/work/trees/a", 1000), (error: Error) => error instanceof SandboxPaused && /Cannot connect to the Docker daemon/.test(error.message));
 	assert.equal(sandbox.lost, true);
@@ -255,26 +255,59 @@ test("runCommand and git check the container first; a container that cannot star
 	assert.ok(!calls.some((c) => c.args[0] === "exec"), "nothing is exec'd into a container that is not there");
 });
 
-test("an engine that stops answering mid-session makes the sandbox lost; a failing or timed-out command does not", async () => {
-	const lostBy = async (reply: Reply | "throw") => {
-		const sandbox = new ContainerSandbox(
-			config(),
-			running(() => {
-				if (reply === "throw") throw new Error("spawn docker ENOENT");
-				return reply;
-			}, []),
-		);
-		await assert.rejects(sandbox.runCommand("npm test", "/work/trees/a", 1000), SandboxPaused);
-		return sandbox.lost;
-	};
-	assert.equal(await lostBy({ code: 125, stdout: "", stderr: "Error response from daemon: connection refused\n" }), true);
-	assert.equal(await lostBy({ code: null, stdout: "" }), true);
-	assert.equal(await lostBy("throw"), true);
+const DOWN: Reply = { code: 1, stdout: "", stderr: "error during connect: Get \"http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/containers/json\": open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.\n" };
 
+/**
+ * A container that ran at the start. `exec` answers each command; after that, `alive` decides what the confirming inspect
+ * says. Records every call but the first (start-up) inspect.
+ */
+function confirmed(exec: (call: Call) => Reply | "throw", alive: () => boolean, calls: Call[]): ExecLike {
+	let started = false;
+	return async (file, args, timeoutMs, opts) => {
+		const call = { file, args, timeoutMs, env: opts?.env };
+		if (args[1] === "inspect" && !started) {
+			started = true;
+			return { code: 0, stdout: "true\n" };
+		}
+		calls.push(call);
+		if (args[1] === "inspect") return alive() ? { code: 0, stdout: "true\n" } : DOWN;
+		const reply = exec(call);
+		if (reply === "throw") throw new Error("spawn docker ENOENT");
+		return reply;
+	};
+}
+
+test("a failed exec while the inspect also fails means the engine is gone: the sandbox is lost", async () => {
+	const lostBy = async (reply: Reply | "throw") => {
+		const calls: Call[] = [];
+		const sandbox = new ContainerSandbox(config(), confirmed(() => reply, () => false, calls));
+		await assert.rejects(sandbox.runCommand("npm test", "/work/trees/a", 1000), SandboxPaused);
+		return { lost: sandbox.lost, calls };
+	};
+	// Docker's real failure when its engine is down: exit 1, "error during connect".
+	const down = await lostBy(DOWN);
+	assert.equal(down.lost, true);
+	assert.deepEqual(down.calls.map((c) => c.args.slice(0, 2)), [["exec", "-w"], ["container", "inspect"]], "the failure is confirmed by a fresh inspect");
+	assert.equal((await lostBy({ code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock\n" })).lost, true);
+	assert.equal((await lostBy({ code: null, stdout: "" })).lost, true);
+	assert.equal((await lostBy("throw")).lost, true, "a spawn error marks it lost without an inspect");
+});
+
+test("a failed exec while the container still runs is the command's own result, whatever its code", async () => {
+	for (const reply of [{ code: 1, stdout: "1 failing\n" }, { code: 125, stdout: "my script exits 125\n" }]) {
+		const calls: Call[] = [];
+		const sandbox = new ContainerSandbox(config(), confirmed(() => reply, () => true, calls));
+		assert.deepEqual(await sandbox.runCommand("npm test", "/work/trees/a", 1000), { code: reply.code, output: reply.stdout, timedOut: false });
+		assert.equal(sandbox.lost, false);
+		assert.deepEqual(calls.map((c) => c.args[1]), ["-w", "inspect"], "confirmed by an inspect that says true");
+	}
+	// The engine client got no exit code but the container runs: the command's processes are stopped before returning.
 	const calls: Call[] = [];
-	let reply: Reply = { code: 1, stdout: "1 failing\n" };
-	const sandbox = new ContainerSandbox(config(), running(() => reply, calls));
-	assert.deepEqual(await sandbox.runCommand("npm test", "/work/trees/a", 1000), { code: 1, output: "1 failing\n", timedOut: false });
+	let reply: Reply = { code: null, stdout: "" };
+	const sandbox = new ContainerSandbox(config(), confirmed(() => reply, () => true, calls));
+	assert.deepEqual(await sandbox.runCommand("npm test", "/work/trees/a", 1000), { code: null, output: "", timedOut: false });
+	const runId = calls[0].args[calls[0].args.indexOf("/opt/pstack/sandbox/run-agent.sh") + 1];
+	assert.deepEqual(calls.at(-1)?.args, ["exec", "pstack-0123456789ab-42", "/opt/pstack/sandbox/stop-agent.sh", runId], "stops the same run");
 	reply = { code: null, stdout: "", timedOut: true };
 	assert.equal((await sandbox.runCommand("npm test", "/work/trees/a", 1000)).timedOut, true);
 	assert.equal(sandbox.lost, false);
@@ -739,7 +772,7 @@ test("removeWorktree removes the tree and its branch in the clone, and reports a
 	assert.equal(await sandbox.removeWorktree(config().mainRoot, { branch: "-D", dir: "/work/trees/a" }), "Could not remove worktree /work/trees/a: -D is not a valid branch name");
 	assert.equal(await sandbox.removeWorktree(config().mainRoot, { branch: "main", dir: "/work/trees/a" }), "Could not remove worktree /work/trees/a: main is not a pstack/ branch");
 	assert.equal(calls.length, 0);
-	const down = new ContainerSandbox(config(), fakeRun(() => ({ code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), []));
+	const down = new ContainerSandbox(config(), fakeRun(() => ({ code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), []));
 	await assert.rejects(down.removeWorktree(config().mainRoot, tree), (error: Error) => error instanceof SandboxPaused && /Cannot connect/.test(error.message));
 });
 

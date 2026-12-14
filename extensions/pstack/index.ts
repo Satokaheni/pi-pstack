@@ -276,7 +276,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
 			});
 		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config, generation) =>
-			choose({ home: deps.home, mainRoot, pkgDir: PKG_DIR, config, deps, generation }),
+			choose({ home: deps.home, mainRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
 		);
 		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {} };
 		// Subagents report their PR; only the main session asks GitHub how it stands.

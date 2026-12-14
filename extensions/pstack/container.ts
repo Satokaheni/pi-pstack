@@ -65,9 +65,6 @@ const STOP_TIMEOUT_MS = 20_000;
 // An engine restart removes the container, so a start is trusted this long and then checked again.
 const RECHECK_MS = 10_000;
 const SHUT_DOWN = "the sandbox is shut down";
-/** The exit code docker and podman give for a failure of the engine itself, as opposed to the command run. */
-const ENGINE_FAILED = 125;
-
 const firstLine = (text: string): string => text.trim().split(/\r?\n/)[0];
 
 export function repoHash(mainRoot: string): string {
@@ -253,7 +250,11 @@ export class ContainerSandbox implements Sandbox {
 		}
 	}
 
-	/** One engine call. The engine failing (no exit code without a timeout, or its own exit 125) throws SandboxPaused; a command's failure does not. */
+	/**
+	 * One engine call. A failed exit is the command's own only while the container still runs: a down engine fails an
+	 * exec with an ordinary exit 1, so each failure is confirmed by an inspect. If that fails, the engine is gone and this
+	 * throws SandboxPaused.
+	 */
 	private async engineCall(args: string[], timeoutMs: number, opts?: { env?: Record<string, string> }): ReturnType<ExecLike> {
 		if (this.lost) throw this.paused();
 		let out: Awaited<ReturnType<ExecLike>>;
@@ -262,9 +263,21 @@ export class ContainerSandbox implements Sandbox {
 		} catch (error) {
 			throw this.paused(firstLine((error as Error).message));
 		}
-		if (out.code === null && !out.timedOut) throw this.paused(`${this.c.enginePath} ended without an exit code`);
-		if (out.code === ENGINE_FAILED) throw this.paused(`${this.c.engine} exited ${ENGINE_FAILED}: ${firstLine(`${out.stderr ?? ""}${out.stdout}`) || "no output"}`);
+		if (out.code === 0) return out;
+		const down = await this.containerDown();
+		if (down !== undefined) throw this.paused(firstLine(`${out.stderr ?? ""}${out.stdout}`) || down);
 		return out;
+	}
+
+	/** Why the container is not running, asked now rather than from the 10 s cache; undefined while it runs. */
+	private async containerDown(): Promise<string | undefined> {
+		try {
+			const inspect = await this.run(this.c.enginePath, ["container", "inspect", "-f", "{{.State.Running}}", this.c.name], ENGINE_TIMEOUT_MS);
+			if (inspect.code === 0 && inspect.stdout.trim() === "true") return undefined;
+			return firstLine(`${inspect.stderr ?? ""}${inspect.stdout}`) || `${this.c.name} is not running`;
+		} catch (error) {
+			return firstLine((error as Error).message);
+		}
 	}
 
 	/** Starts the session's container unless it is running, checked at most every 10 s. Concurrent callers share one check. */
@@ -329,8 +342,8 @@ export class ContainerSandbox implements Sandbox {
 		// Test and check commands are agent-written and call no model, so they get no API key.
 		const env = sandboxEnv(process.env, {});
 		const out = await this.engineCall(execArgs(this.c, { dir, env, interactive: false }, [RUN_AGENT, runId, "bash", "-c", command]), timeoutMs, { env });
-		// Killing the engine client leaves the command running in the container.
-		if (out.timedOut) await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);
+		// The engine client was killed (a timeout, a signal) but the container runs: the command may still be running in it.
+		if (out.code === null) await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);
 		const timedOut = out.timedOut === true;
 		return { code: timedOut ? null : out.code, output: `${out.stdout}${out.stderr ?? ""}`.slice(-MAX_OUTPUT), timedOut };
 	}

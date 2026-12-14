@@ -1,6 +1,6 @@
 // Which sandbox a session's agents run in, and whether an epic can run in it now: a probed container when an engine
 // answers, else the host.
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type ContainerConfig, ContainerSandbox, execArgs, PROVIDER_KEYS, repoHash, sandboxEnv } from "./container.ts";
 import type { OrchestratorDeps } from "./effects.ts";
@@ -29,6 +29,7 @@ export const NO_ENGINE = "not isolated: no container engine answered";
 const PROBE = "/opt/pstack/sandbox/probe.mjs";
 // The probe walks the mounts for credential files, up to 200,000 of them.
 const PROBE_TIMEOUT_MS = 300_000;
+const REAP_TIMEOUT_MS = 30_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -71,6 +72,59 @@ export async function shutdownSandbox(sandbox: Sandbox): Promise<void> {
 	}
 }
 
+/** True while `pid` is a live process: kill(pid, 0) fails with ESRCH only once it is gone (EPERM means someone else's). */
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+/**
+ * Removes the containers of this repo's sessions whose Pi is gone (a crash, a reboot): `rm -f` each, and its host outbox and
+ * briefs folders. Never a volume, a worktree or a branch: the repo volume keeps cut-off runs' work, to be picked up again.
+ * This process's own containers, and a live pid's, are left alone. Never throws: a failure is logged.
+ */
+export async function reapDeadContainers(o: {
+	enginePath: string;
+	home: string;
+	mainRoot: string;
+	run: ExecLike;
+	alive?: (pid: number) => boolean;
+	log?: (line: string) => void;
+}): Promise<string[]> {
+	const log = o.log ?? (() => {});
+	const alive = o.alive ?? pidAlive;
+	const removed: string[] = [];
+	try {
+		const prefix = `pstack-${repoHash(o.mainRoot)}-`;
+		const pstackDir = join(o.home, ".pi", "agent", "pstack");
+		const listed = await o.run(o.enginePath, ["ps", "-a", "--filter", `name=^${prefix}`, "--format", "{{.Names}}"], REAP_TIMEOUT_MS);
+		if (listed.code !== 0) {
+			log(`pstack could not list old containers: ${`${listed.stderr ?? ""}${listed.stdout}`.trim() || `exit ${listed.code}`}`);
+			return removed;
+		}
+		for (const name of listed.stdout.split(/\r?\n/).map((line) => line.trim())) {
+			// pstack-<hash>-<pid>, or -<pid>-<generation>; the filter is a regex, so the prefix is checked again.
+			const pid = name.startsWith(prefix) ? /^(\d+)(?:-\d+)?$/.exec(name.slice(prefix.length))?.[1] : undefined;
+			if (!pid || Number(pid) === process.pid || alive(Number(pid))) continue;
+			const rm = await o.run(o.enginePath, ["rm", "-f", name], REAP_TIMEOUT_MS);
+			const output = `${rm.stderr ?? ""}${rm.stdout}`.trim();
+			if (rm.code !== 0 && !/no such container/i.test(output)) {
+				log(`pstack could not remove the old container ${name}: ${output || `exit ${rm.code}`}`);
+				continue;
+			}
+			for (const dir of [join(pstackDir, "outbox", name), join(pstackDir, "briefs", name)]) rmSync(dir, { recursive: true, force: true });
+			removed.push(name);
+		}
+	} catch (error) {
+		log(`pstack could not clear old containers: ${errorText(error)}`);
+	}
+	return removed;
+}
+
 /**
  * resolveEngine, ensureImage, ensureStarted, writeCanary, probe. Any failure or probe hit gives PlainSandbox with the reason as status.
  * `generation` counts the choices of a session, so each gets a fresh container that no run has used.
@@ -83,6 +137,9 @@ export async function chooseSandbox(o: {
 	deps: OrchestratorDeps;
 	run?: ExecLike;
 	generation?: number;
+	/** For reapDeadContainers. */
+	alive?: (pid: number) => boolean;
+	log?: (line: string) => void;
 }): Promise<Chosen> {
 	const plain = new PlainSandbox(o.deps);
 	const pstackDir = join(o.home, ".pi", "agent", "pstack");
@@ -94,6 +151,8 @@ export async function chooseSandbox(o: {
 		const engine = record.engine;
 		if (!engine) return { sandbox: plain, status: probeStatus(undefined, [], []) };
 		const enginePath = record.enginePath ?? engine;
+		// Before the session's first container: the ones crashed sessions left would otherwise stay forever.
+		if ((o.generation ?? 1) === 1) await reapDeadContainers({ enginePath, home: o.home, mainRoot: o.mainRoot, run: o.run ?? defaultExec, alive: o.alive, log: o.log });
 		const settingsDir = join(o.home, ".pi", "agent");
 		const base = o.config.isolation.image;
 		const context = buildContext(o.home, { piVersion: piVersion(), packages: settingsPackages(settingsDir), pkgDir: o.pkgDir, settingsDir, base });

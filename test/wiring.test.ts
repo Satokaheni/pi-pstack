@@ -781,7 +781,11 @@ class FakeContainer implements Sandbox {
 	readonly mode = "container";
 	readonly calls: string[] = [];
 	lost = false;
-	constructor(private readonly dies?: Dies) {}
+	constructor(
+		private readonly dies?: Dies,
+		/** removePaused: removeWorktree throws SandboxPaused with `lost` still false. seedError: seedEpic fails as a command does. */
+		private readonly quirks: { removePaused?: boolean; seedError?: boolean } = {},
+	) {}
 	private check(at: Dies): void {
 		if (this.lost || this.dies === at) {
 			this.lost = true;
@@ -807,7 +811,7 @@ class FakeContainer implements Sandbox {
 	}
 	async removeWorktree(_mainRoot: string, tree: Tree): Promise<string | undefined> {
 		this.calls.push(`remove ${tree.dir}`);
-		if (this.lost) throw new SandboxPaused("the docker engine stopped answering");
+		if (this.lost || this.quirks.removePaused) throw new SandboxPaused("the docker engine stopped answering");
 		return undefined;
 	}
 	async exportBranch(_mainRoot: string, tree: Tree): Promise<void> {
@@ -821,6 +825,7 @@ class FakeContainer implements Sandbox {
 	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
 		this.calls.push(`seed ${slug}`);
 		this.check("seed");
+		if (this.quirks.seedError) throw new Error("cp -RPu failed in the container (exit 1)");
 	}
 	async syncEpic(): Promise<string[]> {
 		return [];
@@ -940,16 +945,52 @@ test("a plain epic stays plain when an engine appears", async () => {
 	assert.equal(readState(state.slug).isolation, "plain");
 });
 
-test("a new epic waits for the isolation check and takes its mode", async () => {
+test("a new epic started while isolation is checked waits for the check and takes its mode", async () => {
+	// Under requireIsolation too: the start is not refused for the host it has while checking.
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"requireIsolation":true}');
 	let answer!: (chosen: Chosen) => void;
 	const container = new FakeContainer();
 	const { start, tool } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: () => new Promise((resolve) => (answer = resolve)) } });
 	await start();
 	const started = tool("epic", { action: "start", name: "Checkout flow", size: "small" });
-	await new Promise((resolve) => setImmediate(resolve));
-	answer({ sandbox: container, status: "isolated: docker" });
+	for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+	assert.ok(!existsSync(join(epicDir(dirs.repo, "2026-12-12-checkout-flow"), "state.json")), "nothing is recorded during checking isolation...");
+	answer(DOCKER(container));
 	assert.match(await started, /Started epic/);
-	assert.equal(readState("2026-12-12-checkout-flow").isolation, "container");
+	const saved = readState("2026-12-12-checkout-flow");
+	assert.equal(saved.isolation, "container");
+	assert.equal(saved.engine, "docker");
+});
+
+test("a worktree removal the engine cuts short is reported, for a spawn that gave up and for a dropped story", async () => {
+	// A spawn whose epic copy failed removes the tree it made; the removal throws SandboxPaused before the sandbox reads as lost.
+	const exec = async (_file: string, args: string[]) => ({ stdout: args[0] === "symbolic-ref" ? "origin/main\n" : "", stderr: "" });
+	saveSmall({ stage: "impl" }, { isolation: "container", engine: "docker" });
+	let box = new FakeContainer(undefined, { seedError: true, removePaused: true });
+	let w = setup(ALL_MODELS, OK, { deps: { exec, chooseSandbox: async () => DOCKER(box) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(
+		await w.tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" }),
+		"Could not copy the epic folder into the sandbox: cp -RPu failed in the container (exit 1)\nCould not remove worktree /work/trees/s1-a1: the docker engine stopped answering",
+	);
+	assert.equal(w.manager.started.length, 0);
+	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+
+	// A dropped story with the container still chosen: its PR and issue close on the host, the worktree removal is reported.
+	freshDirs();
+	const state = saveSmall({ stage: "code", ...CONTAINER_STORY }, { isolation: "container", engine: "docker" });
+	box = new FakeContainer(undefined, { removePaused: true });
+	w = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("story", "s1 drop");
+	for (let i = 0; i < 50 && ![...w.calls.notes, ...w.messages].some((text) => text.includes("Could not remove worktree")); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	const shown = [...w.calls.notes, ...w.messages].join("\n");
+	assert.ok(shown.includes("Could not remove worktree /work/trees/s1-a1: the docker engine stopped answering"), shown);
+	assert.deepEqual(box.calls, ["remove /work/trees/s1-a1"]);
+	assert.equal(readState(state.slug).stories.s1.stage, "dropped");
 });
 
 test("the duck and own-session tasks get the session's sandbox; a subagent's own tasks get a plain one it makes", async () => {

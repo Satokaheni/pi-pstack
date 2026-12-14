@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -8,7 +8,7 @@ import { ContainerSandbox, repoHash } from "../extensions/pstack/container.ts";
 import type { OrchestratorDeps } from "../extensions/pstack/effects.ts";
 import type { ExecLike } from "../extensions/pstack/engine.ts";
 import { startEpic } from "../extensions/pstack/epic.ts";
-import { chooseSandbox, epicSandboxProblem, PausedSandbox, sessionSandboxProblem } from "../extensions/pstack/isolation.ts";
+import { chooseSandbox, epicSandboxProblem, PausedSandbox, reapDeadContainers, sessionSandboxProblem } from "../extensions/pstack/isolation.ts";
 import { canaryPathEnv } from "../extensions/pstack/probe.ts";
 import { PlainSandbox, SandboxPaused } from "../extensions/pstack/sandbox.ts";
 import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
@@ -217,4 +217,55 @@ test("an epic saved without isolation loads as plain", () => {
 	assert.equal(JSON.parse(readFileSync(join(epicDir(mainRoot, state.slug), "state.json"), "utf8")).isolation, undefined);
 	assert.equal(loadActiveEpic(mainRoot).epic?.isolation, "plain");
 	assert.equal(startEpic("Other", "small", 0, DEFAULT_STEPS, "container").isolation, "container");
+});
+
+test("reapDeadContainers removes only dead sessions' containers and their host folders, never a volume", async () => {
+	const w = world();
+	const hash = repoHash(w.mainRoot);
+	const pstack = join(w.home, ".pi", "agent", "pstack");
+	const own = `pstack-${hash}-${process.pid}-1`;
+	const live = `pstack-${hash}-111-1`;
+	const dead = `pstack-${hash}-222-2`;
+	const oldDead = `pstack-${hash}-333`;
+	for (const name of [own, live, dead]) for (const kind of ["outbox", "briefs"]) mkdirSync(join(pstack, kind, name), { recursive: true });
+	const calls: Call[] = [];
+	const run: ExecLike = async (file, args) => {
+		calls.push({ file, args });
+		if (args[0] === "ps") return { code: 0, stdout: [own, live, dead, oldDead, `pstack-ffffffffffff-222-1`, `pstack-${hash}-abc`, ""].join("\n") };
+		return { code: 0, stdout: "" };
+	};
+	const removed = await reapDeadContainers({ enginePath: "/usr/bin/docker", home: w.home, mainRoot: w.mainRoot, run, alive: (pid) => pid === 111 });
+	assert.deepEqual(removed, [dead, oldDead]);
+	assert.deepEqual(calls.map((c) => c.args), [
+		["ps", "-a", "--filter", `name=^pstack-${hash}-`, "--format", "{{.Names}}"],
+		["rm", "-f", dead],
+		["rm", "-f", oldDead],
+	]);
+	// Volumes hold cut-off runs' work, to be continued: the reaper never names one.
+	for (const call of calls) assert.ok(!call.args.some((a) => a === "-v" || a === "--volumes" || a === "volume" || /^-[a-z]*v/.test(a)), call.args.join(" "));
+	assert.ok(!existsSync(join(pstack, "outbox", dead)) && !existsSync(join(pstack, "briefs", dead)));
+	for (const name of [own, live]) assert.ok(existsSync(join(pstack, "outbox", name)) && existsSync(join(pstack, "briefs", name)), `${name} keeps its folders`);
+
+	// Failures are logged and never thrown.
+	const log: string[] = [];
+	const failing: ExecLike = async (_file, args) => (args[0] === "ps" ? { code: 0, stdout: `${dead}\n` } : { code: 1, stdout: "", stderr: "permission denied" });
+	assert.deepEqual(await reapDeadContainers({ enginePath: "docker", home: w.home, mainRoot: w.mainRoot, run: failing, alive: () => false, log: (line) => log.push(line) }), []);
+	await reapDeadContainers({ enginePath: "docker", home: w.home, mainRoot: w.mainRoot, run: async () => ({ code: 1, stdout: "", stderr: "error during connect" }), log: (line) => log.push(line) });
+	await reapDeadContainers({ enginePath: "docker", home: w.home, mainRoot: w.mainRoot, run: async () => Promise.reject(new Error("spawn docker ENOENT")), log: (line) => log.push(line) });
+	assert.deepEqual(log, [
+		`pstack could not remove the old container ${dead}: permission denied`,
+		"pstack could not list old containers: error during connect",
+		"pstack could not clear old containers: spawn docker ENOENT",
+	]);
+});
+
+test("the session's first choice clears dead sessions' containers before it builds; a later one does not", async () => {
+	for (const generation of [1, 2]) {
+		const w = world();
+		const calls: Call[] = [];
+		await chooseSandbox({ ...w, config: DEFAULT_WORKFLOW, deps: deps(), run: engine(calls), generation, alive: () => true });
+		const ps = calls.findIndex((c) => c.args[0] === "ps");
+		if (generation === 1) assert.ok(ps >= 0 && ps < calls.findIndex((c) => c.args[0] === "build"), "listed before the image build");
+		else assert.equal(ps, -1);
+	}
 });
