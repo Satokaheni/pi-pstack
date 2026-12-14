@@ -86,16 +86,15 @@ function pidAlive(pid: number): boolean {
 /**
  * Removes the containers of this repo's sessions whose Pi is gone (a crash, a reboot): `rm -f` each, and its host outbox and
  * briefs folders. Never a volume, a worktree or a branch: the repo volume keeps cut-off runs' work, to be picked up again.
- * A live pid's containers are left alone, and this process's own unless `own` says they are stale. Never throws: a
- * failure is logged and the next container is tried.
+ * This process's containers and a live pid's are never touched: an older core may still use one after a /reload, and one
+ * a crashed predecessor with our pid left goes at the next session. Never throws: a failure is logged and the next
+ * container is tried.
  */
 export async function reapDeadContainers(o: {
 	enginePath: string;
 	home: string;
 	mainRoot: string;
 	run: ExecLike;
-	/** Also this process's containers: at a core's first choice none is its own, as its names carry a fresh random part. */
-	own?: boolean;
 	alive?: (pid: number) => boolean;
 	log?: (line: string) => void;
 	removeDir?: (dir: string) => void;
@@ -116,7 +115,7 @@ export async function reapDeadContainers(o: {
 			// pstack-<hash>-<pid>-<generation>-<random>, or the older -<pid> and -<pid>-<generation>; the filter is a regex,
 			// so the prefix is checked again.
 			const pid = name.startsWith(prefix) ? /^(\d+)(?:-\d+(?:-[0-9a-f]{8})?)?$/.exec(name.slice(prefix.length))?.[1] : undefined;
-			if (!pid || (Number(pid) === process.pid ? !o.own : alive(Number(pid)))) continue;
+			if (!pid || Number(pid) === process.pid || alive(Number(pid))) continue;
 			const rm = await o.run(o.enginePath, ["rm", "-f", name], REAP_TIMEOUT_MS);
 			const output = `${rm.stderr ?? ""}${rm.stdout}`.trim();
 			if (rm.code !== 0 && !/no such container/i.test(output)) {
@@ -165,7 +164,7 @@ export async function chooseSandbox(o: {
 		if (!engine) return { sandbox: plain, status: probeStatus(undefined, [], []) };
 		const enginePath = record.enginePath ?? engine;
 		// Before the session's first container: the ones crashed sessions left would otherwise stay forever.
-		if ((o.generation ?? 1) === 1) await reapDeadContainers({ enginePath, home: o.home, mainRoot: o.mainRoot, run: o.run ?? defaultExec, own: true, alive: o.alive, log: o.log });
+		if ((o.generation ?? 1) === 1) await reapDeadContainers({ enginePath, home: o.home, mainRoot: o.mainRoot, run: o.run ?? defaultExec, alive: o.alive, log: o.log });
 		const settingsDir = join(o.home, ".pi", "agent");
 		const base = o.config.isolation.image;
 		const context = buildContext(o.home, { piVersion: piVersion(), packages: settingsPackages(settingsDir), pkgDir: o.pkgDir, settingsDir, base });

@@ -261,12 +261,27 @@ test("reapDeadContainers removes only dead sessions' containers and their host f
 		"pstack could not list old containers: error during connect",
 		"pstack could not clear old containers: spawn docker ENOENT",
 	]);
+});
 
-	// At a core's first choice this process's containers are stale too: a /reload's old core, or a crashed session whose pid came back.
-	calls.length = 0;
-	assert.deepEqual(await reapDeadContainers({ enginePath: "/usr/bin/docker", home: w.home, mainRoot: w.mainRoot, run, own: true, alive: (pid) => pid === 111 }), [own, dead, genDead, oldDead]);
-	assert.ok(!existsSync(join(pstack, "outbox", own)));
-	assert.ok(existsSync(join(pstack, "outbox", live)), "a live pid's container is never touched");
+test("the reaper never touches this process's containers, in any name form, even when its pid reads as dead", async () => {
+	const w = world();
+	const hash = repoHash(w.mainRoot);
+	const pstack = join(w.home, ".pi", "agent", "pstack");
+	const own = [`pstack-${hash}-${process.pid}`, `pstack-${hash}-${process.pid}-1`, `pstack-${hash}-${process.pid}-2-0a1b2c3d`];
+	for (const name of own) mkdirSync(join(pstack, "outbox", name), { recursive: true });
+	const calls: string[] = [];
+	const run: ExecLike = async (_file, args) => (calls.push(args.join(" ")), args[0] === "ps" ? { code: 0, stdout: own.join("\n") } : { code: 0, stdout: "" });
+	// An older core may still use one after a /reload; liveness is not even asked.
+	const removed = await reapDeadContainers({ enginePath: "docker", home: w.home, mainRoot: w.mainRoot, run, alive: () => false });
+	assert.deepEqual(removed, []);
+	assert.equal(calls.length, 1, "only the listing");
+	for (const name of own) assert.ok(existsSync(join(pstack, "outbox", name)), `${name} keeps its folder`);
+	// Nor at a session's first choice.
+	const chooseCalls: Call[] = [];
+	const engineWithOwn = engine(chooseCalls);
+	const listing: ExecLike = async (file, args, timeoutMs, opts) => (args[0] === "ps" ? { code: 0, stdout: own.join("\n") } : engineWithOwn(file, args, timeoutMs, opts));
+	await chooseSandbox({ ...w, config: DEFAULT_WORKFLOW, deps: deps(), run: listing, generation: 1, alive: () => false });
+	assert.ok(!chooseCalls.some((c) => c.args[0] === "rm" && own.includes(c.args[2])));
 });
 
 test("a folder the reaper cannot remove is logged, and the next container is still reaped", async () => {
