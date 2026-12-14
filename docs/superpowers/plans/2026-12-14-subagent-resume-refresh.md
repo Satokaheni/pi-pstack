@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Save every subagent's conversation, offer to continue the ones a restart cut off, and make `/reload` (and `/refresh`) restart running subagents at their next safe break with fresh skills and agent files.
+**Goal:** Save every subagent's conversation, offer to continue the ones a restart cut off, make `/reload` (and `/refresh`) restart running subagents at their next safe break with fresh skills and agent files, and tell herdr when pstack is waiting on the user.
 
 **Architecture:** Two new modules hold the shared state on disk: `owners.ts` (which Pi window is alive, a file lock, and who drives an epic) and `runs.ts` (one host-written record per subagent run in `.pi/pstack/runs.json`). `runner.ts` gains saved sessions, ids that survive a restart, a journal hook that writes the record, continuing a run from its session, and a refresh that stops a run at `turn_end` and continues it in place. The orchestrator and `index.ts` wire these into restart, `/resume-agents`, `/refresh` and Pi's `/reload`.
 
@@ -27,6 +27,7 @@
   - refresh notice: `Refreshing <n> subagents at their next safe break.` and, when the image changed, ` Extension and Pi changes apply after you restart Pi.`
   - waiting text: `waiting on your choice for the cut-off <role> on <story>: run /resume-agents`
   - read-only epic refusal: `epic <name> is driven by another Pi window`
+- herdr: nothing launches herdr in tests; a fake exec stands in. A live check needs the user to install herdr and say go.
 - Commands: `/resume-agents` shows the cut-off list; `/refresh` calls `ctx.reload()`. (Pi's own `/resume` and `/reload` are taken; neither name is.)
 
 ## Review Focus
@@ -301,3 +302,31 @@ Behaviour:
 - [ ] **Step 2:** In `docs/harness/pi.md`, add one line pointing at Pi's `/resume` and `--continue` for the main session and at that section for subagents.
 - [ ] **Step 3:** Run `npm test`; all pass.
 - [ ] **Step 4:** Commit: "Docs: resume and refresh".
+
+### Task 11: Tell herdr when pstack waits on the user
+
+**Files:**
+- Create: `extensions/pstack/herdr.ts`
+- Modify: `extensions/pstack/next.ts` (a pure `waitingOnUser`), `extensions/pstack/orchestrator.ts` (calls the reporter when the epic changes), `extensions/pstack/index.ts` (makes the reporter in the main session; releases on `session_shutdown` with reason `quit`), `README.md` (one paragraph in "Resume and refresh")
+- Test: `test/herdr.test.ts`, `test/next.test.ts`
+
+**Interfaces:**
+- Consumes: `Track.cutOff` (Task 5), the `/resume-agents` command name (Task 7)
+- Produces:
+  - `waitingOnUser(state: EpicState, auto: boolean): string | undefined` in `next.ts`: `epic <name>: waiting for /approve` when the epic is awaiting approval and auto is off; `epic <name>: story <id> is stuck, waiting for /story` for a stuck story; `epic <name>: waiting on your choice for the cut-off <role> on <story>: run /resume-agents` for an undecided cut-off role; the first that applies, in that order; else undefined
+  - `herdrTarget(env: NodeJS.ProcessEnv): { bin: string; pane: string } | undefined` — set only when `HERDR_ENV === "1"` and `HERDR_PANE_ID` and an absolute `HERDR_BIN_PATH` are present
+  - `class HerdrReporter { constructor(target, exec: (bin: string, args: string[], timeoutMs: number) => Promise<{ error?: unknown }>, note: (text: string) => void); update(waiting: string | undefined): void; release(): void }` — acts only when `waiting` changes; the message is one line, at most 200 characters
+
+- [ ] **Step 0: Read herdr's code before choosing the call** (read-only, from GitHub; do not install or run herdr): the Pi integration under `https://github.com/herdrdev/herdr/tree/master/src/integration/assets/pi` and the authority rules in `src/integration/` (look for how `pane.report_agent` from a second source interacts with the source that holds lifecycle authority). Report, with file and line: (a) whether herdr's Pi extension already reports `blocked` on Pi's `ui_prompt_start`; (b) what a `--source pstack` report does to the Pi integration's later working/idle reports. If a pstack `blocked` report and a later `release-agent` leave the integration's reporting intact, use `pane report-agent <pane> --source pstack --agent pstack --state blocked --message <line>` and `pane release-agent <pane> --source pstack --agent pstack`. Otherwise use `pane report-metadata` to set and clear a label, and say so in the report.
+- [ ] **Step 1: Write the failing tests:**
+  - `waitingOnUser names /approve for an epic awaiting approval, and nothing in auto mode`
+  - `waitingOnUser names /story for a stuck story and /resume-agents for an undecided cut-off role`
+  - `herdrTarget is undefined outside herdr and when HERDR_BIN_PATH is not absolute`
+  - `the reporter calls herdr once per change, with an argument list and no shell` (fake exec captures `bin` and `args`; two equal updates make one call)
+  - `the reporter releases when the wait ends and on release()`
+  - `a failing herdr call is noted once and never throws`
+  - `a message with a newline or over 200 characters is cut to one line of 200`
+- [ ] **Step 2:** Run `npm test`; they fail.
+- [ ] **Step 3:** Implement. Only the main session makes a reporter, never a subagent (`PSTACK_SUBAGENT_ID` set, or `PSTACK_IN_SANDBOX=1`). Use a 5 s timeout. In a window that does not drive the epic (Task 6), report nothing.
+- [ ] **Step 4:** Run `npm test`; all pass.
+- [ ] **Step 5:** Commit: "herdr: show when pstack waits on the user".

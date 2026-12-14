@@ -27,7 +27,6 @@ The gap is the subagents. `runner.ts` starts each one with `--no-session`, so it
 - Applying a new Pi version, extension or package list to running subagents in a container. Those change the image, so they apply when the user next starts Pi.
 - Bringing the user's uncommitted host edits (an AGENTS.md change, say) into a story worktree that already exists. Refresh reloads what the subagent can already see.
 - Sending messages to a running subagent, or keeping subagents alive as long-lived processes (approach 2 below).
-- The herdr "blocked" hook. It is a separate small change.
 
 ## Anti-goals
 
@@ -158,6 +157,15 @@ Each window owns its own runs (section 3). A refresh in one window refreshes onl
 - When the owner's heartbeat goes stale, the next window to start claims the epic under the same lock.
 
 (My call. This gap exists today, but this design is where several windows on one repo become routine.)
+
+### 9. herdr: show when pstack waits on the user
+
+(Added at the user's request after approval.) The user runs Pi inside herdr, which shows each pane as working, idle, done or blocked. Pi already announces its own question boxes (`ui_prompt_start` and `ui_prompt_end`), so pstack's rubber-duck questions and confirms can show as blocked if herdr's Pi integration listens to them. What herdr cannot see is pstack waiting on a command the user must type: an epic waiting for `/approve`, a story stuck for `/story`, a cut-off subagent left for later (`/resume-agents`). The model ends its turn, so the pane looks idle.
+
+- pstack works out one "waiting on you" line from the epic's state, or none.
+- When that line changes, the main session tells herdr. Inside herdr every pane process has `HERDR_ENV=1`, `HERDR_PANE_ID` and `HERDR_BIN_PATH`. Outside herdr the hook does nothing.
+- herdr keeps one lifecycle authority per pane, and herdr's own Pi integration may hold it. So the builder first reads herdr's Pi integration and its authority rules, then uses `herdr pane report-agent <pane> --source pstack --state blocked --message <line>` and `herdr pane release-agent` when the wait ends, if that leaves the integration's working and idle reports intact; otherwise `herdr pane report-metadata`, which labels the pane without taking its state. (My call: never break herdr's own Pi reporting to add ours.)
+- It runs herdr's binary from `HERDR_BIN_PATH` with an argument list, no shell, with a short timeout. A failure is noted once and never stops pstack.
 
 ## Testing
 
