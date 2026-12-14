@@ -248,3 +248,16 @@ test("a pr step named other than pr takes its PR and finishes the story", () => 
 	const done = recordPr(out.state, config, "s1", "https://github.com/o/r/pull/3", false);
 	assert.equal(done.state.stories.s1.stage, "done");
 });
+
+test("send-back to a risky-only review: a story that isn't risky runs its tests as they are", () => {
+	const steps = { ...DEFAULT_STEPS, story: DEFAULT_STEPS.story.map((step) => (step.id === "tests-review" ? { ...step, when: "risky" as const } : step)) };
+	const config = withSteps(cfg, steps);
+	const out = exit(smallAt("code", steps, config), "code", "s1", { testWrong: "the fixture is stale" }, config);
+	assert.equal(out.state.stories.s1.stage, "code");
+	assert.equal(out.state.stories.s1.testsPending, true);
+	assert.equal(out.state.stories.s1.testWrongUsed, undefined);
+	assert.ok(notices(out.effects).some((t) => t.includes("tests-review doesn't run") && t.includes("risky")), JSON.stringify(out.effects));
+	const risky = exit(setRisky(smallAt("code", steps, config), "s1", true), "code", "s1", { testWrong: "the fixture is stale" }, config);
+	assert.equal(risky.state.stories.s1.stage, "tests");
+	assert.equal(risky.state.stories.s1.testWrongUsed, true);
+});

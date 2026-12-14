@@ -725,8 +725,10 @@ function applyCode(draft: EpicState, step: WorkflowStep, id: string, testWrong: 
 	const s = draft.stories[id];
 	const back = step.sendBackTo;
 	if (!testWrong || !back) return afterWrite(draft, id, step.id);
-	if (!appliesTo(stepOf(draft, back), draft.size, true)) {
-		const text = `Story ${id}: the Code Writer says a test is wrong (${testWrong}), but ${back} doesn't run for a ${draft.size} epic, so the tests run as they are.`;
+	const review = stepOf(draft, back);
+	if (!appliesTo(review, draft.size, s.risky)) {
+		const why = appliesTo(review, draft.size, true) ? "a story that isn't flagged risky" : `a ${draft.size} epic`;
+		const text = `Story ${id}: the Code Writer says a test is wrong (${testWrong}), but ${back} doesn't run for ${why}, so the tests run as they are.`;
 		return [notify(text), ...afterWrite(draft, id, step.id)];
 	}
 	if (s.testWrongUsed) {
