@@ -3,7 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionContext, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
-import { epicStatus, extensionFacts, resolveTestCommand, rolePrompt } from "./briefs.ts";
+import { briefPaths, epicStatus, extensionFacts, resolveTestCommand, rolePrompt } from "./briefs.ts";
 import type { PiLink } from "./core.ts";
 import { Effects, type OrchestratorDeps } from "./effects.ts";
 import {
@@ -436,6 +436,7 @@ export class Orchestrator {
 
 		const id = this.manager.reserveId();
 		let worktree: { branch: string; dir: string; base: string; start?: string; note?: string } | undefined;
+		let made: { branch: string; dir: string } | undefined;
 		const s = story === undefined ? undefined : this.epic.stories[story];
 		if (story !== undefined && s?.worktree && s.branch) worktree = { branch: s.branch, dir: s.worktree, base: s.base ?? "" };
 		else if (story !== undefined && s) {
@@ -444,15 +445,24 @@ export class Orchestrator {
 			} catch (error) {
 				return `Could not create the worktree for story ${story}: ${errorText(error)}`;
 			}
-			// A run that ended while git worked may have changed the epic (a dependency dropped, say).
-			const again = checkSpawn(this.epic, config, stage, story, this.auto());
-			const problem = again.ok ? spawnProblem(this.board(), stage, story, role.name) : again.reason;
-			if (problem) {
-				const removed = await this.effects.removeWorktree(worktree.dir, worktree.branch);
-				return [problem, ...removed].join("\n");
-			}
+			made = worktree;
 			if (worktree.note) notes.push(worktree.note);
 		}
+		// A worktree this spawn made and then gave up on goes with its branch.
+		const giveUp = async (why: string) => [why, ...(made ? await this.effects.removeWorktree(made.dir, made.branch) : [])].join("\n");
+
+		// Agents read and write the epic folder in the sandbox: it gets the host's copy first, a proof step's story folder included.
+		const sandbox = this.sandbox();
+		try {
+			if (findStep(this.epic.steps, stage)?.kind === "proof" && story !== undefined) mkdirSync(join(epicDir(root, this.epic.slug), "proof", story), { recursive: true });
+			await sandbox.seedEpic(root, this.epic.slug);
+		} catch (error) {
+			return giveUp(`Could not copy the epic folder into the sandbox: ${errorText(error)}`);
+		}
+		// A run that ended while git or the sandbox worked may have changed the epic (a dependency dropped, say).
+		const again = checkSpawn(this.epic, config, stage, story, this.auto());
+		const problem = again.ok ? spawnProblem(this.board(), stage, story, role.name) : again.reason;
+		if (problem) return giveUp(problem);
 
 		const state = recordSpawn(this.epic, stage, story, id);
 		if (story !== undefined && worktree) {
@@ -462,8 +472,7 @@ export class Orchestrator {
 		const spawned = story === undefined ? undefined : state.stories[story];
 		const testCommand = spawned ? resolveTestCommand(config, spawned, spawned.worktree) : undefined;
 		const step = findStep(state.steps, stage) as WorkflowStep;
-		if (step.kind === "proof" && story !== undefined) mkdirSync(join(epicDir(root, state.slug), "proof", story), { recursive: true });
-		if (step.kind === "plan") mkdirSync(join(epicDir(root, state.slug), "plans"), { recursive: true });
+		const toPath = briefPaths(sandbox, root, state.slug, this.pkgDir);
 		const facts = extensionFacts({
 			state,
 			config,
@@ -474,6 +483,7 @@ export class Orchestrator {
 			lessonsPath: lessonsFile(root),
 			roleFiles: [...roles.values()].map((r) => r.source),
 			userAgentsDir: this.effects.userAgentsDir(),
+			toPath,
 		});
 		const lessons = role.kind === "author" ? recentLessons(lessonsFile(root), role.name, config.lessonsPerBrief) : "";
 		const background = (params.run_in_background ?? true) && ctx.hasUI;
@@ -487,14 +497,14 @@ export class Orchestrator {
 			modelNote: choice.note,
 			readonly: role.readonly,
 			background,
-			agentPrompt: rolePrompt(role, this.pkgDir, lessons),
+			agentPrompt: rolePrompt(role, this.pkgDir, lessons, toPath),
 			worktree: worktree && { branch: worktree.branch, dir: worktree.dir },
 			depth: 0,
 			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: stage, PSTACK_RESULT: resultKindOf(step) ?? "", PSTACK_STORY: story ?? "" },
 			role: role.name,
 			story,
 			stage,
-			sandbox: this.sandbox(),
+			sandbox,
 		});
 		this.roleRuns.set(id, { role: role.name, stage, story });
 		notes.push(...this.commit(state));
@@ -525,9 +535,15 @@ export class Orchestrator {
 
 	private async recordRun(run: SubagentRun, meta: RoleRun): Promise<string[] | undefined> {
 		if (!this.epic) return [];
+		const lines: string[] = [];
+		// What the run wrote in the epic folder reaches the host first, whatever the run's result.
+		try {
+			lines.push(...(await this.sandbox().syncEpic(this.mainRoot as string, this.epic.slug)));
+		} catch (error) {
+			lines.push(`Could not copy the epic folder out of the sandbox: ${errorText(error)}`);
+		}
 		const { stage, story, role } = meta;
 		const result = run.status === "stopped" ? undefined : run.result;
-		const lines: string[] = [];
 		let blockers: Finding[] = [];
 		let step: Step;
 		const workflowStep = findStep(this.epic.steps, stage);
@@ -550,6 +566,11 @@ export class Orchestrator {
 			const s = story === undefined ? undefined : this.epic.stories[story];
 			const unchecked = story === undefined || !s || !commitsWork(this.epic, stage) || result === undefined || kind === undefined || !Value.Check(schemaForResult(kind), result);
 			const problem = unchecked ? undefined : await this.effects.worktreeProblem(s);
+			// Committed work goes to the host repo now, so a stacked story can start from it.
+			if (!unchecked && !problem && story !== undefined && s) {
+				const failed = await this.effects.exportBranch(story, s);
+				if (failed) lines.push(failed);
+			}
 			step =
 				problem && story !== undefined
 					? recordUncommitted(this.epic, this.config, stage, story, run.id, problem)

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { extensionFacts, workflowBrief } from "../extensions/pstack/briefs.ts";
+import { briefPaths, extensionFacts, rolePrompt, workflowBrief } from "../extensions/pstack/briefs.ts";
+import { ContainerSandbox } from "../extensions/pstack/container.ts";
+import { PlainSandbox } from "../extensions/pstack/sandbox.ts";
+import { epicDir, lessonsFile } from "../extensions/pstack/store.ts";
 import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
@@ -122,4 +127,58 @@ test("workflowBrief marks the review steps that rerun the tests", () => {
 	const defaults = workflowBrief(DEFAULT_STEPS).split("\n");
 	assert.ok(defaults.includes("code-review — review — code-reviewer — on fail: code — reruns tests"), defaults.join("\n"));
 	assert.ok(defaults.includes("thermo — review — thermonuclear-reviewer — on fail: code — sizes: small, epic"), defaults.join("\n"));
+});
+
+test("container briefs print sandbox paths", () => {
+	const base = join(tmpdir(), "pstack-briefs");
+	const mainRoot = join(base, "code", "repo");
+	const userAgents = join(base, "home", ".pi", "agent", "pstack", "agents");
+	const pkgDir = join(base, "pkg");
+	const sandbox = new ContainerSandbox({
+		engine: "docker",
+		enginePath: "/usr/bin/docker",
+		image: "pstack-agent:abc",
+		name: "pstack-0123456789ab-42",
+		repoHash: "0123456789ab",
+		mainRoot,
+		outbox: join(base, "outbox"),
+		briefs: join(base, "briefs"),
+		readOnly: [{ host: userAgents, sandbox: "/roles/user" }],
+		keys: {},
+		outside: [],
+	});
+	const state = startEpic("Big thing", "epic", Date.UTC(2026, 11, 13), DEFAULT_STEPS);
+	state.stories = { s1: { spec: { id: "s1", title: "One", acceptance: [], dependsOn: [] }, wave: 1, stage: "impl", rounds: {}, extraRounds: {}, risky: false, running: [], interrogateResults: [], worktree: "/work/trees/s1-one-a1", branch: "pstack/s1-one-a1", base: "main" } };
+	const toPath = briefPaths(sandbox, mainRoot, state.slug, pkgDir);
+	const at = (step: string, story: string | undefined) =>
+		extensionFacts({
+			state,
+			config: DEFAULT_WORKFLOW,
+			mainRoot,
+			step,
+			story,
+			testCommand: undefined,
+			lessonsPath: lessonsFile(mainRoot),
+			roleFiles: [join(pkgDir, "agents", "curator.md"), join(userAgents, "mine.md"), join(mainRoot, ".pi", "pstack", "agents", "local.md")],
+			userAgentsDir: userAgents,
+			toPath,
+		});
+	const work = `/work/epics/${state.slug}`;
+	assert.match(at("spec", undefined), new RegExp(`Write the spec to ${work}/spec\\.md\\.`));
+	const plan = at("impl", "s1");
+	assert.ok(plan.includes(`Write the plan to ${work}/plans/s1.md.`), plan);
+	assert.ok(plan.includes("Worktree: /work/trees/s1-one-a1, on branch pstack/s1-one-a1"), plan);
+	assert.ok(at("proof", "s1").includes(`Proof folder: ${work}/proof/s1.`));
+	const curate = at("curator", undefined);
+	for (const line of ["Lessons file: /src/.pi/pstack/lessons-learned.md", "- /opt/pstack/agents/curator.md", "- /roles/user/mine.md", "- /src/.pi/pstack/agents/local.md", "user copies in /roles/user."]) {
+		assert.ok(curate.includes(line), `${line} in\n${curate}`);
+	}
+	for (const text of [plan, curate]) assert.ok(!text.includes(base), "no host path is printed");
+	const role = { name: "impl-planner", description: "", model: "m", readonly: false, kind: "author" as const, skills: ["writing-plans"], instructions: "Plan.", source: "x" };
+	assert.match(rolePrompt(role, pkgDir, "", toPath), /- \/opt\/pstack\/skills\/writing-plans\/SKILL\.md/);
+
+	// Plain mode names host paths as they are.
+	const plain = briefPaths(new PlainSandbox({ runCommand: async () => ({ code: 0, output: "", timedOut: false }), exec: async () => ({ stdout: "", stderr: "" }), createWorktree: async () => ({ branch: "b", dir: "d" }) }), mainRoot, state.slug, pkgDir);
+	assert.equal(plain(join(epicDir(mainRoot, state.slug), "spec.md")), join(epicDir(mainRoot, state.slug), "spec.md"));
+	assert.equal(rolePrompt(role, pkgDir, "", plain), rolePrompt(role, pkgDir, ""));
 });

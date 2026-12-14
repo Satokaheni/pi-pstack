@@ -38,7 +38,7 @@ import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
-import { PlainSandbox } from "./sandbox.ts";
+import { PlainSandbox, type Sandbox } from "./sandbox.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
@@ -193,6 +193,8 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 
 export interface PstackDeps extends OrchestratorDeps {
 	manager: SubagentManager;
+	/** Where this session's agents run; the host when not given. */
+	sandbox?: Sandbox;
 }
 
 export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> = {}) {
@@ -217,7 +219,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		...overrides,
 	};
 	// This session's agents run on the host.
-	const sandbox = new PlainSandbox(deps);
+	const sandbox = overrides.sandbox ?? new PlainSandbox(deps);
 	// The main session orchestrates, from a core shared by every session of this process in the repository
 	// (core.ts): /new, /resume, /fork and /reload keep its runs and epic. Subagents never orchestrate and own their runs.
 	let core: Core | undefined;

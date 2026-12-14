@@ -289,6 +289,8 @@ export class Effects {
 		let url: string;
 		const notes: string[] = [];
 		try {
+			// The host repo's branch must be the tree's before anything is pushed from it.
+			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
 			if (!s.prUrl) {
 				const moved = await this.goneBase(id, s);
 				if (moved) notes.push(moved);
@@ -371,6 +373,17 @@ export class Effects {
 		const head = await sandbox.git(["rev-parse", "HEAD"], made.dir);
 		const start = head.error ? undefined : head.stdout.trim() || undefined;
 		return { ...made, base, start, note };
+	}
+
+	/** Brings the story's branch from its tree into the host repo. Returns why it could not, or undefined. */
+	async exportBranch(id: string, s: StoryState): Promise<string | undefined> {
+		if (!s.branch || !s.worktree) return undefined;
+		try {
+			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
+			return undefined;
+		} catch (error) {
+			return `Story ${id}: could not export branch ${s.branch} to the host repo: ${errorText(error)} It is exported again before its push.`;
+		}
 	}
 
 	/** Removes a worktree and its local branch that no run used. Returns what failed. */

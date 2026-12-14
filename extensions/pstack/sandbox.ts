@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { OrchestratorDeps } from "./effects.ts";
 import type { CommandResult, ToolOutput } from "./mechanics.ts";
+import { epicDir } from "./store.ts";
 
 export type SandboxMode = "plain" | "container";
 
@@ -36,8 +37,10 @@ export interface Sandbox {
 	launchPi(runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): Promise<PiLaunch>;
 	/** Never rejects. `exited` says whether the local process has exited, so its pid is not signalled after reuse. */
 	stopRun(runId: string, pid: number | undefined, exited?: () => boolean): Promise<void>;
-	/** Copies the epic folder's agent-written files to the host epic folder. */
-	syncEpic(mainRoot: string, slug: string): Promise<void>;
+	/** Puts the host's epic folder where agents read and write it: spec, plans, proof. Rejects with why. */
+	seedEpic(mainRoot: string, slug: string): Promise<void>;
+	/** Copies the epic folder's agent-written files to the host epic folder. Returns report lines for what was not copied; rejects with why. */
+	syncEpic(mainRoot: string, slug: string): Promise<string[]>;
 	/** The path an agent sees for a host path; the host path itself in plain mode. Throws for a path outside the mounts. */
 	toSandboxPath(hostPath: string): string;
 }
@@ -48,6 +51,13 @@ function piInvocation(args: string[]): { command: string; args: string[] } {
 	if (script && !bunVirtual && fs.existsSync(script)) return { command: process.execPath, args: [script, ...args] };
 	if (!/^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))) return { command: process.execPath, args };
 	return { command: "pi", args };
+}
+
+/** `inside` relative to `root` as a sandbox path under `mount`, or undefined when it is not inside. */
+export function pathUnder(root: string, mount: string, inside: string): string | undefined {
+	const rel = path.relative(root, inside);
+	if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return undefined;
+	return rel ? path.posix.join(mount, ...rel.split(path.sep)) : mount;
 }
 
 const failure = (out: ToolOutput): string => `${out.stderr}${out.stdout}`.trim() || (out.error as Error).message;
@@ -130,8 +140,14 @@ export class PlainSandbox implements Sandbox {
 		killLocal(pid, exited);
 	}
 
-	// The epic folder is on the host already.
-	async syncEpic(): Promise<void> {}
+	// The epic folder is on the host already: agents only need its folders.
+	async seedEpic(mainRoot: string, slug: string): Promise<void> {
+		for (const dir of ["plans", "proof"]) fs.mkdirSync(path.join(epicDir(mainRoot, slug), dir), { recursive: true });
+	}
+
+	async syncEpic(): Promise<string[]> {
+		return [];
+	}
 
 	toSandboxPath(hostPath: string): string {
 		return hostPath;

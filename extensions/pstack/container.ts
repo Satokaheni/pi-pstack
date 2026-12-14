@@ -1,13 +1,16 @@
 // Container isolation: one hardened container per Pi session, and every agent-facing command is an `exec` into it.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
+import { pathProblem } from "../../sandbox/export-files.mjs";
 import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
 import { type Engine, type ExecLike, defaultExec } from "./engine.ts";
-import { type CommandResult, MAX_OUTPUT, type ToolOutput } from "./mechanics.ts";
+import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
-import { killLocal, type PiLaunch, type Sandbox, type Tree } from "./sandbox.ts";
+import { slugify } from "./runner.ts";
+import { killLocal, type PiLaunch, pathUnder, type Sandbox, type Tree } from "./sandbox.ts";
+import { epicDir } from "./store.ts";
 
 export interface ContainerConfig {
 	engine: Engine;
@@ -30,6 +33,11 @@ export interface ContainerConfig {
 }
 
 const RUN_AGENT = "/opt/pstack/sandbox/run-agent.sh";
+const EXPORT_FILES = "/opt/pstack/sandbox/export-files.mjs";
+const REPO = "/work/repo.git";
+const TREES = "/work/trees";
+/** What syncEpic copies out of /work/epics/<slug>: everything else in the host epic folder (state.json) is the host's own. */
+const EPIC_EXPORTS = ["spec.md", "plans", "proof", "curator"];
 const STOP_AGENT = "/opt/pstack/sandbox/stop-agent.sh";
 const AGENT_DIR_SETUP = "/opt/pstack/sandbox/agent-dir.sh";
 /** Pi's agent folder in the container: writable, unlike the image's /opt/pi-agent. agent-dir.sh makes it. */
@@ -40,6 +48,7 @@ const KEY_NAMES = Object.values(PROVIDER_KEYS);
 const ENGINE_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 120_000;
 const GIT_TIMEOUT_MS = 120_000;
+const EPIC_COPY_TIMEOUT_MS = 120_000;
 // stop-agent.sh waits up to 5 s between TERM and KILL.
 const STOP_TIMEOUT_MS = 20_000;
 // An engine restart removes the container, so a start is trusted this long and then checked again.
@@ -96,19 +105,83 @@ export function sandboxEnv(env: NodeJS.ProcessEnv, keys: Record<string, string>)
 	return out;
 }
 
-const notYet = () => new Error("not implemented yet");
+// A slug and a branch go into container paths, shell-free argv and host paths, so nothing else gets through.
+function checkSlug(slug: string): string {
+	if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) throw new Error(`${slug} is not a valid epic slug`);
+	return slug;
+}
 
-// `inside` relative to `root` as a sandbox path under `mount`, or undefined when it is not inside.
-function under(root: string, mount: string, inside: string): string | undefined {
-	const rel = path.relative(root, inside);
-	if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return undefined;
-	return rel ? path.posix.join(mount, ...rel.split(path.sep)) : mount;
+function checkBranch(branch: string): string {
+	if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) || branch.includes("..")) throw new Error(`${branch} is not a valid branch name`);
+	return branch;
+}
+
+/** The tree's name, from a dir that must be /work/trees/<name>. */
+function treeName(dir: string): string {
+	const name = dir.startsWith(`${TREES}/`) ? dir.slice(TREES.length + 1) : "";
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..")) throw new Error(`${dir} is not a worktree under ${TREES}`);
+	return name;
+}
+
+/** The clone's name for a host ref: origin/x, a host branch, or a full sha. The clone fetches /src's refs under refs/src/. */
+export function sandboxStartPoint(hostRef: string): string {
+	if (/^[0-9a-f]{40}$/.test(hostRef)) return hostRef;
+	checkBranch(hostRef);
+	return hostRef.startsWith("origin/") ? `refs/src/origin/${hostRef.slice("origin/".length)}` : `refs/src/heads/${hostRef}`;
+}
+
+const outputOf = (out: ToolOutput): string => `${out.stderr}${out.stdout}`.trim() || (out.error as Error).message;
+
+/** Why the host must not write `dest` under `root`: a component below `root` that is a link, or a file with another name. */
+function linkOnTheWay(root: string, dest: string): string | undefined {
+	let at = root;
+	for (const part of path.relative(root, dest).split(path.sep)) {
+		at = path.join(at, part);
+		let stat;
+		try {
+			stat = lstatSync(at);
+		} catch {
+			// Missing from here on: nothing below it exists either.
+			return undefined;
+		}
+		const shown = path.relative(root, at).split(path.sep).join("/");
+		if (stat.isSymbolicLink()) return `${shown} is a link on the host`;
+		// Writing a hard-linked file changes the other name's content too.
+		if (stat.isFile() && stat.nlink > 1) return `${shown} is a hard link on the host`;
+	}
+	return undefined;
+}
+
+/**
+ * Copies a regular, single-link file to a new file `dest`, never through a link: checked by lstat, then the open file must
+ * be the one checked. In chunks, so a huge file does not fill memory. False when `file` is not such a file.
+ */
+function copyPlainFile(file: string, dest: string): boolean {
+	const seen = lstatSync(file);
+	if (!seen.isFile() || seen.nlink !== 1) return false;
+	const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	try {
+		const now = fstatSync(fd);
+		if (!now.isFile() || now.nlink !== 1 || now.dev !== seen.dev || now.ino !== seen.ino) return false;
+		const out = openSync(dest, "wx", 0o600);
+		try {
+			const chunk = Buffer.allocUnsafe(1024 * 1024);
+			for (let n = readSync(fd, chunk, 0, chunk.length, null); n > 0; n = readSync(fd, chunk, 0, chunk.length, null)) writeSync(out, chunk, 0, n);
+		} finally {
+			closeSync(out);
+		}
+		return true;
+	} finally {
+		closeSync(fd);
+	}
 }
 
 export class ContainerSandbox implements Sandbox {
 	readonly mode = "container";
 	private starting: Promise<void> | undefined;
 	private startedAt: number | undefined;
+	private cloning: Promise<void> | undefined;
+	private cloned = false;
 
 	constructor(
 		private readonly c: ContainerConfig,
@@ -116,6 +189,8 @@ export class ContainerSandbox implements Sandbox {
 		private readonly now: () => number = Date.now,
 		/** The host home: Pi's settings.json and pstack's empty gh config folder. */
 		private readonly home: string = homedir(),
+		/** The host's own git, with the trusted config and checks: it fetches exported bundles into the host repo. */
+		private readonly hostExec: (file: string, args: string[], cwd: string) => Promise<ToolOutput> = runTool,
 	) {}
 
 	status(): string {
@@ -199,16 +274,94 @@ export class ContainerSandbox implements Sandbox {
 		return result;
 	}
 
-	async createWorktree(): Promise<Tree> {
-		throw notYet();
+	/** A git command in the container that must succeed: throws with git's output. */
+	private async mustGit(args: string[], dir: string): Promise<string> {
+		const out = await this.git(args, dir);
+		if (out.error) throw new Error(`git ${args.join(" ")} failed in the container: ${outputOf(out)}`);
+		return out.stdout;
 	}
 
-	async removeWorktree(): Promise<string | undefined> {
-		throw notYet();
+	/** The repo volume's clone of /src, made on first use. The volume outlives the container, so an existing clone is kept. */
+	private ensureCloned(): Promise<void> {
+		if (this.cloned) return Promise.resolve();
+		this.cloning ??= (async () => {
+			const existing = await this.git(["-C", REPO, "rev-parse", "--git-dir"], "/work");
+			if (existing.error) await this.mustGit(["clone", "--bare", "/src", REPO], "/work");
+		})()
+			.then(() => {
+				this.cloned = true;
+			})
+			.finally(() => {
+				this.cloning = undefined;
+			});
+		return this.cloning;
 	}
 
-	async exportBranch(): Promise<void> {
-		throw notYet();
+	/** A worktree in the repo volume, from the host's refs as /src has them now. `base` is a host ref. */
+	async createWorktree(_mainRoot: string, label: string, id: string, base?: string): Promise<Tree> {
+		// The clone's own HEAD is the one it had when cloned, so a container worktree always names its start.
+		if (base === undefined) throw new Error("a worktree in the container needs a base branch or commit");
+		const start = sandboxStartPoint(base);
+		const name = `${slugify(label)}-${id}`;
+		const branch = checkBranch(`pstack/${name}`);
+		const dir = `${TREES}/${name}`;
+		treeName(dir);
+		await this.ensureStarted();
+		await this.ensureCloned();
+		await this.mustGit(["-C", REPO, "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*"], "/work");
+		await this.mustGit(["-C", REPO, "worktree", "add", "-b", branch, dir, start], "/work");
+		return { branch, dir };
+	}
+
+	/** Removes the worktree and its branch from the clone; the branch is deleted even when the worktree was not removed. Never throws. */
+	async removeWorktree(_mainRoot: string, tree: Tree): Promise<string | undefined> {
+		try {
+			treeName(tree.dir);
+			checkBranch(tree.branch);
+		} catch (error) {
+			return `Could not remove worktree ${tree.dir}: ${(error as Error).message}`;
+		}
+		const lines: string[] = [];
+		const removed = await this.git(["-C", REPO, "worktree", "remove", "--force", tree.dir], "/work");
+		if (removed.error) lines.push(`Could not remove worktree ${tree.dir}: ${outputOf(removed)}`);
+		const deleted = await this.git(["-C", REPO, "branch", "-D", tree.branch], "/work");
+		if (deleted.error) lines.push(`Could not delete local branch ${tree.branch}: ${outputOf(deleted)}`);
+		return lines.length > 0 ? lines.join("\n") : undefined;
+	}
+
+	/**
+	 * Bundles the branch in the container into /outbox, then the host fetches a private copy of it into its own repo.
+	 * The host only reads the outbox: it never writes there, and never follows a link in it.
+	 */
+	async exportBranch(mainRoot: string, tree: Tree, since?: string): Promise<void> {
+		const branch = checkBranch(tree.branch);
+		if (since !== undefined) checkBranch(since);
+		treeName(tree.dir);
+		await this.ensureStarted();
+		const file = `${branch.replace(/\//g, "__")}.bundle`;
+		await this.mustGit(["-C", tree.dir, "bundle", "create", `/outbox/${file}`, `refs/heads/${branch}`, ...(since ? [`^${since}`] : [])], tree.dir);
+		const exported = path.join(this.c.outbox, file);
+		const tmp = mkdtempSync(path.join(tmpdir(), "pstack-bundle-"));
+		const copy = path.join(tmp, "branch.bundle");
+		try {
+			let copied = false;
+			try {
+				copied = copyPlainFile(exported, copy);
+			} catch {
+				// Missing, or changed under the checks.
+			}
+			if (!copied) throw new Error(`the exported bundle for ${branch} is not a plain file`);
+			const fetched = await this.hostExec("git", ["fetch", copy, `+refs/heads/${branch}:refs/heads/${branch}`], mainRoot);
+			if (fetched.error) throw new Error(`git fetch of the exported bundle for ${branch} failed: ${outputOf(fetched)}`);
+		} finally {
+			// The host's own private temp folder, which nothing else writes: unlike the outbox, it may be removed whole.
+			rmSync(tmp, { recursive: true, force: true });
+			try {
+				if (lstatSync(exported).isFile()) unlinkSync(exported);
+			} catch {
+				// Gone already; a link or folder planted there is left alone.
+			}
+		}
 	}
 
 	/** Writes `files` to the run's briefs folder and runs Pi by exec, through run-agent.sh so stopRun can stop it. */
@@ -295,12 +448,78 @@ export class ContainerSandbox implements Sandbox {
 		killLocal(pid, exited);
 	}
 
-	async syncEpic(): Promise<void> {
-		throw notYet();
+	/** Makes the epic's folders in the volume, then copies the host's epic folder over it, so the host's copy wins. Links are copied as links. */
+	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
+		const work = `/work/epics/${checkSlug(slug)}`;
+		await this.ensureStarted();
+		await this.mustRun(["mkdir", "-p", `${work}/plans`, `${work}/proof`]);
+		await this.mustRun(["cp", "-RP", `/src/.pi/pstack/epics/${slug}/.`, `${work}/`]);
+	}
+
+	/**
+	 * Copies the agents' epic files (spec, plans, proof, curator) to the host as data. export-files.mjs sends regular files
+	 * only; the host checks each path again and never writes through a link. Returns a line per file not copied.
+	 */
+	async syncEpic(mainRoot: string, slug: string): Promise<string[]> {
+		checkSlug(slug);
+		await this.ensureStarted();
+		const out = await this.mustRun(["node", EXPORT_FILES, `/work/epics/${slug}`, ...EPIC_EXPORTS]);
+		let listing: { files?: unknown; skipped?: unknown };
+		try {
+			listing = JSON.parse(out);
+		} catch {
+			throw new Error("the epic folder's export printed no readable listing");
+		}
+		const files = Array.isArray(listing?.files) ? listing.files : [];
+		const skipped = Array.isArray(listing?.skipped) ? listing.skipped : [];
+		const lines: string[] = [];
+		const notCopied = (rel: unknown, why: unknown) => lines.push(`Not copied from the epic folder: ${String(rel)} (${String(why)}).`);
+		// A wanted path that does not exist yet (no spec in a small epic, say) is not a refusal.
+		for (const entry of skipped) if (entry?.why !== "missing") notCopied(entry?.path, entry?.why);
+		const root = epicDir(mainRoot, slug);
+		for (const entry of files) {
+			const rel = entry?.path;
+			if (typeof rel !== "string" || typeof entry?.base64 !== "string") {
+				notCopied(rel, "not a file entry");
+				continue;
+			}
+			const why = this.epicWriteProblem(mainRoot, root, rel);
+			if (why) {
+				notCopied(rel, why);
+				continue;
+			}
+			const dest = path.resolve(root, ...rel.split("/"));
+			try {
+				mkdirSync(path.dirname(dest), { recursive: true });
+				writeFileSync(dest, Buffer.from(entry.base64, "base64"));
+			} catch (error) {
+				notCopied(rel, `could not write it: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`);
+			}
+		}
+		return lines;
+	}
+
+	/** Why the host must not write `rel` under the epic folder `root`, or undefined. */
+	private epicWriteProblem(mainRoot: string, root: string, rel: string): string | undefined {
+		const why = pathProblem(rel);
+		if (why) return why;
+		if (!EPIC_EXPORTS.includes(rel.split("/")[0])) return "outside spec.md, plans, proof and curator";
+		const dest = path.resolve(root, ...rel.split("/"));
+		const inside = path.relative(root, dest);
+		if (!inside || inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) return "outside the epic folder";
+		// From the checkout down: the container cannot write there (/src is read-only), but the host side is checked anyway.
+		return linkOnTheWay(mainRoot, dest);
+	}
+
+	/** A command in the container, outside any tree, that must succeed: returns its stdout, else throws with its output. */
+	private async mustRun(command: string[]): Promise<string> {
+		const out = await this.run(this.c.enginePath, execArgs(this.c, { dir: "/work", env: {}, interactive: false }, command), EPIC_COPY_TIMEOUT_MS);
+		if (out.code !== 0) throw new Error(`${command.join(" ")} failed in the container (exit ${out.code ?? "none"}): ${`${out.stderr ?? ""}${out.stdout}`.trim().slice(-2000)}`);
+		return out.stdout;
 	}
 
 	toSandboxPath(hostPath: string): string {
-		const found = under(this.c.mainRoot, "/src", hostPath) ?? this.c.readOnly.map((r) => under(r.host, r.sandbox, hostPath)).find((p) => p !== undefined);
+		const found = pathUnder(this.c.mainRoot, "/src", hostPath) ?? this.c.readOnly.map((r) => pathUnder(r.host, r.sandbox, hostPath)).find((p) => p !== undefined);
 		if (found === undefined) throw new Error(`${hostPath} is outside the sandbox`);
 		return found;
 	}

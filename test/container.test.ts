@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { type ContainerConfig, ContainerSandbox, execArgs, repoHash, runArgs, sandboxEnv } from "../extensions/pstack/container.ts";
+import { type ContainerConfig, ContainerSandbox, execArgs, repoHash, runArgs, sandboxEnv, sandboxStartPoint } from "../extensions/pstack/container.ts";
 import { type ExecLike, defaultExec } from "../extensions/pstack/engine.ts";
 import { type SpawnOptions, SubagentManager, sandboxFor } from "../extensions/pstack/runner.ts";
+import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
 import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
+import { epicDir } from "../extensions/pstack/store.ts";
 
 // A container start creates the bind sources under it, so it is a fresh folder, removed at the end.
 const home = mkdtempSync(join(tmpdir(), "home-x-"));
@@ -612,4 +614,236 @@ test("stop tells the sandbox whether the client has exited, so no late SIGKILL r
 	const done = await run.done;
 	assert.equal(done.status, "stopped");
 	assert.equal(stop.exited?.(), true);
+});
+
+// ---- code in and out: the volume clone, worktrees, bundles and the epic folder ----
+
+const NAME = "pstack-0123456789ab-42";
+// The command exec'd in the container, after the engine's own arguments.
+const inContainer = (call: Call): string[] => call.args.slice(call.args.indexOf(NAME) + 1);
+const gitIn = (...args: string[]) => ["git", "-c", "safe.directory=*", ...args];
+
+test("sandboxStartPoint maps origin refs, host branches and shas", () => {
+	assert.equal(sandboxStartPoint("origin/main"), "refs/src/origin/main");
+	assert.equal(sandboxStartPoint("origin/release/2.0"), "refs/src/origin/release/2.0");
+	assert.equal(sandboxStartPoint("dev"), "refs/src/heads/dev");
+	assert.equal(sandboxStartPoint("pstack/s1-add-a-flag-a3"), "refs/src/heads/pstack/s1-add-a-flag-a3");
+	const sha = "0123456789abcdef0123456789abcdef01234567";
+	assert.equal(sandboxStartPoint(sha), sha);
+	for (const bad of ["-x", "--upload-pack=evil", "a..b", "a b", ""]) assert.throws(() => sandboxStartPoint(bad), { message: `${bad} is not a valid branch name` });
+});
+
+test("createWorktree fetches from /src and adds the tree from the mapped start point", async () => {
+	const calls: Call[] = [];
+	// No clone in the volume yet.
+	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("--git-dir") ? { code: 128, stdout: "", stderr: "not a git repository" } : { code: 0, stdout: "" }), calls));
+	const tree = await sandbox.createWorktree(config().mainRoot, "s1 Add a flag", "a3", "origin/main");
+	assert.deepEqual(tree, { branch: "pstack/s1-add-a-flag-a3", dir: "/work/trees/s1-add-a-flag-a3" });
+	const fetch = gitIn("-C", "/work/repo.git", "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*");
+	assert.deepEqual(calls.map(inContainer), [
+		gitIn("-C", "/work/repo.git", "rev-parse", "--git-dir"),
+		gitIn("clone", "--bare", "/src", "/work/repo.git"),
+		fetch,
+		gitIn("-C", "/work/repo.git", "worktree", "add", "-b", "pstack/s1-add-a-flag-a3", "/work/trees/s1-add-a-flag-a3", "refs/src/origin/main"),
+	]);
+
+	// Cloned once: the next tree only fetches, here from a host branch.
+	calls.length = 0;
+	await sandbox.createWorktree(config().mainRoot, "s2 Stacked", "a4", "pstack/s1-add-a-flag-a3");
+	assert.deepEqual(calls.map(inContainer), [fetch, gitIn("-C", "/work/repo.git", "worktree", "add", "-b", "pstack/s2-stacked-a4", "/work/trees/s2-stacked-a4", "refs/src/heads/pstack/s1-add-a-flag-a3")]);
+});
+
+test("a clone the volume kept from an earlier session is reused, and concurrent first trees clone once", async () => {
+	const calls: Call[] = [];
+	const kept = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("--git-dir") ? { code: 0, stdout: "/work/repo.git\n" } : { code: 0, stdout: "" }), calls));
+	await kept.createWorktree(config().mainRoot, "s1 x", "a1", "main");
+	assert.ok(!calls.some((c) => inContainer(c).includes("clone")), "no clone over the kept one");
+
+	calls.length = 0;
+	const fresh = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("--git-dir") ? { code: 128, stdout: "" } : { code: 0, stdout: "" }), calls));
+	await Promise.all([fresh.createWorktree(config().mainRoot, "s1 x", "a1", "main"), fresh.createWorktree(config().mainRoot, "s2 y", "a2", "main")]);
+	assert.equal(calls.filter((c) => inContainer(c).includes("clone")).length, 1);
+});
+
+test("createWorktree fails with git's output, and refuses a start it cannot map", async () => {
+	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("worktree") ? { code: 128, stdout: "", stderr: "fatal: a branch named 'pstack/s1-x-a1' already exists\n" } : { code: 0, stdout: "" }), []));
+	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a1", "main"), /already exists/);
+	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a1"), { message: "a worktree in the container needs a base branch or commit" });
+	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a/../b", "main"), /is not a valid branch name/);
+});
+
+test("removeWorktree removes the tree and its branch in the clone, and reports a failure instead of throwing", async () => {
+	const calls: Call[] = [];
+	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("branch") ? { code: 1, stdout: "", stderr: "error: branch not found\n" } : { code: 0, stdout: "" }), calls));
+	const tree = { branch: "pstack/s1-x-a1", dir: "/work/trees/s1-x-a1" };
+	assert.equal(await sandbox.removeWorktree(config().mainRoot, tree), "Could not delete local branch pstack/s1-x-a1: error: branch not found");
+	assert.deepEqual(calls.map(inContainer), [
+		gitIn("-C", "/work/repo.git", "worktree", "remove", "--force", "/work/trees/s1-x-a1"),
+		gitIn("-C", "/work/repo.git", "branch", "-D", "pstack/s1-x-a1"),
+	]);
+	calls.length = 0;
+	assert.equal(await sandbox.removeWorktree(config().mainRoot, { branch: "pstack/x", dir: "/work/trees/../../etc" }), "Could not remove worktree /work/trees/../../etc: /work/trees/../../etc is not a worktree under /work/trees");
+	assert.equal(await sandbox.removeWorktree(config().mainRoot, { branch: "-D", dir: "/work/trees/a" }), "Could not remove worktree /work/trees/a: -D is not a valid branch name");
+	assert.equal(calls.length, 0);
+	const down = new ContainerSandbox(config(), fakeRun(() => ({ code: 125, stdout: "", stderr: "Cannot connect to the Docker daemon\n" }), []));
+	assert.match((await down.removeWorktree(config().mainRoot, tree)) ?? "", /Could not remove worktree .*Cannot connect/);
+});
+
+// A host repo for the bundle tests: an outbox folder and a fake host git that records each fetch and the bundle's bytes.
+function outboxScratch() {
+	const dir = mkdtempSync(join(tmpdir(), "pstack-outbox-"));
+	const outbox = join(dir, "outbox");
+	mkdirSync(outbox);
+	const fetches: { args: string[]; cwd: string; bytes: string; copyAt: string }[] = [];
+	const hostExec = async (_file: string, args: string[], cwd: string): Promise<ToolOutput> => {
+		fetches.push({ args, cwd, bytes: readFileSync(args[1], "utf8"), copyAt: args[1] });
+		return { stdout: "", stderr: "" };
+	};
+	return { dir, outbox, fetches, hostExec, done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("exportBranch bundles in the container and force-fetches into the host repo from mainRoot", async () => {
+	const o = outboxScratch();
+	try {
+		const c = config({ outbox: o.outbox });
+		const calls: Call[] = [];
+		// The container writes the bundle into the outbox.
+		const run = running((call) => {
+			if (inContainer(call).includes("bundle")) writeFileSync(join(o.outbox, "pstack__s1-x-a1.bundle"), "BUNDLE BYTES");
+			return { code: 0, stdout: "" };
+		}, calls);
+		const sandbox = new ContainerSandbox(c, run, Date.now, home, o.hostExec);
+		await sandbox.exportBranch(c.mainRoot, { branch: "pstack/s1-x-a1", dir: "/work/trees/s1-x-a1" }, "0123456789abcdef0123456789abcdef01234567");
+		assert.deepEqual(calls.map((call) => call.args.slice(0, 3)), [["exec", "-w", "/work/trees/s1-x-a1"]]);
+		assert.deepEqual(inContainer(calls[0]), gitIn("-C", "/work/trees/s1-x-a1", "bundle", "create", "/outbox/pstack__s1-x-a1.bundle", "refs/heads/pstack/s1-x-a1", "^0123456789abcdef0123456789abcdef01234567"));
+		assert.equal(o.fetches.length, 1);
+		const [fetch] = o.fetches;
+		assert.equal(fetch.cwd, c.mainRoot);
+		assert.deepEqual([fetch.args[0], fetch.args[2]], ["fetch", "+refs/heads/pstack/s1-x-a1:refs/heads/pstack/s1-x-a1"]);
+		// The host fetched its own copy, not the outbox file, and both are gone afterwards.
+		assert.equal(fetch.bytes, "BUNDLE BYTES");
+		assert.ok(!fetch.copyAt.startsWith(o.outbox));
+		assert.ok(!existsSync(fetch.copyAt));
+		assert.deepEqual(readdirSync(o.outbox), []);
+
+		// Without a start, the whole branch is bundled.
+		calls.length = 0;
+		await sandbox.exportBranch(c.mainRoot, { branch: "pstack/s1-x-a1", dir: "/work/trees/s1-x-a1" });
+		assert.deepEqual(inContainer(calls[0]).slice(-2), ["/outbox/pstack__s1-x-a1.bundle", "refs/heads/pstack/s1-x-a1"]);
+	} finally {
+		o.done();
+	}
+});
+
+test("a link or hard link planted at the bundle path is refused, never followed, and left alone", async () => {
+	const o = outboxScratch();
+	try {
+		const c = config({ outbox: o.outbox });
+		const target = join(o.dir, "host-folder");
+		mkdirSync(target);
+		writeFileSync(join(target, "secret.txt"), "host data");
+		const bundle = join(o.outbox, "pstack__s1-x-a1.bundle");
+		for (const [plant, link] of [[() => symlinkSync(target, bundle, "junction"), true], [() => linkSync(join(target, "secret.txt"), bundle), false]] as const) {
+			// The container plants the entry instead of writing a bundle.
+			const sandbox = new ContainerSandbox(c, running((call) => (inContainer(call).includes("bundle") && plant(), { code: 0, stdout: "" }), []), Date.now, home, o.hostExec);
+			await assert.rejects(sandbox.exportBranch(c.mainRoot, { branch: "pstack/s1-x-a1", dir: "/work/trees/s1-x-a1" }), { message: "the exported bundle for pstack/s1-x-a1 is not a plain file" });
+			assert.equal(o.fetches.length, 0, "nothing is fetched");
+			assert.equal(readFileSync(join(target, "secret.txt"), "utf8"), "host data");
+			assert.deepEqual(readdirSync(target), ["secret.txt"]);
+			// A link is left where it is; a hard link's outbox name may go, which leaves the other name as it was.
+			if (link) assert.ok(lstatSync(bundle).isSymbolicLink(), "the planted link is not removed through");
+			rmSync(bundle, { force: true });
+		}
+	} finally {
+		o.done();
+	}
+});
+
+test("exportBranch refuses a branch or start that could read as an option or leave the tree", async () => {
+	const calls: Call[] = [];
+	const sandbox = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: "" }), calls));
+	await assert.rejects(sandbox.exportBranch(config().mainRoot, { branch: "--all", dir: "/work/trees/a" }), { message: "--all is not a valid branch name" });
+	await assert.rejects(sandbox.exportBranch(config().mainRoot, { branch: "pstack/a", dir: "/work/trees/a" }, "-x"), { message: "-x is not a valid branch name" });
+	await assert.rejects(sandbox.exportBranch(config().mainRoot, { branch: "pstack/a", dir: "/src" }), { message: "/src is not a worktree under /work/trees" });
+	assert.equal(calls.length, 0);
+});
+
+test("seedEpic makes the epic's folders in the volume and copies the host's over them, links as links", async () => {
+	const calls: Call[] = [];
+	const sandbox = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: "" }), calls));
+	await sandbox.seedEpic(config().mainRoot, "2026-12-14-shop");
+	assert.deepEqual(calls.map(inContainer), [
+		["mkdir", "-p", "/work/epics/2026-12-14-shop/plans", "/work/epics/2026-12-14-shop/proof"],
+		["cp", "-RP", "/src/.pi/pstack/epics/2026-12-14-shop/.", "/work/epics/2026-12-14-shop/"],
+	]);
+	await assert.rejects(sandbox.seedEpic(config().mainRoot, "../x"), { message: "../x is not a valid epic slug" });
+	const failing = new ContainerSandbox(config(), running((call) => (inContainer(call)[0] === "cp" ? { code: 1, stdout: "", stderr: "cp: cannot overwrite directory\n" } : { code: 0, stdout: "" }), []));
+	await assert.rejects(failing.seedEpic(config().mainRoot, "2026-12-14-shop"), /cannot overwrite directory/);
+});
+
+test("syncEpic writes regular files only and refuses an escaping path", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pstack-sync-"));
+	try {
+		const c = config({ mainRoot: join(dir, "repo") });
+		const slug = "2026-12-14-shop";
+		const epic = epicDir(c.mainRoot, slug);
+		mkdirSync(epic, { recursive: true });
+		writeFileSync(join(epic, "state.json"), "{}");
+		// A link on the host's side: the container cannot make one, but the host checks anyway.
+		const outside = join(dir, "outside");
+		mkdirSync(outside);
+		symlinkSync(outside, join(epic, "curator"), "junction");
+		const b64 = (text: string) => Buffer.from(text).toString("base64");
+		const listing = {
+			files: [
+				{ path: "spec.md", base64: b64("# Spec") },
+				{ path: "plans/s1.md", base64: b64("the plan") },
+				{ path: "proof/s1/run.log", base64: b64("ok") },
+				{ path: "../x", base64: b64("escaped") },
+				{ path: "plans/../../x", base64: b64("escaped") },
+				{ path: "/etc/passwd", base64: b64("absolute") },
+				{ path: "C:\\Windows\\x", base64: b64("absolute") },
+				{ path: "state.json", base64: b64('{"approved":true}') },
+				{ path: "curator/code-writer.md", base64: b64("through the link") },
+				{ path: "plans/s2.md" },
+			],
+			skipped: [
+				{ path: "proof/s1/shot.png", why: "symlink" },
+				{ path: "spec.md", why: "missing" },
+			],
+		};
+		const calls: Call[] = [];
+		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: JSON.stringify(listing) }), calls));
+		const lines = await sandbox.syncEpic(c.mainRoot, slug);
+
+		assert.deepEqual(calls.map((call) => call.args.slice(0, 3)), [["exec", "-w", "/work"]]);
+		assert.deepEqual(inContainer(calls[0]), ["node", "/opt/pstack/sandbox/export-files.mjs", `/work/epics/${slug}`, "spec.md", "plans", "proof", "curator"]);
+		assert.equal(readFileSync(join(epic, "spec.md"), "utf8"), "# Spec");
+		assert.equal(readFileSync(join(epic, "plans", "s1.md"), "utf8"), "the plan");
+		assert.equal(readFileSync(join(epic, "proof", "s1", "run.log"), "utf8"), "ok");
+		assert.ok(!existsSync(join(epicDir(c.mainRoot, "x"))) && !existsSync(join(c.mainRoot, ".pi", "pstack", "x")), "../x is not written");
+		assert.equal(readFileSync(join(epic, "state.json"), "utf8"), "{}", "the host's own state is never written");
+		assert.deepEqual(readdirSync(outside), [], "nothing is written through a link");
+		assert.ok(!existsSync(join(epic, "plans", "s2.md")));
+		assert.deepEqual(lines, [
+			"Not copied from the epic folder: proof/s1/shot.png (symlink).",
+			"Not copied from the epic folder: ../x (path with ..).",
+			"Not copied from the epic folder: plans/../../x (path with ..).",
+			"Not copied from the epic folder: /etc/passwd (absolute path).",
+			"Not copied from the epic folder: C:\\Windows\\x (absolute path).",
+			"Not copied from the epic folder: state.json (outside spec.md, plans, proof and curator).",
+			`Not copied from the epic folder: curator/code-writer.md (.pi/pstack/epics/${slug}/curator is a link on the host).`,
+			"Not copied from the epic folder: plans/s2.md (not a file entry).",
+		]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("syncEpic fails with a reason when the export does not run or prints no listing", async () => {
+	const broken = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: '{"files": [' }), []));
+	await assert.rejects(broken.syncEpic(config().mainRoot, "2026-12-14-shop"), { message: "the epic folder's export printed no readable listing" });
+	const failed = new ContainerSandbox(config(), running(() => ({ code: 2, stdout: "", stderr: "usage" }), []));
+	await assert.rejects(failed.syncEpic(config().mainRoot, "2026-12-14-shop"), /failed in the container \(exit 2\): usage/);
+	await assert.rejects(failed.syncEpic(config().mainRoot, "Shop"), { message: "Shop is not a valid epic slug" });
 });

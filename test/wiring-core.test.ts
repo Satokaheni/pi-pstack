@@ -6,6 +6,7 @@ import { after, beforeEach, test } from "node:test";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
 import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
+import { PlainSandbox, type Tree } from "../extensions/pstack/sandbox.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { ALL_MODELS, dirs, FakeManager, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
 
@@ -688,3 +689,108 @@ class HeldStops extends FakeManager {
 		this.held.get(id)?.();
 	}
 }
+
+// ---- the sandbox's epic folder and branches ----
+
+/** The host sandbox, with the epic folder and branch export recorded in `log` (with what had happened by then). */
+class RecordingSandbox extends PlainSandbox {
+	constructor(
+		private readonly log: string[],
+		private readonly manager: FakeManager,
+		private readonly exportError?: string,
+	) {
+		super({
+			runCommand: async () => OK,
+			exec: async (_file, args) => ({ stdout: args[0] === "rev-list" ? "1\n" : "", stderr: "" }),
+			createWorktree: async () => ({ branch: "pstack/s1-a1", dir: dirs.wt }),
+		});
+	}
+
+	override async seedEpic(mainRoot: string, slug: string): Promise<void> {
+		this.log.push(`seed ${slug} in ${mainRoot} after ${this.manager.started.length} starts`);
+	}
+
+	override async syncEpic(mainRoot: string, slug: string): Promise<string[]> {
+		this.log.push(`sync ${slug} in ${mainRoot}`);
+		return ["Not copied from the epic folder: proof/s1/shot.png (symlink)."];
+	}
+
+	override async exportBranch(mainRoot: string, tree: Tree, since?: string): Promise<void> {
+		this.log.push(`export ${tree.branch} from ${tree.dir} since ${since} into ${mainRoot}`);
+		if (this.exportError) throw new Error(this.exportError);
+	}
+}
+
+const START = "0123456789abcdef0123456789abcdef01234567";
+
+test("a push exports the branch first", async () => {
+	const state = saveSmall({ stage: "pr", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, startSha: START });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const { start, nextMessage } = setup(ALL_MODELS, OK, {
+		manager,
+		deps: {
+			sandbox: new RecordingSandbox(log, manager),
+			openPr: async (opts) => (log.push(`push ${opts.branch} from ${opts.cwd}`), "https://github.com/o/r/pull/9"),
+		},
+	});
+	const resumed = nextMessage();
+	await start();
+	assert.match(await resumed, /PR https:\/\/github.com\/o\/r\/pull\/9/);
+	assert.deepEqual(log, [`export pstack/s1 from ${dirs.wt} since ${START} into ${dirs.repo}`, `push pstack/s1 from ${dirs.repo}`]);
+	assert.equal(readState(state.slug).stories.s1.stage, "done");
+});
+
+test("a branch that cannot be exported is not pushed", async () => {
+	const state = saveSmall({ stage: "pr", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, startSha: START });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const { start, nextMessage } = setup(ALL_MODELS, OK, {
+		manager,
+		deps: {
+			sandbox: new RecordingSandbox(log, manager, "the exported bundle for pstack/s1 is not a plain file"),
+			openPr: async (opts) => (log.push(`push ${opts.branch}`), "https://github.com/o/r/pull/9"),
+		},
+	});
+	const resumed = nextMessage();
+	await start();
+	assert.match(await resumed, /could not be opened: the exported bundle for pstack\/s1 is not a plain file/);
+	assert.ok(!log.some((line) => line.startsWith("push")), log.join("\n"));
+	assert.equal(readState(state.slug).stories.s1.stage, "pr");
+});
+
+test("a role run gets the epic folder seeded before it starts and synced after; committed author work is exported", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test", startSha: START });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const { start, tool, nextMessage } = setup(ALL_MODELS, OK, { manager, deps: { sandbox: new RecordingSandbox(log, manager) } });
+	await start();
+	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" }), /Started/);
+	assert.deepEqual(log, [`seed ${state.slug} in ${dirs.repo} after 0 starts`]);
+	const message = nextMessage();
+	manager.finish("a1", {});
+	const text = await message;
+	assert.deepEqual(log.slice(1), [`sync ${state.slug} in ${dirs.repo}`, `export pstack/s1 from ${dirs.wt} since ${START} into ${dirs.repo}`]);
+	assert.match(text, /Not copied from the epic folder: proof\/s1\/shot\.png \(symlink\)\./);
+});
+
+test("a spawn whose epic folder cannot be seeded does not start, and its new worktree goes", async () => {
+	saveSmall({ stage: "impl" });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const sandbox = new RecordingSandbox(log, manager);
+	sandbox.seedEpic = async () => {
+		throw new Error("cp: cannot overwrite directory");
+	};
+	sandbox.removeWorktree = async (_mainRoot, tree) => (log.push(`remove ${tree.dir} ${tree.branch}`), undefined);
+	const seen: string[] = [];
+	const { start, tool } = setup(ALL_MODELS, OK, {
+		manager,
+		deps: { sandbox, exec: execAnswers({ "git rev-parse": { stdout: "main\n", stderr: "" } }, seen) },
+	});
+	await start();
+	const text = await tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" });
+	assert.match(text, /Could not copy the epic folder into the sandbox: cp: cannot overwrite directory/);
+	assert.equal(manager.started.length, 0);
+	assert.deepEqual(log, [`remove ${dirs.wt} pstack/s1-a1`]);
+});
