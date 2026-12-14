@@ -170,7 +170,8 @@ export class ContainerSandbox implements Sandbox {
 		}
 		// A fresh id per call names the process group run-agent.sh records, so a timeout can stop all of it.
 		const runId = `cmd-${randomBytes(8).toString("hex")}`;
-		const env = sandboxEnv(process.env, this.c.keys);
+		// Test and check commands are agent-written and call no model, so they get no API key.
+		const env = sandboxEnv(process.env, {});
 		const out = await this.run(this.c.enginePath, execArgs(this.c, { dir, env, interactive: false }, [RUN_AGENT, runId, "bash", "-c", command]), timeoutMs, { env });
 		// Killing the engine client leaves the command running in the container.
 		if (out.timedOut || out.code === null) await this.run(this.c.enginePath, ["exec", this.c.name, STOP_AGENT, runId], STOP_TIMEOUT_MS);

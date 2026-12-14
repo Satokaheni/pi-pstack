@@ -161,18 +161,21 @@ test("runCommand execs bash -c in the tree through run-agent.sh and kills the gr
 	assert.notEqual(ids[0], ids[1]);
 });
 
-test("runCommand sends the keys through the engine's environment, never its arguments", async () => {
+test("test commands get no API keys, only the PSTACK_ names", async () => {
 	const calls: Call[] = [];
 	const sandbox = new ContainerSandbox(config({ keys: { ANTHROPIC_API_KEY: "sk-ant-secret-value", OPENAI_API_KEY: "sk-openai-secret" } }), running(() => ({ code: 0, stdout: "" }), calls));
 	await sandbox.runCommand("echo hi", "/src", 1000);
 	const [call] = calls;
+	for (const name of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]) {
+		assert.ok(!call.args.includes(name), name);
+		assert.equal(call.env?.[name], undefined, name);
+	}
 	for (const secret of ["sk-ant-secret-value", "sk-openai-secret"]) {
 		assert.ok(!call.args.some((a) => a.includes(secret)), secret);
+		assert.ok(!Object.values(call.env ?? {}).includes(secret), secret);
 	}
-	assert.equal(call.env?.ANTHROPIC_API_KEY, "sk-ant-secret-value");
-	assert.equal(call.env?.OPENAI_API_KEY, "sk-openai-secret");
 	assert.equal(call.env?.PSTACK_IN_SANDBOX, "1");
-	assert.ok(call.args.includes("ANTHROPIC_API_KEY"));
+	assert.ok(call.args.includes("PSTACK_IN_SANDBOX"));
 });
 
 test("git execs git in the tree with safe.directory, and reports a failure", async () => {
