@@ -1,8 +1,9 @@
 #!/bin/sh
 # agent-dir.sh: makes /home/agent/pi-agent, Pi's agent folder at run time (PI_CODING_AGENT_DIR), from the image's
 # read-only /opt/pi-agent. Pi writes into its agent folder: settings.json, auth.json and trust.json with a .lock folder
-# beside each, crashes.json, models-store.json, and the folders bin/ (a downloaded fd), sessions/ and tmp/.
-# So files and those folders are copied, and every other folder (npm/, git/: the installed packages) is linked.
+# beside each, crashes.json, models-store.json, and the folders sessions/ and tmp/. So files and those folders are
+# copied, and every other folder (npm/, git/: the installed packages) is linked. fd and rg come from the image, so Pi
+# downloads nothing into bin/.
 set -eu
 
 src=/opt/pi-agent
@@ -16,7 +17,7 @@ for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
 	rm -rf "${dst:?}/$name"
 	if [ -d "$entry" ]; then
 		case "$name" in
-			bin | sessions | tmp) cp -R "$entry" "$dst/$name" ;;
+			sessions | tmp) cp -R "$entry" "$dst/$name" ;;
 			*) ln -s "$entry" "$dst/$name" ;;
 		esac
 	else

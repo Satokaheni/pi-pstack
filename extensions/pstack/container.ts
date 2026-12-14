@@ -17,7 +17,10 @@ export interface ContainerConfig {
 	name: string;
 	repoHash: string;
 	mainRoot: string;
+	/** Read-write for the container: the host only reads from it, never writes. */
 	outbox: string;
+	/** This container's own host folder of run briefs, mounted read-only at /briefs, so nothing can be planted in it. */
+	briefs: string;
 	/** /roles/user, and the lessons file's folder when outside mainRoot. */
 	readOnly: { host: string; sandbox: string }[];
 	/** ANTHROPIC_API_KEY / OPENAI_API_KEY */
@@ -71,6 +74,7 @@ export function runArgs(c: ContainerConfig): string[] {
 		"--mount", `type=volume,src=pstack-repo-${c.repoHash},dst=/work`,
 		"--mount", bind(c.mainRoot, "/src", true),
 		"--mount", bind(c.outbox, "/outbox", false),
+		"--mount", bind(c.briefs, "/briefs", true),
 		...c.readOnly.flatMap((r) => ["--mount", bind(r.host, r.sandbox, true)]),
 		"-e", "HOME=/home/agent", "-e", "npm_config_cache=/cache/npm", "-e", "PSTACK_IN_SANDBOX=1", "-e", `PI_CODING_AGENT_DIR=${PI_AGENT_DIR}`,
 		c.image, "sleep", "infinity",
@@ -198,20 +202,23 @@ export class ContainerSandbox implements Sandbox {
 		throw notYet();
 	}
 
-	/** Writes `files` to the run's outbox folder and runs Pi by exec, through run-agent.sh so stopRun can stop it. */
+	/** Writes `files` to the run's briefs folder and runs Pi by exec, through run-agent.sh so stopRun can stop it. */
 	async launchPi(runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): Promise<PiLaunch> {
 		await this.ensureStarted();
 		// The id names a folder on the host and a file in the container.
 		if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runId)) throw new Error(`${runId} is not a valid run id`);
-		const paths = Object.fromEntries(Object.keys(files).map((name) => [name, `/outbox/runs/${runId}/${name}`]));
-		const piArgs = args(paths);
-		this.requireKey(piArgs);
-		const dir = /^\/(work|src)(\/|$)/.test(cwd) ? cwd : this.toSandboxPath(cwd);
+		const paths = Object.fromEntries(Object.keys(files).map((name) => [name, `/briefs/${runId}/${name}`]));
+		const { piArgs, key } = this.modelAndKey(args(paths));
+		const dir = this.sandboxDir(cwd);
 
-		const runDir = path.join(this.c.outbox, "runs", runId);
-		mkdirSync(runDir, { recursive: true });
+		mkdirSync(this.c.briefs, { recursive: true });
+		const runDir = path.join(this.c.briefs, runId);
+		// The container cannot write here; still, a leftover folder goes (rmSync does not follow a final link) and nothing
+		// is opened that already exists.
+		rmSync(runDir, { recursive: true, force: true });
+		mkdirSync(runDir);
 		// Readable by the container's uid 1000, which need not be the host user. A brief holds no credential.
-		for (const [name, content] of Object.entries(files)) writeFileSync(path.join(runDir, name), content, { encoding: "utf8", mode: 0o644 });
+		for (const [name, content] of Object.entries(files)) writeFileSync(path.join(runDir, name), content, { encoding: "utf8", mode: 0o644, flag: "wx" });
 		const cleanup = () => {
 			try {
 				rmSync(runDir, { recursive: true, force: true });
@@ -219,7 +226,7 @@ export class ContainerSandbox implements Sandbox {
 				// A run folder left behind is harmless.
 			}
 		};
-		const inner = sandboxEnv(env, this.c.keys);
+		const inner = sandboxEnv(env, key);
 		return {
 			command: this.c.enginePath,
 			args: execArgs(this.c, { dir, env: inner, interactive: true }, [RUN_AGENT, runId, "pi", ...piArgs]),
@@ -230,22 +237,42 @@ export class ContainerSandbox implements Sandbox {
 		};
 	}
 
-	/** Throws unless the run's provider has an API key to pass in: Pi inside has no auth.json and cannot log in. */
-	private requireKey(piArgs: string[]): void {
+	// A host path maps into the sandbox first, so a POSIX checkout under /src or /work still maps; else a sandbox path passes.
+	private sandboxDir(cwd: string): string {
+		try {
+			return this.toSandboxPath(cwd);
+		} catch (error) {
+			if (/^\/(work|src)(\/|$)/.test(cwd)) return cwd;
+			throw error;
+		}
+	}
+
+	/**
+	 * Pi's arguments, with the host's default model when the run names none, and the one API key the run's provider needs.
+	 * Throws without one: Pi inside gets no auth.json from the host, so only an API key can reach it.
+	 */
+	private modelAndKey(piArgs: string[]): { piArgs: string[]; key: Record<string, string> } {
 		const at = piArgs.indexOf("--model");
-		const model = at >= 0 ? piArgs[at + 1] : undefined;
-		const provider = model?.includes("/") ? model.slice(0, model.indexOf("/")) : this.defaultProvider();
+		const settings = this.piSettings();
+		let model = at >= 0 ? piArgs[at + 1] : undefined;
+		if (model === undefined && settings.defaultProvider && settings.defaultModel) {
+			model = `${settings.defaultProvider}/${settings.defaultModel}`;
+			piArgs = ["--model", model, ...piArgs];
+		}
+		const provider = model?.includes("/") ? model.slice(0, model.indexOf("/")) : settings.defaultProvider;
 		if (!provider) throw new Error("the run names no model and ~/.pi/agent/settings.json has no defaultProvider, so pstack can't tell which API key to pass into the container");
 		const name = Object.hasOwn(PROVIDER_KEYS, provider) ? PROVIDER_KEYS[provider] : undefined;
 		if (!name || !this.c.keys[name]) throw new Error(`${provider} has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)`);
+		return { piArgs, key: { [name]: this.c.keys[name] } };
 	}
 
-	private defaultProvider(): string | undefined {
+	private piSettings(): { defaultProvider?: string; defaultModel?: string } {
+		const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
 		try {
 			const settings = JSON.parse(readFileSync(path.join(this.home, ".pi", "agent", "settings.json"), "utf8"));
-			return typeof settings?.defaultProvider === "string" && settings.defaultProvider ? settings.defaultProvider : undefined;
+			return { defaultProvider: text(settings?.defaultProvider), defaultModel: text(settings?.defaultModel) };
 		} catch {
-			return undefined;
+			return {};
 		}
 	}
 

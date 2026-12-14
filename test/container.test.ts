@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -19,6 +19,7 @@ const config = (over: Partial<ContainerConfig> = {}): ContainerConfig => ({
 	repoHash: "0123456789ab",
 	mainRoot: join(home, "code", "repo"),
 	outbox: join(home, ".pi", "agent", "pstack", "outbox", "0123456789ab"),
+	briefs: join(home, ".pi", "agent", "pstack", "briefs", "pstack-0123456789ab-42"),
 	readOnly: [{ host: join(home, ".pi", "agent", "pstack", "agents"), sandbox: "/roles/user" }],
 	keys: { ANTHROPIC_API_KEY: "sk-ant-secret-value" },
 	outside: [],
@@ -64,6 +65,7 @@ test("runArgs carries every required flag and no forbidden one", () => {
 	assert.ok(mounts.includes("type=volume,src=pstack-repo-0123456789ab,dst=/work"));
 	assert.ok(mounts.includes(`type=bind,src=${config().mainRoot},dst=/src,readonly`));
 	assert.ok(mounts.includes(`type=bind,src=${config().outbox},dst=/outbox`));
+	assert.ok(mounts.includes(`type=bind,src=${config().briefs},dst=/briefs,readonly`), "the container cannot write the folder the host writes briefs into");
 	assert.ok(mounts.includes(`type=bind,src=${config().readOnly[0].host},dst=/roles/user,readonly`));
 	assert.deepEqual(valuesOf(args, "-e"), ["HOME=/home/agent", "npm_config_cache=/cache/npm", "PSTACK_IN_SANDBOX=1", "PI_CODING_AGENT_DIR=/home/agent/pi-agent"]);
 	assert.deepEqual(args.slice(-3), ["pstack-agent:abc", "sleep", "infinity"]);
@@ -86,12 +88,14 @@ test("a mount source with a comma or a quote is refused", () => {
 	}
 	const outbox = join(home, "out,box");
 	assert.throws(() => runArgs(config({ outbox })), { message: `${outbox} contains a comma or quote, which a container mount can't carry` });
+	const briefs = join(home, 'brie"fs');
+	assert.throws(() => runArgs(config({ briefs })), { message: `${briefs} contains a comma or quote, which a container mount can't carry` });
 });
 
 test("no mount reaches the home folder except the listed ones", () => {
 	const c = config();
 	const args = runArgs(c);
-	const listed = [c.mainRoot, c.outbox, ...c.readOnly.map((r) => r.host)];
+	const listed = [c.mainRoot, c.outbox, c.briefs, ...c.readOnly.map((r) => r.host)];
 	const binds = valuesOf(args, "--mount").filter((m) => m.startsWith("type=bind,"));
 	assert.deepEqual(binds.map((m) => /src=([^,]*)/.exec(m)?.[1]), listed);
 	assert.ok(!args.some((a) => a.includes(home) && !valuesOf(args, "--mount").includes(a)), "home only appears in a listed mount");
@@ -315,23 +319,23 @@ test("agent-dir.sh makes the agent folder runArgs points Pi at, from the image's
 	assert.match(readFileSync(join(import.meta.dirname, "..", "sandbox", "Containerfile"), "utf8"), /^ENV PI_CODING_AGENT_DIR=\/opt\/pi-agent$/m);
 });
 
-// A temp folder for the outbox and a host home with Pi's settings.json.
-function scratch(settings?: object): { dir: string; home: string; outbox: string; done: () => void } {
+// A temp folder for the briefs and a host home with Pi's settings.json.
+function scratch(settings?: object): { dir: string; home: string; briefs: string; done: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), "pstack-launch-"));
 	const home = join(dir, "home");
 	mkdirSync(join(home, ".pi", "agent"), { recursive: true });
 	if (settings) writeFileSync(join(home, ".pi", "agent", "settings.json"), JSON.stringify(settings));
-	return { dir, home, outbox: join(dir, "outbox"), done: () => rmSync(dir, { recursive: true, force: true }) };
+	return { dir, home, briefs: join(dir, "briefs"), done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 const piArgs = (model?: string) => (paths: Record<string, string>) => [
 	"--mode", "json", "-p", ...(model ? ["--model", model] : []), ...(paths["agent.md"] ? ["--append-system-prompt", paths["agent.md"]] : []), `@${paths["task.md"]}`,
 ];
 
-test("launchPi writes the brief to the outbox and runs pi through run-agent.sh by exec", async () => {
+test("launchPi writes the brief to the read-only briefs mount and runs pi through run-agent.sh by exec", async () => {
 	const s = scratch();
 	try {
-		const c = config({ outbox: s.outbox });
+		const c = config({ briefs: s.briefs, keys: { ANTHROPIC_API_KEY: "sk-ant-secret-value", OPENAI_API_KEY: "sk-openai-secret" } });
 		const calls: Call[] = [];
 		const sandbox = new ContainerSandbox(c, fakeRun((call) => (call.args[1] === "inspect" ? { code: 0, stdout: "true\n" } : { code: 0, stdout: "" }), calls), Date.now, s.home);
 		let given: Record<string, string> = {};
@@ -340,8 +344,8 @@ test("launchPi writes the brief to the outbox and runs pi through run-agent.sh b
 			return piArgs("anthropic/claude-haiku-4-5")(paths);
 		});
 		assert.deepEqual(calls.map((c) => c.args), [inspect], "the container is checked first, and nothing else runs");
-		assert.deepEqual(given, { "task.md": "/outbox/runs/a7/task.md", "agent.md": "/outbox/runs/a7/agent.md" });
-		const runDir = join(s.outbox, "runs", "a7");
+		assert.deepEqual(given, { "task.md": "/briefs/a7/task.md", "agent.md": "/briefs/a7/agent.md" });
+		const runDir = join(s.briefs, "a7");
 		assert.equal(readFileSync(join(runDir, "task.md"), "utf8"), "the task");
 		assert.equal(readFileSync(join(runDir, "agent.md"), "utf8"), "the role");
 
@@ -349,10 +353,11 @@ test("launchPi writes the brief to the outbox and runs pi through run-agent.sh b
 		assert.deepEqual(launch.args, [
 			"exec", "-i", "-w", "/work/trees/story-1", "-e", "PSTACK_DEPTH", "-e", "PSTACK_IN_SANDBOX", "-e", "ANTHROPIC_API_KEY", c.name,
 			"/opt/pstack/sandbox/run-agent.sh", "a7", "pi", "--mode", "json", "-p", "--model", "anthropic/claude-haiku-4-5",
-			"--append-system-prompt", "/outbox/runs/a7/agent.md", "@/outbox/runs/a7/task.md",
+			"--append-system-prompt", "/briefs/a7/agent.md", "@/briefs/a7/task.md",
 		]);
 		assert.equal(launch.cwd, c.mainRoot);
 		// The engine client copies each -e name's value from its own environment: the key is there, never in the arguments.
+		// Only the run's own provider's key goes in: OPENAI_API_KEY is not among the -e names above.
 		assert.equal(launch.env.ANTHROPIC_API_KEY, "sk-ant-secret-value");
 		assert.ok(!launch.args.some((a) => a.includes("sk-ant-secret-value")));
 		assert.equal(launch.env.PSTACK_DEPTH, "2");
@@ -372,7 +377,7 @@ test("launchPi writes the brief to the outbox and runs pi through run-agent.sh b
 test("launchPi maps a host cwd into the sandbox and fails for one outside it", async () => {
 	const s = scratch();
 	try {
-		const c = config({ outbox: s.outbox });
+		const c = config({ briefs: s.briefs });
 		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
 		const dirOf = async (cwd: string) => {
 			const launch = await sandbox.launchPi("a1", { "task.md": "t" }, cwd, {}, piArgs("anthropic/x"));
@@ -383,6 +388,50 @@ test("launchPi maps a host cwd into the sandbox and fails for one outside it", a
 		assert.equal(await dirOf(join(c.mainRoot, "pkg")), "/src/pkg");
 		const outside = join(home, "elsewhere");
 		await assert.rejects(dirOf(outside), { message: `${outside} is outside the sandbox` });
+
+		// A POSIX checkout that itself sits under /src maps as a host path first.
+		const nested = new ContainerSandbox(config({ briefs: s.briefs, mainRoot: "/src/app" }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		const nestedDir = async (cwd: string) => {
+			const launch = await nested.launchPi("a2", { "task.md": "t" }, cwd, {}, piArgs("anthropic/x"));
+			return launch.args[launch.args.indexOf("-w") + 1];
+		};
+		assert.equal(await nestedDir("/src/app/x"), "/src/x");
+		assert.equal(await nestedDir("/work/trees/a"), "/work/trees/a");
+	} finally {
+		s.done();
+	}
+});
+
+test("launchPi runs the host's default model when the run names none", async () => {
+	const s = scratch({ defaultProvider: "anthropic", defaultModel: "claude-sonnet-4-5" });
+	try {
+		const sandbox = new ContainerSandbox(config({ briefs: s.briefs }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		const unnamed = await sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs());
+		assert.deepEqual(unnamed.args.slice(unnamed.args.indexOf("pi")), ["pi", "--model", "anthropic/claude-sonnet-4-5", "--mode", "json", "-p", "@/briefs/a1/task.md"]);
+		// A bare model id is the run's own choice: it stays, and the key is the default provider's.
+		const bare = await sandbox.launchPi("a2", { "task.md": "t" }, "/work", {}, piArgs("claude-haiku-4-5"));
+		assert.deepEqual(bare.args.slice(bare.args.indexOf("pi")), ["pi", "--mode", "json", "-p", "--model", "claude-haiku-4-5", "@/briefs/a2/task.md"]);
+		assert.ok(bare.args.includes("ANTHROPIC_API_KEY"));
+	} finally {
+		s.done();
+	}
+});
+
+test("a leftover or linked run folder in the briefs folder is replaced, never followed", async () => {
+	const s = scratch();
+	try {
+		const target = join(s.dir, "host-folder");
+		mkdirSync(target);
+		writeFileSync(join(target, "task.md"), "a host file");
+		mkdirSync(s.briefs);
+		symlinkSync(target, join(s.briefs, "a1"), "junction");
+		const sandbox = new ContainerSandbox(config({ briefs: s.briefs }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		const launch = await sandbox.launchPi("a1", { "task.md": "the task" }, "/work", {}, piArgs("anthropic/x"));
+		assert.equal(readFileSync(join(target, "task.md"), "utf8"), "a host file");
+		assert.ok(!lstatSync(join(s.briefs, "a1")).isSymbolicLink());
+		assert.equal(readFileSync(join(s.briefs, "a1", "task.md"), "utf8"), "the task");
+		launch.cleanup();
+		assert.equal(readFileSync(join(target, "task.md"), "utf8"), "a host file");
 	} finally {
 		s.done();
 	}
@@ -391,7 +440,7 @@ test("launchPi maps a host cwd into the sandbox and fails for one outside it", a
 test("launchPi refuses a provider without an api_key, naming it", async () => {
 	const s = scratch({ defaultProvider: "openai" });
 	try {
-		const c = config({ outbox: s.outbox, keys: {} });
+		const c = config({ briefs: s.briefs, keys: {} });
 		const calls: Call[] = [];
 		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
 		const refused = (provider: string) => ({ message: `${provider} has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)` });
@@ -401,10 +450,10 @@ test("launchPi refuses a provider without an api_key, naming it", async () => {
 		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs()), refused("openai"));
 		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("claude-haiku-4-5")), refused("openai"));
 		// A provider pstack has no key name for.
-		const keyed = new ContainerSandbox(config({ outbox: s.outbox }), running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
+		const keyed = new ContainerSandbox(config({ briefs: s.briefs }), running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
 		await assert.rejects(keyed.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("google/gemini-2.5-pro")), refused("google"));
 		assert.equal(calls.length, 0, "nothing runs in the container");
-		assert.ok(!existsSync(join(s.outbox, "runs", "a1")), "nothing is written to the outbox");
+		assert.ok(!existsSync(join(s.briefs, "a1")), "nothing is written to the briefs folder");
 	} finally {
 		s.done();
 	}
@@ -413,7 +462,7 @@ test("launchPi refuses a provider without an api_key, naming it", async () => {
 test("launchPi refuses a run with no model when Pi has no defaultProvider", async () => {
 	const s = scratch({});
 	try {
-		const sandbox = new ContainerSandbox(config({ outbox: s.outbox }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		const sandbox = new ContainerSandbox(config({ briefs: s.briefs }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
 		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs()), {
 			message: "the run names no model and ~/.pi/agent/settings.json has no defaultProvider, so pstack can't tell which API key to pass into the container",
 		});
@@ -422,10 +471,10 @@ test("launchPi refuses a run with no model when Pi has no defaultProvider", asyn
 	}
 });
 
-test("launchPi refuses a run id that could leave the outbox", async () => {
+test("launchPi refuses a run id that could leave the briefs folder", async () => {
 	const s = scratch();
 	try {
-		const sandbox = new ContainerSandbox(config({ outbox: s.outbox }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
+		const sandbox = new ContainerSandbox(config({ briefs: s.briefs }), running(() => ({ code: 0, stdout: "" }), []), Date.now, s.home);
 		await assert.rejects(sandbox.launchPi("../a1", { "task.md": "t" }, "/work", {}, piArgs("anthropic/x")), { message: "../a1 is not a valid run id" });
 	} finally {
 		s.done();
@@ -438,7 +487,7 @@ const gonePid = (): number => spawnSync(process.execPath, ["-e", ""]).pid as num
 test("stopRun on a vanished container or client does not throw", async () => {
 	const calls: Call[] = [];
 	const vanished = new ContainerSandbox(config(), fakeRun(() => ({ code: 1, stdout: "", stderr: "Error: No such container: pstack-0123456789ab-42\n" }), calls));
-	await vanished.stopRun("a7", gonePid());
+	await vanished.stopRun("a7", gonePid(), () => true);
 	await vanished.stopRun("a7", undefined, () => true);
 	assert.deepEqual(calls[0].args, ["exec", "pstack-0123456789ab-42", "/opt/pstack/sandbox/stop-agent.sh", "a7"]);
 	assert.equal(calls[0].timeoutMs, 20_000);
@@ -447,7 +496,7 @@ test("stopRun on a vanished container or client does not throw", async () => {
 	const throwing = new ContainerSandbox(config(), async () => {
 		throw new Error("spawn docker ENOENT");
 	});
-	await throwing.stopRun("a7", gonePid());
+	await throwing.stopRun("a7", gonePid(), () => true);
 });
 
 test("inside the sandbox, subagents launch natively", () => {

@@ -115,6 +115,8 @@ test("the Containerfile pins Pi's version and installs each npm package", () => 
 	assert.match(text, /^FROM \$\{BASE\}$/m);
 	assert.match(text, /npm install -g @earendil-works\/pi-coding-agent@1\.2\.3\b/);
 	assert.match(text, /apt-get install .*\bgit\b.*\bbash\b.*\bripgrep\b.*\bca-certificates\b/);
+	// Pi finds fdfind on PATH; an fd it downloaded into /home/agent could not run from that noexec tmpfs.
+	assert.match(text, /apt-get install .*\bfd-find\b/);
 	assert.match(text, /useradd .*-u 1000\b.* agent\b/);
 	assert.match(text, /Alpine/);
 	const installs = text.split("\n").filter((line) => line.startsWith('RUN ["pi", "install"'));

@@ -340,7 +340,12 @@ export class SubagentManager {
 			this.processes.delete(id);
 			run.endedAt = Date.now();
 			run.status = this.stopped.has(id) ? "stopped" : status;
-			this.changed();
+			// Called from the launch below, where a listener's throw would be an unhandled rejection.
+			try {
+				this.changed();
+			} catch (error) {
+				console.error("pstack: a run listener failed:", error);
+			}
 			resolveDone(run);
 		};
 

@@ -19,7 +19,7 @@ RUN set -e; \
 	rm -rf /usr/local/pstack-node
 
 RUN apt-get update \
-	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git bash ripgrep ca-certificates \
+	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git bash ripgrep fd-find ca-certificates \
 	&& rm -rf /var/lib/apt/lists/*
 
 # Agents run as uid 1000. node images already have a uid-1000 user (node), so it makes way for agent.
