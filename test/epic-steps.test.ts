@@ -4,6 +4,7 @@ import {
 	approve,
 	checkSpawn,
 	recordExit,
+	recordIssues,
 	recordReview,
 	recordCheck,
 	recordPr,
@@ -260,4 +261,40 @@ test("send-back to a risky-only review: a story that isn't risky runs its tests 
 	const risky = exit(setRisky(smallAt("code", steps, config), "s1", true), "code", "s1", { testWrong: "the fixture is stale" }, config);
 	assert.equal(risky.state.stories.s1.stage, "tests");
 	assert.equal(risky.state.stories.s1.testWrongUsed, true);
+});
+
+// ---- the issues step: the issue writer drafts, the extension creates ----
+
+const TICKETS = { project: [...SMALL.project, { id: "tickets", kind: "issues" as const, agent: "issue-writer", sizes: ["small" as const, "epic" as const] }], story: SMALL.story };
+const tickets = withSteps(DEFAULT_WORKFLOW, TICKETS);
+const drafts = { epic: { title: "Add a flag", body: "Adds the flag." }, stories: { s1: { title: "The flag", body: "- [ ] the flag works" } } };
+
+/** An approved small epic whose issues step, named tickets, is next. */
+function atTickets(): EpicState {
+	const state = approve(startEpic("Add a flag", "small", NOW, TICKETS), tickets);
+	assert.equal(state.phase, "tickets");
+	return state;
+}
+
+test("an issues result asks the extension to create the issues", () => {
+	const out = exit(atTickets(), "tickets", undefined, drafts, tickets);
+	assert.deepEqual(out.effects, [{ type: "create-issues", epic: drafts.epic, stories: drafts.stories }]);
+	assert.equal(out.state.epicIssue, undefined);
+	assert.equal(out.state.stories.s1.issue, undefined);
+	assert.equal(out.state.phase, "tickets");
+});
+
+test("an issues result missing a story asks for nothing and stays put", () => {
+	const out = exit(atTickets(), "tickets", undefined, { epic: drafts.epic, stories: {} }, tickets);
+	assert.ok(!out.effects.some((e) => e.type === "create-issues"), JSON.stringify(out.effects));
+	assert.ok(notices(out.effects).some((t) => t.includes("s1")), JSON.stringify(out.effects));
+	assert.equal(out.state.phase, "tickets");
+});
+
+test("recordIssues stores the numbers and moves past the issues step", () => {
+	const out = recordIssues(atTickets(), tickets, 10, { s1: 11 });
+	assert.equal(out.state.epicIssue, 10);
+	assert.equal(out.state.stories.s1.issue, 11);
+	assert.equal(out.state.phase, "running");
+	assert.throws(() => recordIssues(out.state, tickets, 10, { s1: 11 }), /tickets/, "the epic is past its issues step");
 });

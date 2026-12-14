@@ -499,24 +499,28 @@ test("a role in no step of the epic is refused", async () => {
 	assert.equal(manager.started.length, 0);
 });
 
-test("issues kind gets credentials and no other step does", async () => {
+test("an issues step named tickets: the extension creates its issues, then the stories run", async () => {
 	const steps: Steps = { ...DEFAULT_STEPS, project: DEFAULT_STEPS.project.map((s) => (s.kind === "issues" ? { ...s, id: "tickets" } : s)) };
 	writeWorkflow({ project: steps.project });
 	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12), steps), phase: "tickets", approved: true };
 	state.stories = { s1: story({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main" }) };
 	state.order = ["s1"];
 	saveEpic(dirs.repo, state);
-	const { start, tool, manager, nextMessage } = setup();
+	// gh issue create prints the issue's URL (#1 for the epic, #2 for s1); the issue read prints its id.
+	const created = (args: string[]) => `https://github.com/o/r/issues/${args[3] === "Shop" ? 1 : 2}\n`;
+	const exec = async (_file: string, args: string[]) => ({ stdout: args[1] === "create" ? created(args) : args[0] === "api" ? "7\n" : "", stderr: "" });
+	const { start, tool, manager, nextMessage } = setup(ALL_MODELS, undefined, { deps: { exec } });
 	await start();
 	assert.match(await tool("task", { role: "issue-writer", description: "issues", prompt: "p" }), /Started/);
-	assert.equal(manager.started[0].credentials, true);
 	assert.deepEqual(manager.started[0].env, { PSTACK_ROLE: "issue-writer", PSTACK_STAGE: "tickets", PSTACK_RESULT: "issues", PSTACK_STORY: "" });
 	const message = nextMessage();
-	manager.finish("a1", { epic: 1, stories: { s1: 2 } });
+	manager.finish("a1", { epic: { title: "Shop", body: "b" }, stories: { s1: { title: "Story s1", body: "b" } } });
 	await message;
-	assert.equal(readState(state.slug).phase, "running");
+	const saved = readState(state.slug);
+	assert.equal(saved.phase, "running");
+	assert.equal(saved.epicIssue, 1);
+	assert.equal(saved.stories.s1.issue, 2);
 	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
-	assert.equal(manager.started[1].credentials, undefined);
 	assert.equal(manager.started[1].env?.PSTACK_RESULT, "code");
 });
 

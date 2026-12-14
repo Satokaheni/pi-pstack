@@ -33,7 +33,7 @@ import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
-import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
@@ -51,8 +51,6 @@ const MODEL_RULES = [
 const MAX_DEPTH = 3;
 const REPORT_CAP = 48 * 1024;
 const REMOTE_REASON = "pstack never merges PRs or deletes remote branches; the user does that.";
-const ISSUE_REASON =
-	"The issue writer's bash runs only gh repo view, gh label list, gh issue create|view|list, and gh api reads of an issue or its sub_issues link, one command at a time with no pipes or substitutions.";
 const ROLE_HELPER_REASON =
 	"A role subagent's task starts only a read-only helper, in this worktree, on the role's own model: it takes no model, role or worktree. Do the writing yourself.";
 const HELPER_REASON =
@@ -196,9 +194,6 @@ export interface PstackDeps extends OrchestratorDeps {
 	manager: SubagentManager;
 }
 
-/** The tools of an issues step, the one step kind that runs with the user's credentials. */
-const ISSUE_WRITER_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", "bash", "submit_result"]);
-
 export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> = {}) {
 	const depth = Number(process.env.PSTACK_DEPTH ?? 0);
 	const subagentId = process.env.PSTACK_SUBAGENT_ID;
@@ -317,11 +312,6 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	pi.on("tool_call", async (event, ctx) => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
 		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
-		// The issue writer holds the user's credentials, and any tool can spawn a process with them: it gets its read tools,
-		// its checked bash and submit_result, nothing else.
-		if (resultKind === "issues" && !ISSUE_WRITER_TOOLS.has(event.toolName)) {
-			return { block: true, reason: `The issue writer may use only ${[...ISSUE_WRITER_TOOLS].join(", ")}. Refused the tool ${event.toolName}.` };
-		}
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
 			// Agents never push: the extension pushes story branches. Only the user's own session (orchestrator mode off) may.
@@ -330,9 +320,6 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const push = userSession && /\bpush\b/.test(command) ? pushContextFor(cwd) : undefined;
 			const forbidden = isForbiddenRemote(command, push);
 			if (forbidden) return { block: true, reason: `${REMOTE_REASON} Refused: ${forbidden}.` };
-			// The issue writer is the one role with the user's GitHub credentials.
-			const problem = resultKind === "issues" ? (event.toolName === "bash" ? issueWriterProblem(command) : "PowerShell") : undefined;
-			if (problem) return { block: true, reason: `${ISSUE_REASON} Refused: ${problem}.` };
 			// The shared empty gh config folder must still be empty: an earlier command could have written a hosts.yml into it.
 			emptyGhConfigDir(deps.home);
 		}

@@ -1,6 +1,5 @@
 // Agents run without GitHub credentials: the structural half of "pstack never merges a PR or deletes a remote branch".
-// The extension pushes and opens PRs itself (mechanics.ts, effects.ts) with the env saved here; the issue writer is the one
-// credentialed role, and its bash runs only its gh commands (orchestrator-mode.ts issueWriterProblem).
+// The extension pushes, opens PRs and creates issues itself (mechanics.ts, effects.ts) with the env saved here.
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";

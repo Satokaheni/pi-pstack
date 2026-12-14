@@ -149,7 +149,7 @@ const SAFETY_RULES =
 	"For small and epic work, a story runs a plan step and then a proof step before its PR. " +
 	"Cleanup runs only after the proof. " +
 	"No harness gets built unless the accepted plan makes the case for it. " +
-	"Only issues steps get the user's GitHub credentials. " +
+	"No step's agent gets the user's GitHub credentials: the issue writer drafts the issues, and the extension creates them. " +
 	"Every decision you put to the user goes through a rubber duck first. " +
 	"The workflow file is never an agent's to change: the extension refuses a curator edit to it.";
 

@@ -4,6 +4,7 @@ import {
 	approve,
 	checkSpawn,
 	recordExit,
+	recordIssues,
 	recordReview,
 	recordSpawn,
 	startEpic,
@@ -189,23 +190,14 @@ test("cycle keeps phase split", () => {
 	assert.deepEqual(checkSpawn(out.state, cfg, "split", undefined, false), { ok: true });
 });
 
-test("approval goes to issues, issues fill numbers, then running", () => {
+test("approval goes to issues, then running once the issues exist", () => {
 	const state = atApproval();
 	const approved = approve(state, cfg);
 	assert.equal(approved.approved, true);
 	assert.equal(approved.phase, "issues");
 	assert.equal(approve({ ...state, steps: noIssues.steps }, noIssues).phase, "running");
 	assert.throws(() => approve(approved, cfg), /approval/);
-
-	const out = run(approved, "issues", { epic: 10, stories: { a: 11, b: 12 } });
-	assert.equal(out.state.phase, "running");
-	assert.equal(out.state.epicIssue, 10);
-	assert.equal(out.state.stories.a.issue, 11);
-	assert.equal(out.state.stories.b.issue, 12);
-
-	const partial = run(approved, "issues", { epic: 10, stories: { a: 11 } });
-	assert.equal(partial.state.phase, "issues");
-	assert.ok(notices(partial.effects).some((t) => t.includes("b")));
+	assert.equal(recordIssues(approved, cfg, 10, { a: 11, b: 12 }).state.phase, "running");
 });
 
 test("curate emits curator edits and finishes", () => {

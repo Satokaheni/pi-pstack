@@ -7,6 +7,7 @@ import {
 	type CodeResult,
 	type CuratorResult,
 	type Finding,
+	type IssueDraft,
 	type IssuesResult,
 	type PlanResult,
 	type ProofResult,
@@ -102,7 +103,8 @@ export type Effect =
 	| { type: "open-pr"; story: string; draft: boolean }
 	| { type: "lessons"; entries: LessonEntry[] }
 	| { type: "notify"; text: string }
-	| { type: "curator-edits"; edits: CuratorResult["edits"] };
+	| { type: "curator-edits"; edits: CuratorResult["edits"] }
+	| { type: "create-issues"; epic: IssueDraft; stories: Record<string, IssueDraft> };
 
 export type SpawnCheck = { ok: true } | { ok: false; reason: string };
 
@@ -783,15 +785,29 @@ function applySplit(draft: EpicState, step: WorkflowStep, result: StoriesResult)
 	return [notify(`Split into ${draft.order.length} stories (${summary}). Report them to the user and wait for approval unless auto mode is on.`)];
 }
 
+/** The issue writer's drafts: the extension creates the issues, in story order, and records them with recordIssues. */
 function applyIssues(draft: EpicState, step: WorkflowStep, result: IssuesResult): Effect[] {
 	const missing = draft.order.filter((id) => !Object.hasOwn(result.stories, id));
 	if (missing.length > 0) {
 		return [notify(`The issue writer gave no issue for stories ${missing.join(", ")}. The epic stays at ${step.id}; spawn ${step.id} again.`)];
 	}
-	draft.epicIssue = result.epic;
-	for (const id of draft.order) draft.stories[id].issue = result.stories[id];
-	draft.phase = phaseAfter(draft, projectIndex(draft, step.id));
-	return [];
+	const stories = Object.fromEntries(draft.order.map((id) => [id, result.stories[id]]));
+	return [{ type: "create-issues", epic: result.epic, stories }];
+}
+
+/** The extension created the issues: stores their numbers and moves past the issues step. */
+export function recordIssues(state: EpicState, config: WorkflowConfig, epic: number, stories: Record<string, number>): Step {
+	const index = state.steps.project.findIndex((step) => step.kind === "issues");
+	const step = state.steps.project[index];
+	if (!step || state.phase !== phaseOf(step)) throw new Error(`The epic is at ${state.phase}, not its issues step${step ? ` ${step.id}` : ""}: no issues are due.`);
+	const draft = structuredClone(state);
+	draft.epicIssue = epic;
+	for (const [id, issue] of Object.entries(stories)) {
+		const s = storyOf(draft, id);
+		if (s) s.issue = issue;
+	}
+	draft.phase = phaseAfter(draft, index);
+	return { state: draft, effects: [] };
 }
 
 /** The user's OK on the plan. Allowed only while the epic awaits approval. */

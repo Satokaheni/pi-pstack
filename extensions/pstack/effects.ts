@@ -1,14 +1,15 @@
-// The effects the epic state machine asks for: test runs, PRs, lessons, curator edits, and a dropped story's cleanup.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+// The effects the epic state machine asks for: test runs, PRs, issues, lessons, curator edits, and a dropped story's cleanup.
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lineDiff, proofSummary, resolveTestCommand, reviewSummary } from "./briefs.ts";
-import { recordCheck, recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
+import { recordCheck, recordIssues, recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
 import { appendLessons } from "./lessons.ts";
 import { prBody, type CommandResult, type OpenPrOptions, type ToolOutput } from "./mechanics.ts";
 import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
-import type { CuratorResult } from "./results.ts";
+import type { CuratorResult, IssueDraft } from "./results.ts";
 import { parseRole, type Role } from "./roles.ts";
 import { findStep } from "./steps.ts";
 import { epicDir, lessonsFile } from "./store.ts";
@@ -106,6 +107,9 @@ export class Effects {
 				case "curator-edits":
 					lines.push(...(await this.curatorEdits(effect.edits)));
 					break;
+				case "create-issues":
+					lines.push(...(await this.createIssues(effect.epic, effect.stories)));
+					break;
 			}
 		}
 		return lines;
@@ -177,6 +181,61 @@ export class Effects {
 			const output = left ? `the check left files behind (${left}); a check must not write tracked or untracked files` : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : run.output;
 			step = record(passed && !left, output);
 		}
+		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+	}
+
+	/**
+	 * Creates the epic issue and one issue per story from the issue writer's drafts, links each story as a sub-issue of the
+	 * epic, then records the numbers. Agents hold no credentials, so this is the one place issues are made.
+	 */
+	private async createIssues(epic: IssueDraft, stories: Record<string, IssueDraft>): Promise<string[]> {
+		const root = this.host.mainRoot();
+		const dir = mkdtempSync(join(tmpdir(), "pstack-issues-"));
+		const urls: string[] = [];
+		const create = async (draft: IssueDraft, file: string): Promise<number> => {
+			writeFileSync(join(dir, file), draft.body);
+			const url = (await this.tool("gh", ["issue", "create", "--title", draft.title, "--body-file", join(dir, file)], root)).trim().split(/\r?\n/).at(-1) ?? "";
+			const number = /\/issues\/(\d+)$/.exec(url)?.[1];
+			if (!number) throw new Error(`gh issue create --title ${draft.title} printed no issue URL: ${url || "(nothing)"}`);
+			urls.push(url);
+			return Number(number);
+		};
+		let numbers: { epic: number; stories: Record<string, number> };
+		try {
+			const epicNumber = await create(epic, "epic.md");
+			const made: Record<string, number> = {};
+			const storyNumbers: number[] = [];
+			// Story order puts dependencies first, so their numbers are known; the drafts' key order would put an id like "2" first.
+			const state = this.host.epic() as EpicState;
+			for (const id of state.order.filter((id) => Object.hasOwn(stories, id))) {
+				const deps = (storyOf(state, id)?.spec.dependsOn ?? []).filter((dep) => made[dep] !== undefined);
+				const links = [...deps.map((dep) => `Depends on #${made[dep]}`), `Part of #${epicNumber}`].join("\n");
+				made[id] = await create({ ...stories[id], body: `${stories[id].body.trimEnd()}\n\n${links}\n` }, `${id}.md`);
+				storyNumbers.push(made[id]);
+			}
+			// The sub-issue API takes the issue's id, which is not its number.
+			const ids: string[] = [];
+			for (const number of storyNumbers) {
+				const id = (await this.tool("gh", ["api", `repos/{owner}/{repo}/issues/${number}`, "--jq", ".id"], root)).trim();
+				if (!/^\d+$/.test(id)) throw new Error(`gh api repos/{owner}/{repo}/issues/${number} --jq .id printed no issue id: ${id || "(nothing)"}`);
+				ids.push(id);
+			}
+			for (const id of ids) await this.tool("gh", ["api", "--method", "POST", `repos/{owner}/{repo}/issues/${epicNumber}/sub_issues`, "-F", `sub_issue_id=${id}`], root);
+			numbers = { epic: epicNumber, stories: made };
+		} catch (error) {
+			const at = (this.host.epic() as EpicState).phase;
+			const already = urls.length > 0 ? ` Already created: ${urls.join(", ")}. Ask the user to close them before ${at} runs again, or they are made twice.` : " No issue was created.";
+			return [`The issues could not be created: ${errorText(error)} The epic stays at ${at}.${already}`];
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+		let step: Step;
+		try {
+			step = recordIssues(this.host.epic() as EpicState, this.host.config(), numbers.epic, numbers.stories);
+		} catch (error) {
+			return [`Created ${urls.join(", ")}, but did not record them: ${errorText(error)}`];
+		}
+		const lead = `Created the epic issue ${urls[0]} and ${urls.length - 1} story issue(s), linked as its sub-issues.`;
 		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
 	}
 

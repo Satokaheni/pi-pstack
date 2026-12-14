@@ -64,9 +64,13 @@ export const StorySpecSchema = Type.Object({
 export const StoriesResultSchema = Type.Object({ stories: Type.Array(StorySpecSchema) });
 export type StoriesResult = Static<typeof StoriesResultSchema>;
 
+export const IssueDraftSchema = Type.Object({ title: Type.String({ minLength: 1 }), body: Type.String() });
+export type IssueDraft = Static<typeof IssueDraftSchema>;
+
+/** The issue writer's drafts: the extension creates the issues from them, with the user's credentials. */
 export const IssuesResultSchema = Type.Object({
-	epic: Type.Integer(),
-	stories: Type.Record(Type.String(), Type.Integer()),
+	epic: IssueDraftSchema,
+	stories: Type.Record(Type.String(), IssueDraftSchema),
 });
 export type IssuesResult = Static<typeof IssuesResultSchema>;
 

@@ -482,9 +482,6 @@ export class Orchestrator {
 			worktree: worktree && { branch: worktree.branch, dir: worktree.dir },
 			depth: 0,
 			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: stage, PSTACK_RESULT: resultKindOf(step) ?? "", PSTACK_STORY: story ?? "" },
-			// An issues step creates the issues, so it is the one step with the user's GitHub credentials, whatever role it names;
-			// its bash is allowlisted.
-			credentials: step.kind === "issues" ? true : undefined,
 			role: role.name,
 			story,
 			stage,

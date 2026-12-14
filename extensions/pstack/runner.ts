@@ -62,8 +62,6 @@ export interface SpawnOptions {
 	depth: number;
 	/** Extra environment for the subagent process. */
 	env?: Record<string, string>;
-	/** Keep the user's GitHub credentials. Only the issue writer gets them; every other subagent runs without. */
-	credentials?: boolean;
 	role?: string;
 	story?: string;
 	stage?: string;
@@ -110,7 +108,7 @@ export function createWorktree(cwd: string, label: string, id: string, base?: st
 }
 
 /**
- * A subagent's environment. It has no GitHub credentials unless `credentials` is set. A role run's helpers run on the
+ * A subagent's environment. It has no GitHub credentials. A role run's helpers run on the
  * role's own model: PSTACK_FORCE_MODEL passes down to every task it and its helpers start.
  */
 export function childEnv(id: string, options: SpawnOptions, base: NodeJS.ProcessEnv, ghConfigDir: string): NodeJS.ProcessEnv {
@@ -129,7 +127,7 @@ export function childEnv(id: string, options: SpawnOptions, base: NodeJS.Process
 		PSTACK_DEPTH: String(options.depth + 1),
 	};
 	for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
-	return options.credentials ? env : withoutCredentials(env, ghConfigDir);
+	return withoutCredentials(env, ghConfigDir);
 }
 
 function piInvocation(args: string[]): { command: string; args: string[] } {

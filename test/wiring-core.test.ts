@@ -260,60 +260,84 @@ test("a non-shell tool that merges or deletes a branch is refused in every sessi
 	assert.equal(((await sub.emit("tool_call", toolCall("delete_branch", { branch: "pstack/s1" }), sub.ctx)) as { block: boolean }).block, true);
 });
 
-test("the issue writer's bash runs only its gh commands; its read tools stay", async () => {
-	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "issues", PSTACK_RESULT: "issues", PSTACK_ROLE: "issue-writer" });
-	const { start, emit, ctx } = setup();
-	await start();
-	for (const cmd of ["git status", "gh pr list", "gh issue list | head", "gh auth token", "gh issue list | sh"]) {
-		const blocked = (await emit("tool_call", toolCall("bash", { command: cmd }), ctx)) as { block: boolean; reason: string };
-		assert.equal(blocked?.block, true, cmd);
-		// The remote guard refuses some of them first.
-		assert.match(blocked.reason, /issue writer|never merges/, cmd);
-	}
-	assert.equal(((await emit("tool_call", toolCall("powershell", { command: "Get-ChildItem" }), ctx)) as { block: boolean }).block, true);
-	assert.equal(await emit("tool_call", toolCall("bash", { command: 'gh issue list --search "Shop"' }), ctx), undefined);
-	assert.equal(await emit("tool_call", toolCall("bash", { command: "gh api repos/{owner}/{repo}/issues/4 --jq .id" }), ctx), undefined);
-	for (const name of ["read", "grep", "find", "ls"]) assert.equal(await emit("tool_call", toolCall(name, { path: "." }), ctx), undefined, name);
-	assert.equal(await emit("tool_call", toolCall("submit_result", { summary: "x" }), ctx), undefined);
-	// Every other tool runs with the user's credentials too, so the issue writer gets none of them (m4).
-	for (const name of ["edit", "write", "task", "mcp", "github_create_pr", "web_fetch", "todo"]) {
-		const blocked = (await emit("tool_call", toolCall(name, {}), ctx)) as { block: boolean; reason: string } | undefined;
-		assert.equal(blocked?.block, true, name);
-		assert.match(blocked?.reason ?? "", /issue writer/, name);
-	}
-});
-
-test("the issue writer's rules follow the step's result kind, not its id", async () => {
-	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "tickets", PSTACK_RESULT: "issues", PSTACK_ROLE: "issue-writer" });
-	const tickets = setup();
-	await tickets.start();
-	assert.equal(((await tickets.emit("tool_call", toolCall("edit", {}), tickets.ctx)) as { block: boolean }).block, true);
-	assert.equal(((await tickets.emit("tool_call", toolCall("bash", { command: "git status" }), tickets.ctx)) as { block: boolean }).block, true);
-	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a6", PSTACK_STAGE: "issues", PSTACK_RESULT: "code", PSTACK_ROLE: "code-writer" });
-	const code = setup();
-	await code.start();
-	assert.equal(await code.emit("tool_call", toolCall("edit", {}), code.ctx), undefined);
-	assert.equal(await code.emit("tool_call", toolCall("bash", { command: "git status" }), code.ctx), undefined);
-});
-
-test("the issue writer is the one role spawned with the user's GitHub credentials", async () => {
+/** An epic at its issues step, with story s2 depending on s1. */
+function saveAtIssues(): EpicState {
 	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12), DEFAULT_STEPS), phase: "issues", approved: true };
-	state.stories = { s1: story({}) };
-	state.order = ["s1"];
+	state.stories = { s1: story({}), s2: story({ spec: { id: "s2", title: "Story s2", acceptance: ["it works"], dependsOn: ["s1"] } }) };
+	state.order = ["s1", "s2"];
 	saveEpic(dirs.repo, state);
-	const { start, tool, manager } = setup();
+	return state;
+}
+
+const DRAFTS = {
+	epic: { title: "Shop", body: "The shop epic." },
+	stories: { s1: { title: "Cart", body: "- [ ] cart works" }, s2: { title: "Checkout", body: "- [ ] checkout works" } },
+};
+
+/** gh as GitHub answers it: issue create prints the new issue's URL, the issue read prints its id. Records each call and the body it sent. */
+function fakeGh(seen: { line: string; cwd: string; body?: string }[], fail?: string) {
+	let next = 40;
+	return async (file: string, args: string[], cwd: string): Promise<ToolOutput> => {
+		const line = `${file} ${args.join(" ")}`;
+		const bodyAt = args.indexOf("--body-file");
+		seen.push({ line, cwd, body: bodyAt >= 0 ? readFileSync(args[bodyAt + 1], "utf8") : undefined });
+		if (fail && line.startsWith(fail)) return failed("HTTP 502");
+		if (line.startsWith("gh issue create")) return { stdout: `https://github.com/o/r/issues/${next++}\n`, stderr: "" };
+		const read = /^gh api repos\/\{owner\}\/\{repo\}\/issues\/(\d+) --jq \.id$/.exec(line);
+		return { stdout: read ? `${900 + Number(read[1])}\n` : "", stderr: "" };
+	};
+}
+
+test("create-issues runs gh issue create for the epic and each story, then links sub-issues", async () => {
+	const state = saveAtIssues();
+	const seen: { line: string; cwd: string; body?: string }[] = [];
+	const { start, tool, manager, nextMessage } = setup(ALL_MODELS, OK, { deps: { exec: fakeGh(seen) } });
 	await start();
 	assert.match(await tool("task", { role: "issue-writer", description: "issues", prompt: "p" }), /Started/);
-	assert.equal(manager.started[0].credentials, true);
+	const message = nextMessage();
+	manager.finish("a1", DRAFTS);
+	const text = await message;
+	const file = (line: string) => line.replace(/--body-file \S+/, "--body-file <f>");
+	assert.deepEqual(
+		seen.map((call) => file(call.line)),
+		[
+			"gh issue create --title Shop --body-file <f>",
+			"gh issue create --title Cart --body-file <f>",
+			"gh issue create --title Checkout --body-file <f>",
+			"gh api repos/{owner}/{repo}/issues/41 --jq .id",
+			"gh api repos/{owner}/{repo}/issues/42 --jq .id",
+			"gh api --method POST repos/{owner}/{repo}/issues/40/sub_issues -F sub_issue_id=941",
+			"gh api --method POST repos/{owner}/{repo}/issues/40/sub_issues -F sub_issue_id=942",
+		],
+	);
+	assert.ok(seen.every((call) => call.cwd === dirs.repo), "gh runs in the main checkout");
+	assert.equal(seen[0].body, "The shop epic.");
+	assert.match(seen[2].body ?? "", /^- \[ \] checkout works\n\nDepends on #41\nPart of #40\n?$/);
+	assert.match(text, /issues\/40/);
+	const saved = readState(state.slug);
+	assert.equal(saved.epicIssue, 40);
+	assert.equal(saved.stories.s1.issue, 41);
+	assert.equal(saved.stories.s2.issue, 42);
+	assert.equal(saved.phase, "running");
 });
 
-test("other roles and helpers are spawned without credentials", async () => {
-	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
-	const { start, tool, manager } = setup();
+test("a failed gh call leaves the issues step in place and lists the issues already created", async () => {
+	const state = saveAtIssues();
+	const seen: { line: string; cwd: string; body?: string }[] = [];
+	const { start, tool, manager, nextMessage } = setup(ALL_MODELS, OK, { deps: { exec: fakeGh(seen, "gh issue create --title Checkout") } });
 	await start();
-	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
-	assert.match(await tool("task", { description: "look", prompt: "p" }), /Started/);
-	assert.deepEqual(manager.started.map((o) => o.credentials), [undefined, undefined]);
+	await tool("task", { role: "issue-writer", description: "issues", prompt: "p" });
+	const message = nextMessage();
+	manager.finish("a1", DRAFTS);
+	const text = await message;
+	assert.match(text, /gh issue create --title Checkout/);
+	assert.match(text, /HTTP 502/);
+	assert.match(text, /https:\/\/github\.com\/o\/r\/issues\/40/);
+	assert.match(text, /https:\/\/github\.com\/o\/r\/issues\/41/);
+	assert.equal(seen.length, 3, "nothing runs after the failed call");
+	const saved = readState(state.slug);
+	assert.equal(saved.phase, "issues");
+	assert.equal(saved.epicIssue, undefined);
 });
 
 test("the main session's bash runs without GitHub credentials while orchestrator mode is on", async () => {

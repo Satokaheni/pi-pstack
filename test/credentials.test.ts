@@ -56,13 +56,13 @@ test("the extension's own git and gh calls keep the saved credentials; model-wri
 	assert.match(model.output, /^\[\]\[.+\]/);
 });
 
-test("subagents start without credentials; only a credentialed spawn keeps them", () => {
+test("every subagent starts without credentials", () => {
 	const base = { PATH: "/bin", GH_TOKEN: "t", PSTACK_ROLE: "x", PSTACK_STAGE: "code", PSTACK_RESULT: "issues" };
 	const plain = childEnv("a1", { label: "l", agent: "general", prompt: "", cwd: ".", readonly: true, background: false, depth: 0 }, base, "/empty");
 	assert.equal(plain.GH_TOKEN, undefined);
 	assert.equal(plain.GH_CONFIG_DIR, "/empty");
 	assert.equal(plain.PSTACK_ROLE, undefined);
-	assert.equal(plain.PSTACK_RESULT, undefined, "a role run's helper submits no result and gets no issue writer rules");
+	assert.equal(plain.PSTACK_RESULT, undefined, "a role run's helper submits no result");
 	assert.equal(plain.PSTACK_FORCE_MODEL, undefined, "a main-session helper picks its model");
 	assert.equal(plain.PSTACK_SUBAGENT_ID, "a1");
 	const role = childEnv(
@@ -75,9 +75,11 @@ test("subagents start without credentials; only a credentialed spawn keeps them"
 	assert.equal(role.PSTACK_STAGE, "code");
 	assert.equal(role.PSTACK_FORCE_MODEL, "anthropic/claude-haiku-4-5", "the role's helpers run on its own model");
 	assert.equal(role.PSTACK_FORCE_THINKING, "low");
-	const issues = childEnv("a3", { label: "l", agent: "issue-writer", prompt: "", cwd: ".", readonly: true, background: false, depth: 0, role: "issue-writer", credentials: true }, base, "/empty");
-	assert.equal(issues.GH_TOKEN, "t");
-	assert.equal(issues.GH_CONFIG_DIR, undefined);
+	// The issue writer too, even with an old caller's credentials flag: it drafts the issues, and the extension creates them.
+	const writer = { label: "l", agent: "issue-writer", prompt: "", cwd: ".", readonly: true, background: false, depth: 0, role: "issue-writer", env: { PSTACK_RESULT: "issues" }, credentials: true };
+	const issues = childEnv("a3", writer, base, "/empty");
+	assert.equal(issues.GH_TOKEN, undefined);
+	assert.equal(issues.GH_CONFIG_DIR, "/empty");
 });
 
 test("the shared empty gh config folder is emptied again when anything was written into it", () => {
