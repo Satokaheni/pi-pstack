@@ -194,9 +194,9 @@ Each step has:
 | --- | --- |
 | `id` | Unique name, in lowercase letters, digits and dashes. Shown on the dashboard and stored in the epic. |
 | `kind` | One of the kinds below. It decides what the step's result looks like and what pstack does around it. |
-| `agent` | The role that does the step, by role file name. A review step can name a list of roles, and then every one must pass. Approval, check and pr steps have no agent. |
+| `agent` | The role that does the step, by role file name. A story review step can name a list of roles, each once, and then every one must pass. Project steps name one role. Approval, check and pr steps have no agent. |
 | `onFail` | For review, check and proof steps: the earlier step a failure sends the work back to. For write steps (optional, default the step itself): where a failed test run or uncommitted work after this step goes. |
-| `rounds` | The loop limit, default 3. Past it, the story is stuck. See "Round counters" below. |
+| `rounds` | The loop limit, default 3. Past it, the story is stuck. Only for a step some failure counts against (see "Round counters" below); on any other step it is refused. |
 | `afterFix` | For review, check and proof steps. `"walk"` (default): after a fix, the story walks forward through every step again. `"return"`: once the fix's test run passes, the story goes straight back to the step that failed. |
 | `tested` | For write steps: pstack runs the tests after the step, and a failure goes to the step's `onFail`. |
 | `purpose` | For write steps: `"tests"`, `"code"` (default) or `"cleanup"`. A tests writer reports the test command, which the story uses when `testCommand` is `"detect"`. A code writer may send the work back once (see `sendBackTo`). A cleanup writer reports a summary and must come after the proof. |
@@ -255,7 +255,7 @@ pstack checks these rules when it loads the file. A file that breaks one is refu
 2. **Proof before the PR.** For `small` and `epic`, the story list has a `plan` step and then a `proof` step, both before `pr`. `tiny` has no plan and no proof.
 3. **Proof before cleanup.** Every cleanup write step comes after a proof step that runs, for every size and for risky stories and the rest. A cleanup step can't run for `tiny`, which has no proof.
 4. **No harness without proof.** The [runtime proof](#the-orchestrator) rules live in the plan and proof kinds, and the file can't change them.
-5. **Approval before code.** The project list has exactly one `approval` step, and it runs for `small` and `epic`. The `split` step comes before it, and the `issues` step after it. For `epic`, no story step runs before approval. For `small`, the plan step and the review steps right after it that send work back to it run first, because the approval report is the story's plan.
+5. **Approval before code.** The project list has exactly one `approval` step, and it runs for `small` and `epic`. The `split` step comes before it, and the `issues` step after it. A project step after it can't send work back (`onFail`) to a step before it. For `small` and `epic`, the first story step that runs is a `plan` step. For `epic`, no story step runs before approval. For `small`, the plan step and the review steps right after it that send work back to it run first, because the approval report is the story's plan, and the step after them can't be a `check`, which pstack would run before approval.
 6. **Credentials only for the issues kind.** No other step gets your GitHub login, whatever role it names.
 7. **Decisions go through the rubber duck.** This is not a step, and the file can't change it.
 8. **The file is never an agent's to change.** A Curator edit names a role and writes only that role's file, so an edit aimed at a workflow file is refused as an unknown role.
@@ -265,8 +265,9 @@ pstack also checks that:
 - every `onFail` names an earlier `write`, `plan` or `spec` step in the same list (a write step may name itself), and that step runs wherever this one runs: for every size, and for risky stories and the rest;
 - every `sendBackTo` names an earlier review step;
 - `pr` is the last story step, appears exactly once, and has no `sizes`;
+- every size runs at least one story step besides `pr`;
 - `when` is not set on project, plan or pr steps;
-- `rounds` is at least 1, `sizes` is not empty, and no agent name is empty;
+- `rounds` is at least 1, `sizes` is not empty, no agent name is empty, and no list names an agent twice;
 - each field appears only on the kinds the table above names.
 
 When an epic starts, pstack also checks that every agent the workflow names has a role file, and refuses to start the epic if one doesn't.

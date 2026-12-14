@@ -336,3 +336,65 @@ test("rule 3: refuses a cleanup step that runs for tiny epics", () => {
 	refused(changed(unset("story", "deslop", "sizes")), "deslop", "tiny");
 	assert.ok(workflowProblems(changed(unset("story", "deslop", "sizes"))).some((p) => p.includes("cleanup") && p.includes("tiny")));
 });
+
+// ---- final review rules (R15, R16, R18) ----
+
+test("refuses a list of agents on a project step: panels are story-only", () => {
+	refused(changed(patch("project", "spec-review", { agent: ["spec-reviewer", "impl-reviewer"] })), "spec-review", "story");
+	assert.ok(workflowProblems(changed(patch("project", "spec-review", { agent: ["spec-reviewer", "impl-reviewer"] }))).some((p) => p.includes("panel")));
+});
+
+test("rule 5: for small and epic, the first story step must be the plan", () => {
+	const codeFirst = changed(move("story", "code", "plan"), SMALL);
+	refused(codeFirst, "code", "approval");
+	refused(codeFirst, "code", "small");
+	refused(codeFirst, "code", "epic");
+	// A step for tiny only may come first.
+	assert.deepEqual(workflowProblems(changed(insertBefore("story", "plan", { id: "quick", kind: "write", agent: "coder", sizes: ["tiny"] }), SMALL)), []);
+});
+
+test("rule 5: for small, no check comes right after the steps that run before approval", () => {
+	const lint = (fields: Partial<Step> = {}): Step => ({ id: "plan-lint", kind: "check", command: "npm run lint", onFail: "plan", sizes: ["small", "epic"], ...fields });
+	refused(changed(insertBefore("story", "code", lint()), SMALL), "plan-lint", "approval");
+	refused(changed(insertBefore("story", "code", lint()), SMALL), "plan-lint", "small");
+	refused(changed(insertBefore("story", "tests", lint({ onFail: "impl" }))), "plan-lint", "approval");
+	refused(changed(insertBefore("story", "tests", lint({ onFail: "impl", when: "risky" }))), "plan-lint", "approval");
+	// An epic's stories run only after approval, so a check there is fine.
+	assert.deepEqual(workflowProblems(changed(insertBefore("story", "tests", lint({ onFail: "impl", sizes: ["epic"] })))), []);
+	assert.deepEqual(workflowProblems(DEFAULT_STEPS), []);
+	assert.deepEqual(workflowProblems(SMALL), []);
+});
+
+test("refuses a size whose stories would run only the pr step", () => {
+	const steps: Steps = {
+		project: SMALL.project,
+		story: [
+			{ id: "plan", kind: "plan", agent: "planner", sizes: ["small", "epic"] },
+			{ id: "code", kind: "write", agent: "coder", tested: true, sizes: ["small", "epic"] },
+			{ id: "proof", kind: "proof", agent: "runtime-prover", onFail: "code", sizes: ["small", "epic"] },
+			{ id: "pr", kind: "pr" },
+		],
+	};
+	refused(steps, "story", "tiny");
+	assert.ok(!workflowProblems(steps).some((p) => p.includes("for size small") && p.includes("pr step")));
+});
+
+test("refuses a project step after approval whose onFail sits before it", () => {
+	const late = changed(insertBefore("project", "issues", { id: "late-review", kind: "review", agent: "spec-reviewer", onFail: "spec", sizes: ["epic"] }));
+	refused(late, "late-review", "approval");
+});
+
+test("refuses an agent named twice in a list", () => {
+	refused(changed(patch("story", "interrogate", { agent: ["interrogator-a", "interrogator-a"] })), "interrogate", "twice");
+});
+
+test("refuses rounds on a step that owns no round counter", () => {
+	refused(changed(patch("story", "code-review", { rounds: 2 })), "code-review", "rounds");
+	refused(changed(patch("story", "deslop", { rounds: 2 })), "deslop", "rounds");
+	refused(changed(patch("project", "split", { rounds: 2 })), "split", "rounds");
+	refused(changed(patch("story", "pr", { rounds: 1 })), "pr", "rounds");
+	refused(changed(remove("project", "spec-review")), "spec", "rounds");
+	// Steps whose counter some failure charges keep their rounds.
+	assert.deepEqual(workflowProblems(changed(patch("story", "code-review", { rounds: 2, afterFix: "return" }))), []);
+	assert.deepEqual(workflowProblems(changed(patch("story", "deslop", { rounds: 2, onFail: undefined }))), []);
+});

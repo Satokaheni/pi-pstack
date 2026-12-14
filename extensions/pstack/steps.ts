@@ -175,6 +175,9 @@ function listProblems(list: Step[], name: "project" | "story"): string[] {
 		} else if (agents.length === 0) say(`a ${kind} step needs an agent`);
 		if (agents.some((agent) => agent.trim() === "")) say("an agent name must not be empty");
 		if (Array.isArray(step.agent) && kind !== "review") say("only a review step can name a list of agents");
+		else if (Array.isArray(step.agent) && name === "project") say("only a story review step can name a list of agents: panels are story-only");
+		const twice = agents.filter((agent, i) => agents.indexOf(agent) !== i);
+		if (twice.length > 0) say(`agent ${[...new Set(twice)].join(", ")} is named twice: a panel names each role once`);
 
 		if (step.onFail === undefined) {
 			if (FAILING_KINDS.has(kind)) say(`a ${kind} step needs onFail`);
@@ -232,6 +235,13 @@ export function workflowProblems(steps: Steps): string[] {
 		}
 	}
 
+	// Every size runs some story step besides the PR, or its stories would sit at the pr step with nothing to push.
+	for (const size of SIZES) {
+		if (!steps.story.some((s) => s.kind !== "pr" && appliesTo(s, size, false))) {
+			problems.push(`${prs[0]?.id ?? "story"}: for size ${size}, no story step but the pr step runs, so a story would have nothing to push`);
+		}
+	}
+
 	// Rule 3: proof before cleanup, for every size and for risky stories and the rest.
 	const early = new Map<string, Set<string>>();
 	for (const size of ["small", "epic"] as const) {
@@ -280,7 +290,22 @@ export function workflowProblems(steps: Steps): string[] {
 		steps.project.forEach((s, index) => {
 			if (s.kind === "split" && index > approvalAt) problems.push(`${s.id}: approval before code (rule 5): the split step must come before the approval step`);
 			if (s.kind === "issues" && index < approvalAt) problems.push(`${s.id}: approval before code (rule 5): the issues step must come after the approval step`);
+			const target = steps.project.findIndex((t) => t.id === s.onFail);
+			if (index > approvalAt && target >= 0 && target < approvalAt) {
+				problems.push(`${s.id}: approval before code (rule 5): onFail "${s.onFail}" sits before the ${approval.id} step, so a failure after approval would reopen work the user approved`);
+			}
 		});
+	}
+	problems.push(...storyApprovalProblems(steps, approval?.id ?? "approval"));
+
+	// A rounds limit only means something on a step whose counter some failure charges: a failed review, check or proof,
+	// a write step's failed test run or uncommitted work, an invalid plan.
+	const charges = (s: Step) => FAILING_KINDS.has(s.kind) || s.kind === "write" || s.kind === "plan";
+	const charged = new Set(all.filter(charges).map((s) => counterFor(steps, s.id)));
+	for (const s of all) {
+		if (s.rounds !== undefined && !charged.has(s.id)) {
+			problems.push(`${s.id}: rounds is set, but no failure counts against ${s.id}: set rounds on the step its failures go back to, or set afterFix "return"`);
+		}
 	}
 
 	for (const kind of ONE_PER_WORKFLOW) {
@@ -289,6 +314,35 @@ export function workflowProblems(steps: Steps): string[] {
 	steps.project.forEach((s, index) => {
 		if (s.kind === "curate" && index !== steps.project.length - 1) problems.push(`${s.id}: the curate step must be the last project step`);
 	});
+	return problems;
+}
+
+/**
+ * Rule 5 for story steps. A small or epic story starts at its plan, so nothing is written before a plan exists to approve.
+ * A small story runs its plan and that plan's reviews before approval; the step after them must not be a check, which
+ * the extension would run at once, before approval.
+ */
+function storyApprovalProblems(steps: Steps, approval: string): string[] {
+	const problems: string[] = [];
+	const firstWrong = new Map<string, Set<string>>();
+	for (const size of ["small", "epic"] as const) {
+		const first = steps.story.find((s) => appliesTo(s, size, false));
+		if (first && first.kind !== "plan") firstWrong.set(first.id, (firstWrong.get(first.id) ?? new Set()).add(size));
+	}
+	for (const [id, sizes] of firstWrong) {
+		problems.push(`${id}: approval before code (rule 5): for size ${[...sizes].join(" and ")}, the first story step must be a plan step, the one the ${approval} step approves`);
+	}
+	const early = preApprovalSteps(steps, "small");
+	if (early.length === 0) return problems;
+	const after = steps.story.slice(steps.story.findIndex((s) => s.id === early.at(-1)) + 1);
+	const checks = new Set<string>();
+	for (const risky of [false, true]) {
+		const next = after.find((s) => appliesTo(s, "small", risky));
+		if (next?.kind === "check") checks.add(next.id);
+	}
+	for (const id of checks) {
+		problems.push(`${id}: approval before code (rule 5): for size small, a check can't come right after the plan and its reviews, which run before the ${approval} step: the extension would run it before approval`);
+	}
 	return problems;
 }
 
