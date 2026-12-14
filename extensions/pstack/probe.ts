@@ -1,17 +1,27 @@
 // The host side of the isolation probe (sandbox/probe.mjs): the canary it looks for, and what its answer means.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Engine } from "./engine.ts";
 
 const NO_RESULT = "the probe gave no result";
 
+const canaryFile = (home: string) => join(home, ".pi", "agent", "pstack", "canary");
+
+/**
+ * PSTACK_CANARY_PATH for the probe: the canary's host path with forward slashes, no drive colon and no leading slash
+ * (C:\Users\z\... becomes C/Users/z/...), so the probe can look for it under whichever ancestor was mounted.
+ */
+export function canaryPathEnv(home: string): string {
+	return canaryFile(home).replace(/\\/g, "/").replace(/^([A-Za-z]):/, "$1").replace(/^\/+/, "");
+}
+
 /** Writes ~/.pi/agent/pstack/canary with a fresh random token and returns the token. */
 export function writeCanary(home: string): string {
-	const dir = join(home, ".pi", "agent", "pstack");
-	mkdirSync(dir, { recursive: true });
+	const file = canaryFile(home);
+	mkdirSync(dirname(file), { recursive: true });
 	const token = randomBytes(16).toString("hex");
-	writeFileSync(join(dir, "canary"), token, { mode: 0o600 });
+	writeFileSync(file, token, { mode: 0o600 });
 	return token;
 }
 

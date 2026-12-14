@@ -6,7 +6,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TOKEN_VARS } from "../extensions/pstack/credentials.ts";
-import { parseProbe, probeStatus, writeCanary } from "../extensions/pstack/probe.ts";
+import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "../extensions/pstack/probe.ts";
 import { mountRoots, TOKEN_VARS as PROBE_TOKEN_VARS } from "../sandbox/probe.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -38,6 +38,11 @@ test("writeCanary writes a fresh token to ~/.pi/agent/pstack/canary", () => {
 	assert.match(first, /^[0-9a-f]{32,}$/);
 	assert.equal(readFileSync(join(home, ".pi", "agent", "pstack", "canary"), "utf8"), first);
 	assert.notEqual(writeCanary(home), first);
+});
+
+test("canaryPathEnv gives the canary's host path with forward slashes and no drive colon", () => {
+	assert.equal(canaryPathEnv("C:\\Users\\z"), "C/Users/z/.pi/agent/pstack/canary");
+	assert.equal(canaryPathEnv("/home/z"), "home/z/.pi/agent/pstack/canary");
 });
 
 test("mountRoots keeps bind mounts and drops the overlay root, pseudo filesystems and engine volumes", () => {
@@ -108,7 +113,7 @@ test("the probe finds a planted token, a .git-credentials file and a canary", ()
 	const src = gitRepo();
 	execFileSync("git", ["-C", src, "config", "remote.origin.url", "https://me:tok@github.com/o/r.git"], { stdio: "ignore" });
 	writeFileSync(join(src, ".env"), "GITHUB_TOKEN=ghp_plantedplantedplanted\n");
-	const found = runProbe({ PSTACK_CANARY: canary, PSTACK_PROBE_ROOTS: [home, src].join(delimiter), PSTACK_PROBE_SRC: src, GITHUB_TOKEN: "planted", SSH_AUTH_SOCK: "/tmp/agent.sock" });
+	const found = runProbe({ PSTACK_CANARY: canary, PSTACK_CANARY_PATH: canaryPathEnv(home), PSTACK_PROBE_ROOTS: [home, src].join(delimiter), PSTACK_PROBE_SRC: src, GITHUB_TOKEN: "planted", SSH_AUTH_SOCK: "/tmp/agent.sock" });
 	for (const phrase of [
 		"GITHUB_TOKEN is set",
 		"SSH_AUTH_SOCK is set",
@@ -123,12 +128,56 @@ test("the probe finds a planted token, a .git-credentials file and a canary", ()
 	assert.deepEqual(readdirSync(src).sort(), [".env", ".git", ".gitignore", "readme.md"], "the write test removes its file");
 });
 
+test("the probe finds the canary under whichever ancestor of home is mounted, at its exact path only", () => {
+	const tmp = mkdtempSync(join(base, "mounted-"));
+	const home = join(tmp, "fakehome");
+	const env = { PSTACK_CANARY: writeCanary(home), PSTACK_CANARY_PATH: canaryPathEnv(home) };
+	for (const root of [tmp, home]) assert.deepEqual(runProbe({ ...env, PSTACK_PROBE_ROOTS: root }), ["the host home is mounted"], root);
+	// The token somewhere else is not the canary: the check reads exact paths, it does not search content.
+	const elsewhere = mkdtempSync(join(base, "elsewhere-"));
+	mkdirSync(join(elsewhere, "pstack"));
+	writeFileSync(join(elsewhere, "pstack", "canary.txt"), env.PSTACK_CANARY);
+	writeFileSync(join(elsewhere, "notes.txt"), env.PSTACK_CANARY);
+	assert.deepEqual(runProbe({ ...env, PSTACK_PROBE_ROOTS: elsewhere }), []);
+});
+
 test("the probe finds nothing in clean mounts, and fails closed without a canary", () => {
 	const clean = mkdtempSync(join(base, "clean-"));
 	writeFileSync(join(clean, "notes.txt"), "nothing here\n");
 	mkdirSync(join(clean, "sub"));
 	writeFileSync(join(clean, "sub", "a.txt"), "still nothing\n");
-	const canary = writeCanary(mkdtempSync(join(base, "other-home-")));
-	assert.deepEqual(runProbe({ PSTACK_CANARY: canary, PSTACK_PROBE_ROOTS: clean }), []);
-	assert.deepEqual(runProbe({ PSTACK_PROBE_ROOTS: clean }), ["no canary to look for"]);
+	const other = mkdtempSync(join(base, "other-home-"));
+	const env = { PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: clean };
+	assert.deepEqual(runProbe(env), []);
+	assert.deepEqual(runProbe({ ...env, PSTACK_CANARY: undefined }), ["no canary to look for"]);
+	assert.deepEqual(runProbe({ ...env, PSTACK_CANARY_PATH: undefined }), ["no canary to look for"]);
+});
+
+test("the walk skips node_modules and .git, and names the mount when it runs out", () => {
+	const root = mkdtempSync(join(base, "walk-"));
+	for (const folder of ["node_modules", ".git"]) {
+		mkdirSync(join(root, folder));
+		for (let i = 0; i < 30; i++) writeFileSync(join(root, folder, `f${i}`), "");
+	}
+	const other = mkdtempSync(join(base, "other-home-"));
+	const env = { PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: root, PSTACK_PROBE_FILE_LIMIT: "10" };
+	assert.deepEqual(runProbe(env), []);
+	mkdirSync(join(root, "lib"));
+	for (let i = 0; i < 30; i++) writeFileSync(join(root, "lib", `f${i}`), "");
+	assert.deepEqual(runProbe(env), [`more than 10 entries under ${root}, so some went unchecked`]);
+});
+
+test("a token in a remote URL is a credential; an ssh or plain https remote is not", () => {
+	const other = mkdtempSync(join(base, "other-home-"));
+	const env = { PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other) };
+	for (const [url, credential] of [
+		["git@github.com:o/r.git", false],
+		["https://github.com/o/r.git", false],
+		["https://x-access-token:abc@github.com/o/r", true],
+	] as const) {
+		const src = gitRepo();
+		execFileSync("git", ["-C", src, "config", "remote.origin.url", url], { stdio: "ignore" });
+		const found = runProbe({ ...env, PSTACK_PROBE_ROOTS: src, PSTACK_PROBE_SRC: src });
+		assert.equal(found.includes("a credential in /src's git config"), credential, `${url}: ${JSON.stringify(found)}`);
+	}
 });
