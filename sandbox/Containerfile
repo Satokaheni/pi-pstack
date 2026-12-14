@@ -1,0 +1,45 @@
+# The agent image. extensions/pstack/image.ts fills in Pi's version and the npm packages, then builds it from ~/.pi/agent/pstack/image/.
+ARG BASE=node:22-bookworm-slim
+FROM ${BASE}
+USER root
+
+# The official node build is staged for bases without node. It is glibc-only, so Alpine stops here with a clear message.
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/pstack-node/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules/npm /usr/local/pstack-node/lib/node_modules/npm
+RUN set -e; \
+	if [ -f /etc/alpine-release ]; then echo "pstack: Alpine base images are not supported; use a Debian or Ubuntu based image" >&2; exit 1; fi; \
+	if ! command -v apt-get >/dev/null 2>&1; then echo "pstack: the base image needs apt-get (Debian or Ubuntu)" >&2; exit 1; fi; \
+	if ! command -v node >/dev/null 2>&1; then \
+		cp /usr/local/pstack-node/bin/node /usr/local/bin/node; \
+		mkdir -p /usr/local/lib/node_modules; \
+		cp -a /usr/local/pstack-node/lib/node_modules/npm /usr/local/lib/node_modules/npm; \
+		ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+		ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+	fi; \
+	rm -rf /usr/local/pstack-node
+
+RUN apt-get update \
+	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git bash ripgrep ca-certificates \
+	&& rm -rf /var/lib/apt/lists/*
+
+# Agents run as uid 1000. node images already have a uid-1000 user (node), so it makes way for agent.
+RUN set -e; \
+	u="$(getent passwd 1000 | cut -d: -f1)"; if [ -n "$u" ]; then userdel "$u"; fi; \
+	g="$(getent group 1000 | cut -d: -f1)"; if [ -n "$g" ]; then groupdel "$g"; fi; \
+	groupadd -g 1000 agent; \
+	useradd -m -d /home/agent -s /bin/bash -g 1000 -u 1000 agent
+
+RUN npm install -g @earendil-works/pi-coding-agent@{{PI_VERSION}}
+
+# Pi's agent folder lives outside /home/agent, which is a tmpfs at run time.
+ENV PI_CODING_AGENT_DIR=/opt/pi-agent
+
+# pi-pstack, its sandbox/ helpers included, at /opt/pstack.
+COPY pstack/ /opt/pstack/
+RUN chmod 0755 /opt/pstack/sandbox/*.sh
+
+RUN ["pi", "install", "/opt/pstack"]
+{{PI_PACKAGES}}
+
+USER 1000:1000
+WORKDIR /work

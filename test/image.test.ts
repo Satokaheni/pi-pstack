@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { ExecLike } from "../extensions/pstack/engine.ts";
+import { buildContext, ensureImage, type ImageInputs, piVersion } from "../extensions/pstack/image.ts";
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function write(path: string, text: string): void {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, text);
+}
+
+// A small stand-in for pi-pstack, with the real Containerfile template and the folders the copy must leave out.
+function fixture(): { home: string; pkgDir: string; settingsDir: string; inputs: ImageInputs } {
+	const root = mkdtempSync(join(tmpdir(), "pstack-image-"));
+	const home = join(root, "home");
+	const pkgDir = join(root, "Work", "pi-pstack");
+	const settingsDir = join(home, ".pi", "agent");
+	write(join(pkgDir, "package.json"), '{"name":"pi-pstack"}');
+	write(join(pkgDir, "extensions", "pstack", "a.ts"), "export const a = 1;\n");
+	mkdirSync(join(pkgDir, "sandbox"), { recursive: true });
+	copyFileSync(join(REPO, "sandbox", "Containerfile"), join(pkgDir, "sandbox", "Containerfile"));
+	write(join(pkgDir, "node_modules", "dep", "index.js"), "1");
+	write(join(pkgDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+	write(join(pkgDir, ".superpowers", "notes.md"), "notes");
+	mkdirSync(settingsDir, { recursive: true });
+	return { home, pkgDir, settingsDir, inputs: { piVersion: "1.2.3", packages: ["npm:pi-tuck@1.18.1"], pkgDir, settingsDir } };
+}
+
+test("the image tag changes when any context file changes and not otherwise", () => {
+	const { home, pkgDir, inputs } = fixture();
+	const first = buildContext(home, inputs);
+	assert.equal(first.dir, join(home, ".pi", "agent", "pstack", "image"));
+	assert.match(first.tag, /^pstack-agent:[0-9a-f]{12}$/);
+	assert.equal(buildContext(home, inputs).tag, first.tag);
+	assert.ok(existsSync(join(first.dir, "pstack", "extensions", "pstack", "a.ts")));
+	for (const left of ["node_modules", ".git", ".superpowers"]) assert.ok(!existsSync(join(first.dir, "pstack", left)), left);
+
+	write(join(pkgDir, "node_modules", "dep", "index.js"), "2");
+	write(join(pkgDir, ".git", "HEAD"), "ref: refs/heads/other\n");
+	write(join(pkgDir, ".superpowers", "notes.md"), "more notes");
+	assert.equal(buildContext(home, inputs).tag, first.tag, "left-out folders do not count");
+
+	write(join(pkgDir, "extensions", "pstack", "a.ts"), "export const a = 2;\n");
+	const edited = buildContext(home, inputs).tag;
+	assert.notEqual(edited, first.tag);
+	write(join(pkgDir, "extensions", "pstack", "a.ts"), "export const a = 1;\n");
+	assert.equal(buildContext(home, inputs).tag, first.tag);
+
+	write(join(pkgDir, "extensions", "pstack", "b.ts"), "");
+	assert.notEqual(buildContext(home, inputs).tag, first.tag, "a new file counts");
+	rmSync(join(pkgDir, "extensions", "pstack", "b.ts"));
+	assert.equal(buildContext(home, inputs).tag, first.tag, "a removed file leaves the context too");
+
+	const tags = new Set([
+		first.tag,
+		buildContext(home, { ...inputs, piVersion: "1.2.4" }).tag,
+		buildContext(home, { ...inputs, packages: ["npm:pi-tuck@1.18.2"] }).tag,
+		buildContext(home, { ...inputs, base: "python:3.12-slim" }).tag,
+	]);
+	assert.equal(tags.size, 4, "Pi's pin, the packages and the base each change the tag");
+});
+
+test("local packages other than pi-pstack are skipped and reported", () => {
+	const { home, pkgDir, settingsDir, inputs } = fixture();
+	const other = join(dirname(pkgDir), "agentmemory");
+	mkdirSync(other, { recursive: true });
+	const packages = [relative(settingsDir, pkgDir), "npm:pi-tuck@1.18.1", other, "git:github.com/example/pi-tools@v1"];
+	const ctx = buildContext(home, { ...inputs, packages });
+	assert.deepEqual(ctx.skipped, [other, "git:github.com/example/pi-tools@v1"]);
+	const containerfile = readFileSync(join(ctx.dir, "Containerfile"), "utf8");
+	assert.ok(!containerfile.includes("agentmemory"));
+	assert.ok(!containerfile.includes("git:github.com"));
+	assert.equal(containerfile.match(/"pi", "install", "\/opt\/pstack"/g)?.length, 1, "pi-pstack is installed once, from /opt/pstack");
+});
+
+test("the Containerfile pins Pi's version and installs each npm package", () => {
+	const { home, inputs } = fixture();
+	const ctx = buildContext(home, { ...inputs, packages: ["npm:pi-tuck@1.18.1", "npm:@henryqw/pi-codegraph@0.10.0"] });
+	const text = readFileSync(join(ctx.dir, "Containerfile"), "utf8");
+	assert.match(text, /^ARG BASE=node:22-bookworm-slim$/m);
+	assert.match(text, /^FROM \$\{BASE\}$/m);
+	assert.match(text, /npm install -g @earendil-works\/pi-coding-agent@1\.2\.3\b/);
+	assert.match(text, /apt-get install .*\bgit\b.*\bbash\b.*\bripgrep\b.*\bca-certificates\b/);
+	assert.match(text, /useradd .*-u 1000\b.* agent\b/);
+	assert.match(text, /Alpine/);
+	const installs = text.split("\n").filter((line) => line.startsWith('RUN ["pi", "install"'));
+	assert.deepEqual(installs, [
+		'RUN ["pi", "install", "/opt/pstack"]',
+		'RUN ["pi", "install", "npm:pi-tuck@1.18.1"]',
+		'RUN ["pi", "install", "npm:@henryqw/pi-codegraph@0.10.0"]',
+	]);
+	assert.equal(text.match(/pi-coding-agent@/g)?.length, 1);
+	assert.ok(!text.includes("{{"), "no template placeholder is left");
+	assert.ok(existsSync(join(ctx.dir, "pstack", "sandbox", "Containerfile")), "sandbox/ travels with pi-pstack");
+});
+
+test("piVersion is the installed Pi's version", () => {
+	const pkg = JSON.parse(readFileSync(join(REPO, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"), "utf8"));
+	assert.equal(piVersion(), pkg.version);
+});
+
+function fakeEngine(codes: Record<string, number>, output = ""): { run: ExecLike; calls: { file: string; args: string[]; timeoutMs: number }[] } {
+	const calls: { file: string; args: string[]; timeoutMs: number }[] = [];
+	const run: ExecLike = async (file, args, timeoutMs) => {
+		calls.push({ file, args, timeoutMs });
+		return { code: codes[args[0] === "image" ? "inspect" : "build"] ?? 0, stdout: output };
+	};
+	return { run, calls };
+}
+
+test("ensureImage builds nothing when the tag is already there", async () => {
+	const { run, calls } = fakeEngine({ inspect: 0 });
+	await ensureImage("podman", "/usr/bin/podman", { dir: "/ctx", tag: "pstack-agent:abc" }, undefined, run);
+	assert.deepEqual(
+		calls.map((c) => [c.file, c.args]),
+		[["/usr/bin/podman", ["image", "inspect", "pstack-agent:abc"]]],
+	);
+});
+
+test("ensureImage builds a missing tag with the base and a long timeout", async () => {
+	const { run, calls } = fakeEngine({ inspect: 1, build: 0 });
+	await ensureImage("docker", "docker", { dir: "/ctx", tag: "pstack-agent:abc" }, "python:3.12-slim", run);
+	assert.equal(calls.length, 2);
+	assert.deepEqual(calls[1].args, ["build", "-t", "pstack-agent:abc", "--build-arg", "BASE=python:3.12-slim", "-f", join("/ctx", "Containerfile"), "/ctx"]);
+	assert.equal(calls[1].timeoutMs, 30 * 60_000);
+	const plain = fakeEngine({ inspect: 1, build: 0 });
+	await ensureImage("docker", "docker", { dir: "/ctx", tag: "pstack-agent:abc" }, undefined, plain.run);
+	assert.ok(!plain.calls[1].args.includes("--build-arg"));
+});
+
+test("a failed build throws with the end of the build output", async () => {
+	const output = [...Array.from({ length: 50 }, (_, i) => `step ${i}`), "pstack: Alpine base images are not supported"].join("\n");
+	const { run } = fakeEngine({ inspect: 1, build: 1 }, output);
+	await assert.rejects(ensureImage("docker", "docker", { dir: "/ctx", tag: "pstack-agent:abc" }, "alpine", run), (error: Error) => {
+		assert.match(error.message, /Alpine base images are not supported/);
+		assert.ok(!error.message.includes("step 0\n"), "only the last lines");
+		return true;
+	});
+});
+
+function exportFiles(root: string, ...paths: string[]): { files: { path: string; base64: string }[]; skipped: { path: string; why: string }[] } {
+	const out = execFileSync(process.execPath, [join(REPO, "sandbox", "export-files.mjs"), root, ...paths], { encoding: "utf8", maxBuffer: 64 << 20 });
+	return JSON.parse(out);
+}
+
+test("export-files skips symlinks, .., absolute paths and oversized files", () => {
+	const base = mkdtempSync(join(tmpdir(), "pstack-export-"));
+	const root = join(base, "epic");
+	const outside = join(base, "secrets");
+	write(join(outside, "token.txt"), "ghp_secret");
+	write(join(root, "spec.md"), "# spec");
+	write(join(root, "proof", "s1", "log.txt"), "ok");
+	write(join(root, "hard.md"), "linked");
+	linkSync(join(root, "hard.md"), join(outside, "hard-copy.md"));
+	// A junction needs no privilege on Windows and is an ordinary directory symlink elsewhere.
+	symlinkSync(outside, join(root, "via"), "junction");
+	write(join(root, "big.bin"), "");
+	truncateSync(join(root, "big.bin"), 10 * 1024 * 1024 + 1);
+
+	const result = exportFiles(root, "spec.md", "proof", "via", "via/token.txt", "../secrets/token.txt", join(outside, "token.txt"), "hard.md", "big.bin", "missing.md");
+	assert.deepEqual(
+		result.files.map((f) => [f.path, Buffer.from(f.base64, "base64").toString("utf8")]),
+		[
+			["spec.md", "# spec"],
+			["proof/s1/log.txt", "ok"],
+		],
+	);
+	const why = Object.fromEntries(result.skipped.map((s) => [s.path, s.why]));
+	assert.deepEqual(Object.keys(why).sort(), ["../secrets/token.txt", "big.bin", "hard.md", "missing.md", "via", "via/token.txt", join(outside, "token.txt")].sort());
+	assert.match(why.via, /symlink/);
+	assert.match(why["via/token.txt"], /symlink/);
+	assert.match(why["../secrets/token.txt"], /\.\./);
+	assert.match(why[join(outside, "token.txt")], /absolute/);
+	assert.match(why["hard.md"], /hard link/);
+	assert.match(why["big.bin"], /10 MiB/);
+	assert.ok(!JSON.stringify(result).includes(Buffer.from("ghp_secret").toString("base64")));
+});
