@@ -712,6 +712,36 @@ test("a restart with a workflow.json that does not parse pauses the active epic 
 	assert.deepEqual(saved.running, []);
 });
 
+test("a restart paused on a workflow.json that does not parse resumes its recovery once the file loads", async () => {
+	const state = saveSmall({ stage: "code", testsPending: true, testCommand: "npm test", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a7"] });
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), "{ not json");
+	const { start, calls, tool, nextMessage } = setup();
+	await start();
+	assert.deepEqual(calls.commands, []);
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), JSON.stringify({ version: 2 }));
+	const message = nextMessage();
+	await tool("epic", { action: "status" });
+	assert.match(await message, /Resumed epic "Version endpoint"/);
+	assert.deepEqual(calls.commands, [{ command: "npm test", cwd: dirs.wt, timeoutMs: 600_000 }]);
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.stage, "code-review");
+	assert.equal(saved.testsPending, undefined);
+});
+
+test("a restart that was not paused does not run its recovery again on the next settings load", async () => {
+	saveSmall({ stage: "code", testsPending: true, testCommand: "npm test", worktree: dirs.wt, branch: "pstack/s1", started: true });
+	const { start, calls, tool, messages, nextMessage } = setup();
+	const message = nextMessage();
+	await start();
+	await tool("epic", { action: "status" });
+	await message;
+	await tool("epic", { action: "status" });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(calls.commands.length, 1);
+	assert.equal(messages.filter((m) => /Resumed epic/.test(m)).length, 1);
+});
+
 test("a workflow.json that does not parse mid-epic pauses the active epic", async () => {
 	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test" });
 	const { start, tool, emit, ctx, manager } = setup();

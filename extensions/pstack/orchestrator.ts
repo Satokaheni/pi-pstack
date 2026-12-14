@@ -146,6 +146,14 @@ export class Orchestrator {
 			if (active) throw new Error(`${errorText(error).replace(/\.$/, "")}. ${EPIC_PAUSED}`);
 			throw error;
 		}
+		if (this.recoveryDeferred && active) {
+			this.recoveryDeferred = false;
+			// After the caller (a spawn, a command, adopt) is done with these settings, not inside it.
+			const epic = (this.epic as EpicState).name;
+			void Promise.resolve()
+				.then(() => this.resumeAfterRestart(`Resumed epic "${epic}": workflow.json loads again, so the test runs, checks and PRs due at the restart run now.`))
+				.catch((error) => this.ui?.notify(`pstack could not resume the epic after the restart: ${errorText(error)}`, "warning"));
+		}
 		const roles = loadRoles(dirs);
 		this.noticeSettingChanges(roles);
 		return { config: this.config, roles };
@@ -265,15 +273,25 @@ export class Orchestrator {
 			this.changed();
 			return;
 		}
+		this.epic = recoverAfterRestart(epic);
 		if (!loaded) {
-			// Paused until workflow.json loads (bindSession said so): the runs Pi lost are cleared, and nothing that needs the settings runs.
-			this.epic = recoverAfterRestart(epic);
+			// Paused until workflow.json loads (bindSession said so): the runs Pi lost are cleared, and the recovery waits for the next settings load.
 			saveEpic(root, this.epic);
 			this.changed();
+			this.recoveryDeferred = true;
 			return;
 		}
-		const notes = this.commit(recoverAfterRestart(epic));
-		// Test runs and PRs that were due when Pi stopped are done again; no role is respawned.
+		this.resumeAfterRestart(`Resumed epic "${epic.name}" after a restart.`);
+	}
+
+	/** Set when a restart found workflow.json unloadable: the restart's recovery runs once the settings load. */
+	private recoveryDeferred = false;
+
+	/** Redoes the test runs, checks and PRs that were due when Pi stopped, from the current epic; no role is respawned. */
+	private resumeAfterRestart(lead: string): void {
+		if (!this.epic || this.epic.phase === "done") return;
+		const notes = this.commit(this.epic);
+		const epic = this.epic;
 		const effects: Effect[] = [];
 		for (const id of epic.order) {
 			const s = epic.stories[id];
@@ -282,7 +300,7 @@ export class Orchestrator {
 			else if (findStep(epic.steps, s.stage)?.kind === "pr") effects.push({ type: "open-pr", story: id, draft: false });
 		}
 		if (effects.length > 0 || notes.length > 0) {
-			void this.followUp(this.effects.apply(effects).then((lines) => [...notes, ...lines]), `Resumed epic "${epic.name}" after a restart.`);
+			void this.followUp(this.effects.apply(effects).then((lines) => [...notes, ...lines]), lead);
 		}
 	}
 
