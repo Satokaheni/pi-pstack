@@ -73,6 +73,7 @@ const FAILING_KINDS: ReadonlySet<StepKind> = new Set(["review", "check", "proof"
 /** Kinds that can take failed work back. */
 const FIXING_KINDS: ReadonlySet<StepKind> = new Set(["write", "plan", "spec"]);
 const ONE_PER_WORKFLOW: readonly StepKind[] = ["split", "issues", "curate"];
+const SIZES: readonly EpicSize[] = ["tiny", "small", "epic"];
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 export const agentsOf = (step: Step): string[] => (step.agent === undefined ? [] : typeof step.agent === "string" ? [step.agent] : step.agent);
@@ -239,6 +240,19 @@ export function workflowProblems(steps: Steps): string[] {
 	for (const s of steps.story) {
 		if (s.kind === "write" && s.purpose === "cleanup" && appliesTo(s, "tiny", true)) {
 			problems.push(`${s.id}: proof before cleanup (rule 3): a cleanup step can't run for size tiny, which has no proof; set its sizes to small and epic`);
+		}
+	}
+
+	// Failed work never moves to a step that doesn't run for the story.
+	for (const list of [steps.project, steps.story]) {
+		for (const step of list) {
+			const target = list.find((s) => s.id === step.onFail);
+			if (!target || target === step) continue;
+			const sizes = SIZES.filter((size) => appliesTo(step, size, true) && !appliesTo(target, size, true));
+			const riskyOnly = SIZES.some((size) => appliesTo(step, size, false) && appliesTo(target, size, true) && !appliesTo(target, size, false));
+			const where = `onFail "${target.id}" must run wherever ${step.id} runs`;
+			if (sizes.length > 0) problems.push(`${step.id}: ${where}, but it doesn't run for size ${sizes.join(" and ")}`);
+			if (riskyOnly) problems.push(`${step.id}: ${where}, but it runs only for risky stories`);
 		}
 	}
 

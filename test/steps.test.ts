@@ -216,7 +216,24 @@ test("refuses a missing, misplaced or wrong onFail", () => {
 
 test("a write step's onFail may name itself or an earlier write", () => {
 	assert.deepEqual(workflowProblems(changed(patch("story", "code", { onFail: "code" }))), []);
-	assert.deepEqual(workflowProblems(changed(patch("story", "code", { onFail: "tests" }))), []);
+	assert.deepEqual(workflowProblems(changed(patch("story", "deslop", { onFail: "tests" }))), []);
+});
+
+test("refuses an onFail target that doesn't run wherever its step runs", () => {
+	assert.deepEqual(workflowProblems(DEFAULT_STEPS), []);
+	const lintToPlan = changed(patch("story", "lint", { onFail: "plan" }), SMALL);
+	refused(lintToPlan, "lint", "onFail");
+	refused(lintToPlan, "lint", "tiny");
+	// A write step's own onFail names a target its failed test run goes to: the same rule holds.
+	refused(changed(patch("story", "code", { onFail: "tests" })), "code", "tiny");
+	const riskyFix = changed((steps) => {
+		insertBefore("story", "proof", { id: "harden", kind: "write", agent: "code-writer", when: "risky", sizes: ["small", "epic"] })(steps);
+		insertBefore("story", "proof", { id: "harden-review", kind: "review", agent: "code-reviewer", onFail: "harden", sizes: ["small", "epic"] })(steps);
+	});
+	refused(riskyFix, "harden-review", "onFail");
+	refused(riskyFix, "harden-review", "risky");
+	// sendBackTo is not held to the rule: the default code writer (every size) sends back to tests-review (small and epic).
+	assert.deepEqual(workflowProblems(changed(patch("story", "code", { sendBackTo: "tests-review" }))), []);
 });
 
 test("refuses a misplaced or wrong sendBackTo", () => {
