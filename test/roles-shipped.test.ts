@@ -5,11 +5,12 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "../extensions/pstack/frontmatter.ts";
 import { loadRoles } from "../extensions/pstack/roles.ts";
+import { agentsOf } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
 
 const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const stageRoles = Object.values(DEFAULT_WORKFLOW.roles).flat();
+const stageRoles = [...DEFAULT_WORKFLOW.steps.project, ...DEFAULT_WORKFLOW.steps.story].flatMap(agentsOf);
 
 test("every default stage role ships", () => {
 	const roles = loadRoles([pkgDir]);

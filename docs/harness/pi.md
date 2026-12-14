@@ -96,7 +96,7 @@ Agents must not merge, bypass a rule, or create, edit or delete a ruleset, and G
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: continue as if the loop passed, grant n more rounds (default 1), or drop it and block its dependents. `/story spec retry [n]\|pass` does the same for the spec loop. `retry` on a story at `pr` whose PR failed to open tries the PR again. |
 | `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
 
-Roles and `workflow.json` are looked up in `<repo>/.pi/pstack/`, then `~/.pi/agent/pstack/`, then `<pstack>`. The first found wins.
+Roles are looked up in `<repo>/.pi/pstack/`, then `~/.pi/agent/pstack/`, then `<pstack>`. The first found wins. The `workflow.json` files in those places layer instead: see the README's [Workflow file](../../README.md#workflow-file) section.
 
 ## setup-pstack
 

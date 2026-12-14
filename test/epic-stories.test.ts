@@ -21,7 +21,8 @@ import {
 } from "../extensions/pstack/epic.ts";
 import type { PlanResult } from "../extensions/pstack/results.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
-import { DEFAULT_WORKFLOW, type StageKey, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
+import { agentsOf, findStep, roundsOf } from "../extensions/pstack/steps.ts";
+import { DEFAULT_WORKFLOW, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
 import { withoutStep } from "./workflow-helpers.ts";
 
 const NOW = Date.UTC(2026, 11, 12, 9, 30);
@@ -49,13 +50,13 @@ const types = (effects: Effect[]): string[] => effects.map((e) => e.type);
 
 let runs = 0;
 
-function exit(state: EpicState, stage: StageKey, story: string | undefined, data: unknown, config = cfg): Step {
+function exit(state: EpicState, stage: string, story: string | undefined, data: unknown, config = cfg): Step {
 	assert.deepEqual(checkSpawn(state, config, stage, story, false), { ok: true }, `${stage} ${story ?? ""} should be allowed`);
 	const id = `r${++runs}`;
 	return recordExit(recordSpawn(state, stage, story, id), config, stage, story, id, { stage, data }, NOW);
 }
 
-function review(state: EpicState, stage: StageKey, story: string | undefined, normalized: NormalizedReview, config = cfg): Step {
+function review(state: EpicState, stage: string, story: string | undefined, normalized: NormalizedReview, config = cfg): Step {
 	assert.deepEqual(checkSpawn(state, config, stage, story, false), { ok: true }, `${stage} ${story ?? ""} should be allowed`);
 	const id = `r${++runs}`;
 	return recordReview(recordSpawn(state, stage, story, id), config, stage, story, id, normalized, NOW);
@@ -73,8 +74,8 @@ function running(stories: { id: string; dependsOn?: string[] }[], config = cfg):
 
 /** Feeds the story's current stage a passing result (and a passing test run after code and deslop). */
 function pass(state: EpicState, id: string, plan: PlanResult = localPlan, config = cfg): Step {
-	const stage = state.stories[id].stage as StageKey;
-	const data: Partial<Record<StageKey, unknown>> = {
+	const stage = state.stories[id].stage;
+	const data: Record<string, unknown> = {
 		impl: plan,
 		tests: { command: "npm test" },
 		code: {},
@@ -83,7 +84,7 @@ function pass(state: EpicState, id: string, plan: PlanResult = localPlan, config
 	};
 	if (stage === "interrogate") {
 		const effects: Effect[] = [];
-		for (const role of config.roles.interrogate) {
+		for (const role of agentsOf(findStep(config.steps, stage)!)) {
 			const runId = `r${++runs}`;
 			const out = recordReview(recordSpawn(state, stage, id, runId), config, stage, id, runId, passed, NOW, role);
 			state = out.state;
@@ -537,7 +538,7 @@ test("replan goes back to spec or split from approval", () => {
 
 /** Records an author run that left `detail` behind, at the story's current stage. */
 function uncommitted(state: EpicState, id: string, detail = "uncommitted changes in src/a.ts"): Step {
-	const stage = state.stories[id].stage as StageKey;
+	const stage = state.stories[id].stage;
 	const runId = `r${++runs}`;
 	return recordUncommitted(recordSpawn(state, stage, id, runId), cfg, stage, id, runId, detail);
 }
@@ -565,7 +566,7 @@ test("the test writer's uncommitted work counts a tests round, the deslopper's a
 
 test("at the limit the story is stuck with no draft PR, and retry gives the same author another round", () => {
 	let state = passUntil(running([{ id: "a" }]), "a", "deslop").state;
-	state.stories.a.rounds.code = cfg.maxRounds.code - 1;
+	state.stories.a.rounds.code = roundsOf(findStep(cfg.steps, "code")!) - 1;
 	const out = uncommitted(state, "a");
 	state = out.state;
 	assert.equal(state.stories.a.stage, "stuck");
@@ -579,7 +580,7 @@ test("at the limit the story is stuck with no draft PR, and retry gives the same
 	assert.equal(passedOn.state.stories.a.stage, "deslop");
 	assert.ok(types(passedOn.effects).includes("run-tests"), "passed work still gets its test run");
 	const testsStuck = passUntil(running([{ id: "b" }]), "b", "tests").state;
-	testsStuck.stories.b.rounds.tests = cfg.maxRounds.tests - 1;
+	testsStuck.stories.b.rounds.tests = roundsOf(findStep(cfg.steps, "tests")!) - 1;
 	const stuckTests = uncommitted(testsStuck, "b").state;
 	assert.equal(storyCommand(stuckTests, cfg, "b", "retry").state.stories.b.stage, "tests");
 	assert.equal(storyCommand(stuckTests, cfg, "b", "pass").state.stories.b.stage, "tests-review");
@@ -625,7 +626,7 @@ test("a none plan without a reason does not skip the proof", () => {
 // ---- runs that end with no result (M2) ----
 
 function noResult(state: EpicState, id: string): Step {
-	const stage = state.stories[id].stage as StageKey;
+	const stage = state.stories[id].stage;
 	const runId = `r${++runs}`;
 	return recordExit(recordSpawn(state, stage, id, runId), cfg, stage, id, runId, undefined, NOW);
 }

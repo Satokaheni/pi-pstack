@@ -300,31 +300,3 @@ export function agentProblems(steps: Steps, roles: ReadonlySet<string>): string[
 			.map((agent) => `${step.id}: agent ${agent} has no role file`),
 	);
 }
-
-const LEGACY_LOOPS = ["spec", "impl", "tests", "code", "proof", "thermo", "interrogate"] as const;
-type LegacyRoleKey = "spec" | "spec-review" | "split" | "issues" | "impl" | "impl-review" | "tests" | "tests-review" | "code" | "code-review" | "proof" | "deslop" | "thermo" | "curator";
-const LEGACY_ROLE_KEYS: readonly LegacyRoleKey[] = ["spec", "spec-review", "split", "issues", "impl", "impl-review", "tests", "tests-review", "code", "code-review", "proof", "deslop", "thermo", "curator"];
-
-export interface LegacyFields {
-	roles: Record<LegacyRoleKey, string> & { interrogate: string[] };
-	maxRounds: Record<(typeof LEGACY_LOOPS)[number], number>;
-	trackIssues: boolean;
-	interrogateRisky: boolean;
-	curator: boolean;
-}
-
-/**
- * Today's config fields, read off the steps, for the consumers that still use them.
- * A step the list lacks falls back to the default step of that id. Temporary: Task 7 deletes it.
- */
-export function legacyFields(steps: Steps): LegacyFields {
-	const step = (id: string) => findStep(steps, id) ?? stepOf(DEFAULT_STEPS, id);
-	const roles = Object.fromEntries(LEGACY_ROLE_KEYS.map((key) => [key, agentsOf(step(key))[0]])) as Record<LegacyRoleKey, string>;
-	return {
-		roles: { ...roles, interrogate: agentsOf(step("interrogate")) },
-		maxRounds: Object.fromEntries(LEGACY_LOOPS.map((loop) => [loop, roundsOf(step(loop))])) as LegacyFields["maxRounds"],
-		trackIssues: steps.project.some((s) => s.kind === "issues"),
-		interrogateRisky: findStep(steps, "interrogate") !== undefined,
-		curator: steps.project.some((s) => s.kind === "curate"),
-	};
-}

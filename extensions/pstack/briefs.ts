@@ -1,7 +1,7 @@
 // What the extension adds to a role's brief, and the texts it builds from epic state (status, PR summaries, curator diffs).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { storyTestCommand, type EpicState, type StoryState } from "./epic.ts";
+import { limitOf, storyTestCommand, type EpicState, type StoryState } from "./epic.ts";
 import type { Role } from "./roles.ts";
 import { agentsOf, failTarget, findStep, type Step as WorkflowStep, type StepKind, type Steps } from "./steps.ts";
 import { epicDir } from "./store.ts";
@@ -207,10 +207,10 @@ export function lineDiff(before: string, after: string): string {
 
 /** The epic tool's status: the epic, each story's stage, rounds, branch and PR, then what can start next. */
 export function epicStatus(state: EpicState, config: WorkflowConfig, folder: string, auto: boolean, next: string): string {
-	const rounds = (track: { rounds: Partial<Record<string, number>>; extraRounds: Partial<Record<string, number>> }) =>
+	const rounds = (track: EpicState | StoryState) =>
 		Object.entries(track.rounds)
 			.filter(([, n]) => (n ?? 0) > 0)
-			.map(([loop, n]) => `${loop} ${n}/${config.maxRounds[loop as keyof WorkflowConfig["maxRounds"]] + (track.extraRounds[loop] ?? 0)}`)
+			.map(([counter, n]) => `${counter} ${n}/${limitOf(state, track, counter)}`)
 			.join(", ");
 	const lines = [
 		`Epic "${state.name}", slug ${state.slug}, size ${state.size}, phase ${state.phase}, ${state.approved ? "approved" : "not approved"}, auto mode ${auto ? "on" : "off"}.`,

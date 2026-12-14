@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_STEPS, legacyFields } from "../extensions/pstack/steps.ts";
+import { agentsOf, DEFAULT_STEPS, findStep, roundsOf } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW, loadWorkflow, parseWorkflow } from "../extensions/pstack/workflow.ts";
 import { SMALL } from "./workflow-helpers.ts";
 
@@ -17,11 +17,10 @@ function tempDir(name: string, json?: unknown): string {
 	return dir;
 }
 
-test("the default config carries the default steps and their legacy view", () => {
+test("the default config carries the default steps", () => {
 	assert.equal(DEFAULT_WORKFLOW.version, 2);
 	assert.deepEqual(DEFAULT_WORKFLOW.steps, DEFAULT_STEPS);
-	const { roles, maxRounds, trackIssues, interrogateRisky, curator } = DEFAULT_WORKFLOW;
-	assert.deepEqual({ roles, maxRounds, trackIssues, interrogateRisky, curator }, legacyFields(DEFAULT_STEPS));
+	for (const key of ["roles", "maxRounds", "trackIssues", "interrogateRisky", "curator"]) assert.ok(!(key in DEFAULT_WORKFLOW), key);
 });
 
 test("partial file keeps defaults", () => {
@@ -29,7 +28,7 @@ test("partial file keeps defaults", () => {
 	assert.equal(config.maxParallelStories, 5);
 	assert.equal(config.autoMode, false);
 	assert.deepEqual(config.steps, DEFAULT_STEPS);
-	assert.equal(config.maxRounds.code, 3);
+	assert.equal(roundsOf(findStep(config.steps, "code")!), 3);
 });
 
 test("bad field names its path", () => {
@@ -48,7 +47,7 @@ test("a file's step list replaces the default whole, and nested settings merge",
 	assert.deepEqual(config.steps.story, SMALL.story);
 	assert.deepEqual(config.steps.project, DEFAULT_STEPS.project);
 	assert.deepEqual(config.sandboxes, { a: ["x"] });
-	assert.equal(config.roles.code, "coder");
+	assert.deepEqual(agentsOf(findStep(config.steps, "code")!), ["coder"]);
 });
 
 test("package workflow.json equals defaults", () => {
@@ -121,7 +120,7 @@ test("a repo file inherits the machine's steps", () => {
 	assert.equal(config.autoMode, true);
 	assert.deepEqual(config.steps.story.map((s) => s.id), SMALL.story.map((s) => s.id));
 	assert.deepEqual(config.steps.project, SMALL.project);
-	assert.equal(config.trackIssues, false);
+	assert.ok(!config.steps.project.some((s) => s.kind === "issues"));
 });
 
 test("a repo file's story list replaces the machine's whole", () => {

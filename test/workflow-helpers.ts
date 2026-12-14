@@ -1,4 +1,4 @@
-import { legacyFields, type Step, type Steps } from "../extensions/pstack/steps.ts";
+import type { Step, Steps } from "../extensions/pstack/steps.ts";
 import type { WorkflowConfig } from "../extensions/pstack/workflow.ts";
 
 /** The design's "small imported workflow": plan, code, a lint check, one review, proof and the PR. */
@@ -15,8 +15,7 @@ export const SMALL: Steps = {
 };
 
 export function withSteps(config: WorkflowConfig, steps: Steps): WorkflowConfig {
-	const copy = structuredClone(steps);
-	return { ...config, steps: copy, ...legacyFields(copy) };
+	return { ...config, steps: structuredClone(steps) };
 }
 
 export function withoutStep(config: WorkflowConfig, id: string): WorkflowConfig {

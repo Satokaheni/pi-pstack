@@ -11,7 +11,7 @@ import {
 	type EpicState,
 } from "../extensions/pstack/epic.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
-import { DEFAULT_WORKFLOW, type StageKey, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
+import { DEFAULT_WORKFLOW, type WorkflowConfig } from "../extensions/pstack/workflow.ts";
 import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import { withoutStep } from "./workflow-helpers.ts";
 
@@ -33,14 +33,14 @@ const notices = (effects: Effect[]): string[] =>
 let runs = 0;
 
 /** Spawn a stage (asserting checkSpawn allows it), then record its exit with `data`. */
-function run(state: EpicState, stage: StageKey, data: unknown, config = cfg) {
+function run(state: EpicState, stage: string, data: unknown, config = cfg) {
 	const check = checkSpawn(state, config, stage, undefined, false);
 	assert.deepEqual(check, { ok: true }, `${stage} should be allowed`);
 	const id = `r${++runs}`;
 	return recordExit(recordSpawn(state, stage, undefined, id), config, stage, undefined, id, { stage, data }, NOW);
 }
 
-function review(state: EpicState, stage: StageKey, normalized: NormalizedReview, config = cfg) {
+function review(state: EpicState, stage: string, normalized: NormalizedReview, config = cfg) {
 	const check = checkSpawn(state, config, stage, undefined, false);
 	assert.deepEqual(check, { ok: true }, `${stage} should be allowed`);
 	const id = `r${++runs}`;

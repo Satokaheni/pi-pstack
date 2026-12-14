@@ -64,7 +64,7 @@ Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagen
 
 By default the main Pi agent is an orchestrator. When you ask for a code change, it sizes the work, plans it with role subagents, splits an epic into stories, orders them in waves, and runs each story through review loops. Each role runs on the model its role file names, so cheap models write the code and a model from another family reviews it. The orchestrator never edits code itself, and nothing in pstack ever merges a pull request. You merge. See [Merging stays with you](#merging-stays-with-you) for how pstack keeps agents from merging and what it cannot promise.
 
-The flow:
+The default flow (a [workflow file](#workflow-file) can change it):
 
 1. **Size.** Tiny work (a typo, a one-line value) goes straight to Code Writer and Code Reviewer. Small work is one story. An epic gets the full flow.
 2. **Spec.** Spec Planner and Spec Reviewer, up to 3 rounds. Then the Story Splitter returns stories and dependencies, and pstack orders them in waves.
@@ -157,13 +157,15 @@ EOF
 
 ### Roles and workflow files
 
-Each role is a Markdown file in `agents/`. The frontmatter sets `model` (a full `provider/id`), `thinking`, `readonly`, `kind` and `skills`, and the body holds the instructions. `workflow.json` names the role for each stage and sets the round limits, `maxParallelStories`, the `autoMode` default, the test command, the allowed `sandboxes`, the `trackIssues`, `interrogateRisky` and `curator` switches, `orchestratorAllowTools` (extra tools, such as read-only MCP tools, the orchestrator may use), and `rubberDuck` (the duck role for each orchestrator provider).
+Each role is a Markdown file in `agents/`. The frontmatter sets `model` (a full `provider/id`), `thinking`, `readonly`, `kind` and `skills`, and the body holds the instructions. `workflow.json` lists the steps each epic and story runs, with the role for each step and its round limit (see [Workflow file](#workflow-file)). It also sets `maxParallelStories`, the `autoMode` default, the test command, the allowed `sandboxes`, `orchestratorAllowTools` (extra tools, such as read-only MCP tools, the orchestrator may use), and `rubberDuck` (the duck role for each orchestrator provider).
 
-pstack looks for each role, and for `workflow.json`, in three places. The first one found wins:
+pstack looks for roles and `workflow.json` in three places:
 
 1. `<repo>/.pi/pstack/`
 2. `~/.pi/agent/pstack/`
 3. this package
+
+For a role, the first one found wins. `workflow.json` files layer instead: see [Workflow file](#workflow-file).
 
 To change a role's model, copy its file, such as `agents/code-writer.md`, to `~/.pi/agent/pstack/agents/code-writer.md` and edit `model:` and `thinking:`. If Pi cannot run that model, the spawn fails with a message naming the role and the model. It never falls back to another model. `PSTACK_SUBAGENT_MODEL` still overrides every role.
 
@@ -179,6 +181,101 @@ To change a role's model, copy its file, such as `agents/code-writer.md`, to `~/
 | story-splitter, runtime-prover, deslopper, curator | anthropic/claude-sonnet-5 | medium |
 
 Epic state and lessons live in `.pi/pstack/` in the main checkout. pstack adds that folder to `.git/info/exclude`, so it stays on your machine.
+
+## Workflow file
+
+`workflow.json` says which steps an epic runs, in what order, and who does each one. The package's [`workflow.json`](workflow.json) is the default, and it runs the flow described in [The orchestrator](#the-orchestrator).
+
+The file has `"version": 2` and two step lists. `project` steps run once per epic. `story` steps run for each story, in waves. The other settings (`maxParallelStories`, `autoMode`, `testCommand`, `sandboxes`, `lessonsPerBrief`, `orchestratorAllowTools`, `rubberDuck`) sit at the top level.
+
+Each step has:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Unique name, in lowercase letters, digits and dashes. Shown on the dashboard and stored in the epic. |
+| `kind` | One of the kinds below. It decides what the step's result looks like and what pstack does around it. |
+| `agent` | The role that does the step, by role file name. A review step can name a list of roles, and then every one must pass. Approval, check and pr steps have no agent. |
+| `onFail` | For review, check and proof steps: the earlier step a failure sends the work back to. For write steps (optional, default the step itself): where a failed test run or uncommitted work after this step goes. |
+| `rounds` | The loop limit, default 3. Past it, the story is stuck. See "Round counters" below. |
+| `afterFix` | For review, check and proof steps. `"walk"` (default): after a fix, the story walks forward through every step again. `"return"`: once the fix's test run passes, the story goes straight back to the step that failed. |
+| `tested` | For write steps: pstack runs the tests after the step, and a failure goes to the step's `onFail`. |
+| `purpose` | For write steps: `"tests"`, `"code"` (default) or `"cleanup"`. A tests writer reports the test command, which the story uses when `testCommand` is `"detect"`. A code writer may send the work back once (see `sendBackTo`). A cleanup writer reports a summary and must come after the proof. |
+| `rerunTests` | For review steps: pstack reruns the tests before it takes the verdict. |
+| `sizes` | The epic sizes the step runs for: `tiny`, `small`, `epic`. Default: all. |
+| `when` | `"risky"`: the step runs only for stories marked risky. |
+| `command` | For check steps: the command to run. |
+| `sendBackTo` | For code writers: an earlier review step whose author this writer may send the work back to once, saying its input is wrong. It counts as a failure of that review. |
+
+**Round counters.** Each failure uses one round of one step's `rounds`. A failure at a step with `afterFix: "return"` uses that step's own rounds. Any other failure uses the rounds of the step the work goes back to. In the default file, code review, failed test runs and Deslop failures all count against `code`, while proof, thermo and interrogate each count on their own.
+
+### Step kinds
+
+Project steps run in order before the stories, except a `curate` step, which runs after every story has settled.
+
+| Kind | List | What it is | Result |
+| --- | --- | --- | --- |
+| `spec` | project | An agent writes the spec. | A summary |
+| `review` | both | An agent (or several) passes the work on or sends it back to `onFail`. | A verdict |
+| `split` | project | An agent splits the epic into stories and waves. | Stories |
+| `approval` | project | Waits for your OK, unless auto mode is on. | None |
+| `issues` | project | An agent writes GitHub issues. The only kind that gets your GitHub credentials. | Issues |
+| `curate` | project | An agent proposes lesson and role edits at the end. It must be the last project step. | Edits |
+| `plan` | story | An agent plans the story, including how it will be proven. | A plan |
+| `write` | story | An agent changes code and commits. Uncommitted work is refused. | Optional send-back |
+| `check` | story | pstack runs `command` in the story's worktree, with the test runs' timeout. Exit 0 passes. Otherwise the output goes to `onFail` as the failure. No agent. | Exit code and output |
+| `proof` | story | An agent proves the change runs, using the plan's method. | A proof |
+| `pr` | story | pstack pushes the branch and opens the PR. | None |
+
+A workflow has at most one `split`, one `issues` and one `curate` step. No kind merges a PR. A workflow with no `split` step runs tiny and small changes only.
+
+### Example: a small workflow
+
+```json
+{
+  "version": 2,
+  "project": [{ "id": "approval", "kind": "approval", "sizes": ["small", "epic"] }],
+  "story": [
+    { "id": "plan", "kind": "plan", "agent": "planner", "sizes": ["small", "epic"], "rounds": 2 },
+    { "id": "code", "kind": "write", "agent": "coder", "tested": true, "rounds": 3 },
+    { "id": "lint", "kind": "check", "command": "npm run lint", "onFail": "code" },
+    { "id": "review", "kind": "review", "agent": "reviewer", "onFail": "code", "rerunTests": true },
+    { "id": "proof", "kind": "proof", "agent": "runtime-prover", "onFail": "code", "afterFix": "return", "sizes": ["small", "epic"] },
+    { "id": "pr", "kind": "pr" }
+  ]
+}
+```
+
+A story plans, codes, passes `npm run lint` and one review, proves the change runs, and opens its PR. The plan and proof steps are there because the safety rules require them. `planner`, `coder` and `reviewer` need role files. With no `split` step, this workflow runs tiny and small changes only.
+
+### Safety rules
+
+pstack checks these rules when it loads the file. A file that breaks one is refused: the error names the file, the step and the rule, and no epic starts until it is fixed. No setting turns a rule off.
+
+1. **No merging.** No kind merges. The merge guard, the credential-free environment and the push rules don't read this file.
+2. **Proof before the PR.** For `small` and `epic`, the story list has a `plan` step and then a `proof` step, both before `pr`. `tiny` has no plan and no proof.
+3. **Proof before cleanup.** Every cleanup write step comes after a proof step that runs, for every size and for risky stories and the rest. A cleanup step can't run for `tiny`, which has no proof.
+4. **No harness without proof.** The [runtime proof](#the-orchestrator) rules live in the plan and proof kinds, and the file can't change them.
+5. **Approval before code.** The project list has exactly one `approval` step, and it runs for `small` and `epic`. The `split` step comes before it, and the `issues` step after it. For `epic`, no story step runs before approval. For `small`, the plan step and the review steps right after it that send work back to it run first, because the approval report is the story's plan.
+6. **Credentials only for the issues kind.** No other step gets your GitHub login, whatever role it names.
+7. **Decisions go through the rubber duck.** This is not a step, and the file can't change it.
+8. **The file is never an agent's to change.** A Curator edit names a role and writes only that role's file, so an edit aimed at a workflow file is refused as an unknown role.
+
+pstack also checks that:
+
+- every `onFail` names an earlier `write`, `plan` or `spec` step in the same list (a write step may name itself), and that step runs wherever this one runs: for every size, and for risky stories and the rest;
+- every `sendBackTo` names an earlier review step;
+- `pr` is the last story step, appears exactly once, and has no `sizes`;
+- `when` is not set on project, plan or pr steps;
+- `rounds` is at least 1, `sizes` is not empty, and no agent name is empty;
+- each field appears only on the kinds the table above names.
+
+When an epic starts, pstack also checks that every agent the workflow names has a role file, and refuses to start the epic if one doesn't.
+
+### Layers and running epics
+
+- **Files layer.** The package default comes first, then `~/.pi/agent/pstack/workflow.json`, then the repo's `.pi/pstack/workflow.json`, each over the one before. Settings merge field by field. The `project` and `story` lists replace whole: a file that has one replaces that list, and a file without it keeps the list below it. So a repo can turn on `autoMode` and keep the machine's steps. The rules run on the merged result, and an error names every file used, most specific first.
+- **An epic keeps the steps it started with.** It stores a copy of the workflow, so editing the file mid-epic changes only new epics. While an epic is active, the orchestrator is shown that epic's copy.
+- **The old format is refused.** A file with `roles`, `maxRounds` or the `trackIssues`, `interrogateRisky` and `curator` switches won't load. Move each into the steps: a role becomes a step's `agent`, a round limit its `rounds`, and a switch whether the step is in the list. `interrogateRisky` is the `interrogate` review step with `"when": "risky"`.
 
 ## Cheap test runs
 

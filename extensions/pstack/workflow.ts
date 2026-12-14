@@ -2,30 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { DEFAULT_STEPS, legacyFields, type LegacyFields, type Steps, workflowProblems } from "./steps.ts";
-
-export type StageKey =
-	| "spec"
-	| "spec-review"
-	| "split"
-	| "issues"
-	| "impl"
-	| "impl-review"
-	| "tests"
-	| "tests-review"
-	| "code"
-	| "code-review"
-	| "proof"
-	| "deslop"
-	| "thermo"
-	| "interrogate"
-	| "curator";
+import { DEFAULT_STEPS, type Steps, workflowProblems } from "./steps.ts";
 
 /** The rubber duck's stage: outside the epic, never gated by approval, no loop. */
 export const DUCK_STAGE = "duck";
-
-/** Every stage a role subagent can submit a result for: the epic's stages and the rubber duck. */
-export type ResultStage = StageKey | typeof DUCK_STAGE;
 
 const Size = Type.Union([Type.Literal("tiny"), Type.Literal("small"), Type.Literal("epic")]);
 
@@ -75,8 +55,8 @@ const WorkflowFileSchema = Type.Object({
 
 type WorkflowFile = Static<typeof WorkflowFileSchema>;
 
-/** The loaded workflow. The legacy fields come from the steps, never from a file. */
-export type WorkflowConfig = Omit<WorkflowFile, "project" | "story"> & { steps: Steps } & LegacyFields;
+/** The loaded workflow. */
+export type WorkflowConfig = Omit<WorkflowFile, "project" | "story"> & { steps: Steps };
 
 const DEFAULT_FILE: WorkflowFile = {
 	version: 2,
@@ -93,7 +73,7 @@ const DEFAULT_FILE: WorkflowFile = {
 function toConfig(file: WorkflowFile): WorkflowConfig {
 	const { project, story, ...settings } = structuredClone(file);
 	const steps: Steps = { project, story };
-	return { ...settings, steps, ...legacyFields(steps) };
+	return { ...settings, steps };
 }
 
 export const DEFAULT_WORKFLOW: WorkflowConfig = toConfig(DEFAULT_FILE);

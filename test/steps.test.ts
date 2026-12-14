@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	agentProblems,
+	agentsOf,
 	appliesTo,
 	counterFor,
 	DEFAULT_STEPS,
 	failTarget,
 	findStep,
-	legacyFields,
 	phaseOf,
 	resultKindOf,
+	roundsOf,
 	type Step,
 	type Steps,
 	workflowProblems,
@@ -63,44 +64,30 @@ test("default steps pass every rule", () => {
 	assert.deepEqual(workflowProblems(DEFAULT_STEPS), []);
 });
 
-test("the legacy view of the default matches today", () => {
-	assert.deepEqual(legacyFields(DEFAULT_STEPS), {
-		roles: {
-			spec: "spec-planner",
-			"spec-review": "spec-reviewer",
-			split: "story-splitter",
-			issues: "issue-writer",
-			impl: "impl-planner",
-			"impl-review": "impl-reviewer",
-			tests: "test-writer",
-			"tests-review": "test-reviewer",
-			code: "code-writer",
-			"code-review": "code-reviewer",
-			proof: "runtime-prover",
-			deslop: "deslopper",
-			thermo: "thermonuclear-reviewer",
-			interrogate: ["interrogator-a", "interrogator-b"],
-			curator: "curator",
-		},
-		maxRounds: { spec: 3, impl: 3, tests: 3, code: 3, proof: 3, thermo: 3, interrogate: 2 },
-		trackIssues: true,
-		interrogateRisky: true,
-		curator: true,
+test("the default steps' agents and rounds match today", () => {
+	const agents = Object.fromEntries([...DEFAULT_STEPS.project, ...DEFAULT_STEPS.story].map((s) => [s.id, agentsOf(s)]));
+	assert.deepEqual(agents, {
+		spec: ["spec-planner"],
+		"spec-review": ["spec-reviewer"],
+		split: ["story-splitter"],
+		approval: [],
+		issues: ["issue-writer"],
+		curator: ["curator"],
+		impl: ["impl-planner"],
+		"impl-review": ["impl-reviewer"],
+		tests: ["test-writer"],
+		"tests-review": ["test-reviewer"],
+		code: ["code-writer"],
+		"code-review": ["code-reviewer"],
+		proof: ["runtime-prover"],
+		deslop: ["deslopper"],
+		thermo: ["thermonuclear-reviewer"],
+		interrogate: ["interrogator-a", "interrogator-b"],
+		pr: [],
 	});
-});
-
-test("the legacy view follows removed and patched steps", () => {
-	const legacy = legacyFields(changed((s) => {
-		remove("project", "issues")(s);
-		remove("project", "curator")(s);
-		remove("story", "interrogate")(s);
-		patch("story", "code", { rounds: 5, agent: "my-coder" })(s);
-	}));
-	assert.equal(legacy.trackIssues, false);
-	assert.equal(legacy.curator, false);
-	assert.equal(legacy.interrogateRisky, false);
-	assert.equal(legacy.maxRounds.code, 5);
-	assert.equal(legacy.roles.code, "my-coder");
+	const rounds = Object.fromEntries(["spec", "impl", "tests", "code", "proof", "thermo", "interrogate"].map((id) => [id, roundsOf(findStep(DEFAULT_STEPS, id)!)]));
+	assert.deepEqual(rounds, { spec: 3, impl: 3, tests: 3, code: 3, proof: 3, thermo: 3, interrogate: 2 });
+	assert.equal(findStep(DEFAULT_STEPS, "interrogate")?.when, "risky");
 });
 
 test("the design's small example loads", () => {
