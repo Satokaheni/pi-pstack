@@ -143,7 +143,7 @@ export function freshDirs(): void {
 	mkdirSync(dirs.home);
 	mkdirSync(dirs.wt);
 	git(dirs.repo, "init", "-q");
-	for (const name of ["PSTACK_STAGE", "PSTACK_SUBAGENT_MODEL", "PSTACK_SUBAGENT_ID", "PSTACK_DEPTH", "PSTACK_READONLY_HELPER", "PSTACK_ROLE", "PSTACK_STORY", "PSTACK_FORCE_MODEL", "PSTACK_FORCE_THINKING"]) {
+	for (const name of ["PSTACK_STAGE", "PSTACK_RESULT", "PSTACK_SUBAGENT_MODEL", "PSTACK_SUBAGENT_ID", "PSTACK_DEPTH", "PSTACK_READONLY_HELPER", "PSTACK_ROLE", "PSTACK_STORY", "PSTACK_FORCE_MODEL", "PSTACK_FORCE_THINKING"]) {
 		delete process.env[name];
 	}
 }

@@ -57,11 +57,12 @@ test("the extension's own git and gh calls keep the saved credentials; model-wri
 });
 
 test("subagents start without credentials; only a credentialed spawn keeps them", () => {
-	const base = { PATH: "/bin", GH_TOKEN: "t", PSTACK_ROLE: "x", PSTACK_STAGE: "code" };
+	const base = { PATH: "/bin", GH_TOKEN: "t", PSTACK_ROLE: "x", PSTACK_STAGE: "code", PSTACK_RESULT: "issues" };
 	const plain = childEnv("a1", { label: "l", agent: "general", prompt: "", cwd: ".", readonly: true, background: false, depth: 0 }, base, "/empty");
 	assert.equal(plain.GH_TOKEN, undefined);
 	assert.equal(plain.GH_CONFIG_DIR, "/empty");
 	assert.equal(plain.PSTACK_ROLE, undefined);
+	assert.equal(plain.PSTACK_RESULT, undefined, "a role run's helper submits no result and gets no issue writer rules");
 	assert.equal(plain.PSTACK_FORCE_MODEL, undefined, "a main-session helper picks its model");
 	assert.equal(plain.PSTACK_SUBAGENT_ID, "a1");
 	const role = childEnv(

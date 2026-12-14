@@ -119,6 +119,7 @@ export function childEnv(id: string, options: SpawnOptions, base: NodeJS.Process
 		// A role run's helpers are not role runs: only `env` sets these.
 		PSTACK_ROLE: undefined,
 		PSTACK_STAGE: undefined,
+		PSTACK_RESULT: undefined,
 		PSTACK_STORY: undefined,
 		PSTACK_READONLY_HELPER: undefined,
 		...(options.role ? { PSTACK_FORCE_MODEL: options.model ?? "", PSTACK_FORCE_THINKING: options.thinking ?? "" } : {}),

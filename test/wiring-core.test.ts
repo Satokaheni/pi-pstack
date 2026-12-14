@@ -261,7 +261,7 @@ test("a non-shell tool that merges or deletes a branch is refused in every sessi
 });
 
 test("the issue writer's bash runs only its gh commands; its read tools stay", async () => {
-	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "issues", PSTACK_ROLE: "issue-writer" });
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "issues", PSTACK_RESULT: "issues", PSTACK_ROLE: "issue-writer" });
 	const { start, emit, ctx } = setup();
 	await start();
 	for (const cmd of ["git status", "gh pr list", "gh issue list | head", "gh auth token", "gh issue list | sh"]) {
@@ -281,6 +281,19 @@ test("the issue writer's bash runs only its gh commands; its read tools stay", a
 		assert.equal(blocked?.block, true, name);
 		assert.match(blocked?.reason ?? "", /issue writer/, name);
 	}
+});
+
+test("the issue writer's rules follow the step's result kind, not its id", async () => {
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "tickets", PSTACK_RESULT: "issues", PSTACK_ROLE: "issue-writer" });
+	const tickets = setup();
+	await tickets.start();
+	assert.equal(((await tickets.emit("tool_call", toolCall("edit", {}), tickets.ctx)) as { block: boolean }).block, true);
+	assert.equal(((await tickets.emit("tool_call", toolCall("bash", { command: "git status" }), tickets.ctx)) as { block: boolean }).block, true);
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a6", PSTACK_STAGE: "issues", PSTACK_RESULT: "code", PSTACK_ROLE: "code-writer" });
+	const code = setup();
+	await code.start();
+	assert.equal(await code.emit("tool_call", toolCall("edit", {}), code.ctx), undefined);
+	assert.equal(await code.emit("tool_call", toolCall("bash", { command: "git status" }), code.ctx), undefined);
 });
 
 test("the issue writer is the one role spawned with the user's GitHub credentials", async () => {
@@ -336,6 +349,7 @@ test("a role subagent's task starts only read-only helpers on the role's own mod
 		PSTACK_SUBAGENT_ID: "a7",
 		PSTACK_DEPTH: "1",
 		PSTACK_STAGE: "proof",
+		PSTACK_RESULT: "proof",
 		PSTACK_ROLE: "runtime-prover",
 		PSTACK_STORY: "s1",
 		PSTACK_FORCE_MODEL: "anthropic/claude-haiku-4-5",

@@ -10,6 +10,7 @@ import {
 	approve,
 	checkSpawn,
 	commitsWork,
+	phaseAfter,
 	recordExit,
 	recordReview,
 	recordSpawn,
@@ -17,6 +18,7 @@ import {
 	replan,
 	setRisky,
 	startEpic,
+	stepForPhase,
 	storyCommand,
 	storyOf,
 	waitingOnMerge,
@@ -34,7 +36,7 @@ import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts"
 import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
-import { agentsOf, findStep, resultKindOf } from "./steps.ts";
+import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, type Step as WorkflowStep } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 import { ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
 import { DEFAULT_WORKFLOW, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
@@ -259,7 +261,7 @@ export class Orchestrator {
 			const s = epic.stories[id];
 			if (s.testsPending) effects.push({ type: "run-tests", story: id });
 			else if (s.checkPending) effects.push({ type: "run-check", story: id, step: s.stage });
-			else if (s.stage === "pr") effects.push({ type: "open-pr", story: id, draft: false });
+			else if (findStep(epic.steps, s.stage)?.kind === "pr") effects.push({ type: "open-pr", story: id, draft: false });
 		}
 		if (effects.length > 0 || notes.length > 0) {
 			void this.followUp(this.effects.apply(effects).then((lines) => [...notes, ...lines]), `Resumed epic "${epic.name}" after a restart.`);
@@ -333,6 +335,21 @@ export class Orchestrator {
 		return [this.report(finished), "", "## pstack", ...lines, this.next()].join("\n");
 	}
 
+	/**
+	 * The step a spawn of `role` runs, from the epic's own steps: the step the story (or the epic, for project steps) is at
+	 * when the role is one of its agents, else the first step that names the role, which checkSpawn then refuses as out of order.
+	 * Undefined when no step names the role.
+	 */
+	private stepToRun(role: string, story: string | undefined): string | undefined {
+		const state = this.epic;
+		const candidates = stepsOfRole(state?.steps ?? this.config.steps, role);
+		if (!state) return candidates[0];
+		const approvalAt = state.steps.project.findIndex((step) => step.kind === "approval");
+		const phase = state.phase === "awaiting-approval" ? phaseAfter(state, approvalAt) : state.phase;
+		const at = story === undefined ? stepForPhase(state, phase)?.id : state.stories[story]?.stage;
+		return at !== undefined && candidates.includes(at) ? at : candidates[0];
+	}
+
 	/** Checks a role spawn and starts it. Spawns run one at a time, so two calls cannot both pass the same check. */
 	private async spawnRole(params: RoleTaskParams, ctx: Ctx): Promise<string | { run: SubagentRun; started: string }> {
 		const given = (["model", "readonly", "subagent_type", "worktree", "base_branch", "cwd"] as const).filter((key) => params[key] !== undefined);
@@ -348,8 +365,13 @@ export class Orchestrator {
 			return `pstack configuration error: ${errorText(error)}`;
 		}
 		const { config, roles } = settings;
-		const stage = stepsOfRole(config.steps, params.role)[0];
-		if (!stage) return `Role ${params.role} has no stage in workflow.json. Stage roles: ${Object.values(config.roles).flat().join(", ")}.`;
+		// The epic runs its own copy of the steps, so a workflow.json edited mid-epic changes nothing here.
+		const steps = this.epic?.steps ?? config.steps;
+		const stage = this.stepToRun(params.role, params.story);
+		if (!stage) {
+			const agents = [...new Set([...steps.project, ...steps.story].flatMap(agentsOf))];
+			return `Role ${params.role} has no step in the workflow. Step agents: ${agents.join(", ")}.`;
+		}
 		const role = roles.get(params.role);
 		if (!role) return `No role file defines ${params.role}. Looked in ${this.dirs().map((dir) => join(dir, "agents")).join(", ")}.`;
 		let choice: ReturnType<typeof resolveRoleModel>;
@@ -394,8 +416,9 @@ export class Orchestrator {
 		}
 		const spawned = story === undefined ? undefined : state.stories[story];
 		const testCommand = spawned ? resolveTestCommand(config, spawned, spawned.worktree) : undefined;
-		if (stage === "proof" && story !== undefined) mkdirSync(join(epicDir(root, state.slug), "proof", story), { recursive: true });
-		if (stage === "impl") mkdirSync(join(epicDir(root, state.slug), "plans"), { recursive: true });
+		const step = findStep(state.steps, stage) as WorkflowStep;
+		if (step.kind === "proof" && story !== undefined) mkdirSync(join(epicDir(root, state.slug), "proof", story), { recursive: true });
+		if (step.kind === "plan") mkdirSync(join(epicDir(root, state.slug), "plans"), { recursive: true });
 		const facts = extensionFacts({
 			state,
 			config,
@@ -422,9 +445,10 @@ export class Orchestrator {
 			agentPrompt: rolePrompt(role, this.pkgDir, lessons),
 			worktree: worktree && { branch: worktree.branch, dir: worktree.dir },
 			depth: 0,
-			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: stage, PSTACK_STORY: story ?? "" },
-			// The issue writer creates the issues, so it is the one role with the user's GitHub credentials; its bash is allowlisted.
-			credentials: stage === "issues" ? true : undefined,
+			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: stage, PSTACK_RESULT: resultKindOf(step) ?? "", PSTACK_STORY: story ?? "" },
+			// An issues step creates the issues, so it is the one step with the user's GitHub credentials, whatever role it names;
+			// its bash is allowlisted.
+			credentials: step.kind === "issues" ? true : undefined,
 			role: role.name,
 			story,
 			stage,
@@ -527,14 +551,16 @@ export class Orchestrator {
 	epicTool(params: EpicToolParams, ctx: ExtensionContext): string {
 		const root = this.root(ctx.cwd);
 		if (!root) return "The epic tool needs a git repository: the epic lives in its main checkout.";
+		let roles: Map<string, Role>;
 		try {
-			this.settings();
+			roles = this.settings().roles;
 		} catch (error) {
-			return `pstack configuration error: ${errorText(error)}`;
+			const refused = params.action === "start" ? "Refused: no epic was started. " : "";
+			return `${refused}pstack configuration error: ${errorText(error)}`;
 		}
 		switch (params.action) {
 			case "start":
-				return this.startEpic(root, params);
+				return this.startEpic(root, params, new Set(roles.keys()));
 			case "status":
 				return this.epic ? epicStatus(this.epic, this.config, epicDir(root, this.epic.slug), this.auto(), this.next()) : "No active epic.";
 			case "flag_risky": {
@@ -546,14 +572,22 @@ export class Orchestrator {
 					return errorText(error);
 				}
 				if (!params.risky) return `Story ${params.story} is no longer flagged risky.`;
-				const skipped = this.epic.size === "tiny" || !this.config.interrogateRisky || this.config.roles.interrogate.length === 0;
-				return `Story ${params.story} is flagged risky.${skipped ? " The interrogate stage is off for this epic, so nothing changes." : ` After thermo it goes to ${this.config.roles.interrogate.join(" and ")}.`}`;
+				const size = this.epic.size;
+				const risky = this.epic.steps.story.filter((step) => step.when === "risky" && appliesTo(step, size, true));
+				if (risky.length === 0) return `Story ${params.story} is flagged risky. This epic's workflow has no risky-only step for a ${size} change, so nothing changes.`;
+				return `Story ${params.story} is flagged risky, so it also runs ${risky.map((step) => `${step.id} (${agentsOf(step).join(" and ")})`).join(", ")}.`;
 			}
 		}
 	}
 
-	private startEpic(root: string, params: EpicToolParams): string {
+	private startEpic(root: string, params: EpicToolParams, roles: ReadonlySet<string>): string {
 		if (!params.name?.trim() || !params.size) return "epic start needs name and size (tiny, small or epic).";
+		const { steps } = this.config;
+		if (params.size === "epic" && !steps.project.some((step) => step.kind === "split" && appliesTo(step, "epic", false))) {
+			return "This workflow has no split step, so it runs tiny and small changes only.";
+		}
+		const problems = agentProblems(steps, roles);
+		if (problems.length > 0) return `Refused: the workflow names agents with no role file, so no epic was started: ${problems.join("; ")}.`;
 		const active = this.epic && this.epic.phase !== "done" ? this.epic : loadActiveEpic(root).epic;
 		if (active) {
 			return `Refused: epic "${active.name}" (${active.slug}) is still active, at ${active.phase}. One epic per repository at a time: finish it, or ask the user to drop its stories.`;
@@ -663,7 +697,7 @@ export class Orchestrator {
 		const state = this.requireEpic(ctx);
 		if (!state) return;
 		const before = storyOf(state, id);
-		if (action === "retry" && before?.stage === "pr" && (!before.prUrl || before.draft)) {
+		if (action === "retry" && before && findStep(state.steps, before.stage)?.kind === "pr" && (!before.prUrl || before.draft)) {
 			// The story passed every stage but its PR failed to open (or to leave draft): try the PR again.
 			ctx.ui.notify(`Story ${id}: trying its PR again.`, "info");
 			void this.followUp(this.effects.apply([{ type: "open-pr", story: id, draft: false }]), `The user ran /story ${args.trim()}.`);
@@ -712,12 +746,14 @@ export class Orchestrator {
 
 	replanCommand(args: string, ctx: ExtensionContext): void {
 		const to = args.trim().toLowerCase();
-		if (to !== "spec" && to !== "split") {
-			ctx.ui.notify("Use /replan spec or /replan split, while the plan awaits approval.", "warning");
-			return;
-		}
 		const state = this.requireEpic(ctx);
 		if (!state) return;
+		const targets = replanTargets(state.steps);
+		if (!targets.includes(to)) {
+			const use = targets.length > 0 ? `Use ${targets.map((id) => `/replan ${id}`).join(" or ")}, while the plan awaits approval.` : "This epic's workflow has no spec or split step before approval to go back to.";
+			ctx.ui.notify(use, "warning");
+			return;
+		}
 		try {
 			this.commit(replan(state, to));
 		} catch (error) {

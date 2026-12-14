@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
-import type { EpicState } from "../extensions/pstack/epic.ts";
+import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
+import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
 import { ALL_MODELS, dirs, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
@@ -90,11 +91,12 @@ test("the main checkout excludes .pi/pstack/ as soon as the session starts, befo
 });
 
 test("submit_result only in staged subagents", () => {
-	process.env.PSTACK_STAGE = "code-review";
+	Object.assign(process.env, { PSTACK_STAGE: "code-review", PSTACK_RESULT: "review" });
 	const staged = setup();
 	assert.ok(staged.tools.has("submit_result"));
 	assert.equal(staged.tools.get("submit_result").parameters.properties.verdict !== undefined, true);
 	delete process.env.PSTACK_STAGE;
+	delete process.env.PSTACK_RESULT;
 	assert.ok(!setup().tools.has("submit_result"));
 });
 
@@ -108,7 +110,7 @@ test("role spawn records the stage, sets env and builds the brief", async () => 
 	assert.equal(options.model, "anthropic/claude-opus-5");
 	assert.equal(options.thinking, "high");
 	assert.equal(options.readonly, false);
-	assert.deepEqual(options.env, { PSTACK_ROLE: "spec-planner", PSTACK_STAGE: "spec", PSTACK_STORY: "" });
+	assert.deepEqual(options.env, { PSTACK_ROLE: "spec-planner", PSTACK_STAGE: "spec", PSTACK_RESULT: "done", PSTACK_STORY: "" });
 	assert.match(options.agentPrompt ?? "", /# Spec Planner/);
 	assert.ok(options.prompt.includes(join(epicDir(dirs.repo, "2026-12-12-checkout-flow"), "spec.md")));
 	const again = await tool("task", { role: "spec-planner", description: "write spec", prompt: "again" });
@@ -417,4 +419,151 @@ test("a stacked story whose base branch is still there keeps it", async () => {
 	await start();
 	await message;
 	assert.equal(calls.prs[0].base, "pstack/s1");
+});
+
+// ---- spawning by workflow step ----
+
+const PKG = join(import.meta.dirname, "..");
+
+/** Writes the repository's workflow.json with these step lists. */
+function writeWorkflow(steps: Partial<Steps>): void {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), JSON.stringify({ version: 2, ...steps }));
+}
+
+/** Writes a repository role file named `name`, a copy of the packaged `from`. */
+function writeRole(name: string, from: string): void {
+	const dir = join(dirs.repo, ".pi", "pstack", "agents");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, `${name}.md`), readFileSync(join(PKG, "agents", `${from}.md`), "utf8").replace(`name: ${from}`, `name: ${name}`));
+}
+
+/** One reviewer for the plan review and the code review. */
+const ONE_REVIEWER: Steps = {
+	project: [{ id: "approval", kind: "approval", sizes: ["small", "epic"] }],
+	story: [
+		{ id: "plan", kind: "plan", agent: "impl-planner", sizes: ["small", "epic"] },
+		{ id: "plan-review", kind: "review", agent: "reviewer", onFail: "plan", sizes: ["small", "epic"] },
+		{ id: "code", kind: "write", agent: "code-writer", tested: true },
+		{ id: "review", kind: "review", agent: "reviewer", onFail: "code" },
+		{ id: "proof", kind: "proof", agent: "runtime-prover", onFail: "code", sizes: ["small", "epic"] },
+		{ id: "pr", kind: "pr" },
+	],
+};
+
+test("one role in two steps runs the story's current step", async () => {
+	writeWorkflow(ONE_REVIEWER);
+	writeRole("reviewer", "code-reviewer");
+	const state = saveSmall({ stage: "review", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true }, { steps: ONE_REVIEWER });
+	const { start, tool, manager } = setup();
+	await start();
+	assert.match(await tool("task", { role: "reviewer", story: "s1", description: "review", prompt: "p" }), /Started/);
+	assert.equal(manager.started[0].env?.PSTACK_STAGE, "review");
+	assert.equal(manager.started[0].env?.PSTACK_RESULT, "review");
+	assert.deepEqual(readState(state.slug).stories.s1.running, ["a1"]);
+});
+
+test("a role in no step of the epic is refused", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const { start, tool, manager } = setup();
+	await start();
+	const text = await tool("task", { role: "comment-sicko", story: "s1", description: "x", prompt: "p" });
+	assert.match(text, /^Role comment-sicko has no step in the workflow\. Step agents: spec-planner, spec-reviewer, .*code-writer/);
+	assert.equal(manager.started.length, 0);
+});
+
+test("issues kind gets credentials and no other step does", async () => {
+	const steps: Steps = { ...DEFAULT_STEPS, project: DEFAULT_STEPS.project.map((s) => (s.kind === "issues" ? { ...s, id: "tickets" } : s)) };
+	writeWorkflow({ project: steps.project });
+	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12), steps), phase: "tickets", approved: true };
+	state.stories = { s1: story({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main" }) };
+	state.order = ["s1"];
+	saveEpic(dirs.repo, state);
+	const { start, tool, manager, nextMessage } = setup();
+	await start();
+	assert.match(await tool("task", { role: "issue-writer", description: "issues", prompt: "p" }), /Started/);
+	assert.equal(manager.started[0].credentials, true);
+	assert.deepEqual(manager.started[0].env, { PSTACK_ROLE: "issue-writer", PSTACK_STAGE: "tickets", PSTACK_RESULT: "issues", PSTACK_STORY: "" });
+	const message = nextMessage();
+	manager.finish("a1", { epic: 1, stories: { s1: 2 } });
+	await message;
+	assert.equal(readState(state.slug).phase, "running");
+	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
+	assert.equal(manager.started[1].credentials, undefined);
+	assert.equal(manager.started[1].env?.PSTACK_RESULT, "code");
+});
+
+test("a workflow naming a missing role refuses to start an epic", async () => {
+	writeWorkflow({ story: DEFAULT_STEPS.story.map((s) => (s.id === "code" ? { ...s, agent: "ghost-writer" } : s)) });
+	const { start, tool } = setup();
+	await start();
+	const text = await tool("epic", { action: "start", name: "Checkout flow", size: "epic" });
+	assert.match(text, /Refused/);
+	assert.match(text, /code: agent ghost-writer has no role file/);
+	assert.ok(!existsSync(epicDir(dirs.repo, "2026-12-12-checkout-flow")));
+});
+
+test("a workflow that does not load refuses to start an epic", async () => {
+	const { start, tool } = setup();
+	await start();
+	writeWorkflow({ story: DEFAULT_STEPS.story.filter((s) => s.kind !== "pr") });
+	const text = await tool("epic", { action: "start", name: "Checkout flow", size: "small" });
+	assert.match(text, /exactly one pr step/);
+	assert.ok(!existsSync(epicDir(dirs.repo, "2026-12-12-checkout-flow")));
+});
+
+test("submit_result uses the step's result kind", () => {
+	Object.assign(process.env, { PSTACK_STAGE: "write-tests", PSTACK_RESULT: "tests" });
+	const { tools } = setup();
+	const properties = tools.get("submit_result").parameters.properties;
+	assert.deepEqual(Object.keys(properties), ["command"]);
+});
+
+test("epic start refuses size epic without a split step", async () => {
+	writeWorkflow(SMALL);
+	const { start, tool } = setup();
+	await start();
+	const text = await tool("epic", { action: "start", name: "Checkout flow", size: "epic" });
+	assert.match(text, /This workflow has no split step, so it runs tiny and small changes only\./);
+	assert.ok(!existsSync(epicDir(dirs.repo, "2026-12-12-checkout-flow")));
+});
+
+test("a curator edit cannot reach the workflow file", async () => {
+	saveSmall({ stage: "done", prUrl: "https://github.com/o/r/pull/9" }, { phase: "curate" });
+	const { start, tool, command, manager, nextMessage } = setup();
+	await start();
+	await command("auto", "on");
+	assert.match(await tool("task", { role: "curator", description: "curate", prompt: "p" }), /Started/);
+	const message = nextMessage();
+	manager.finish("a1", { edits: [{ role: "workflow.json", content: "{}" }, { role: "../workflow", content: "{}" }] });
+	const text = await message;
+	assert.match(text, /"workflow\.json": unknown role/);
+	assert.match(text, /"\.\.\/workflow": unknown role/);
+	for (const dir of [join(dirs.home, ".pi", "agent", "pstack"), join(dirs.repo, ".pi", "pstack")]) {
+		assert.ok(!existsSync(join(dir, "workflow.json")), dir);
+		assert.ok(!existsSync(join(dir, "agents")), dir);
+	}
+});
+
+test("/replan goes back to the workflow's spec or split step by id", async () => {
+	const steps: Steps = { ...DEFAULT_STEPS, project: DEFAULT_STEPS.project.map((s) => (s.kind === "split" ? { ...s, id: "stories" } : s)) };
+	writeWorkflow({ project: steps.project });
+	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12), steps), phase: "awaiting-approval" };
+	saveEpic(dirs.repo, state);
+	// Pi loads the extension in the session's folder, so the command's description reads that folder's workflow.
+	const cwd = process.cwd();
+	process.chdir(dirs.repo);
+	let t: ReturnType<typeof setup>;
+	try {
+		t = setup();
+	} finally {
+		process.chdir(cwd);
+	}
+	const { start, command, calls, commands } = t;
+	assert.match(commands.get("replan").description, /spec \| stories/);
+	await start();
+	await command("replan", "split");
+	assert.match(calls.notes.at(-1) ?? "", /\/replan spec or \/replan stories/);
+	await command("replan", "stories");
+	assert.equal(readState(state.slug).phase, "stories");
 });

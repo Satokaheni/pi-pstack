@@ -330,7 +330,8 @@ export class Effects {
 		const lines: string[] = [];
 		for (const edit of edits) {
 			if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(edit.role)) {
-				lines.push(`Skipped a curator edit for "${edit.role}": that is not a role name.`);
+				// A curator edit names a role and writes only that role's file: never workflow.json or any other path.
+				lines.push(`Skipped a curator edit for "${edit.role}": unknown role, so nothing was written.`);
 				continue;
 			}
 			const target = join(this.userAgentsDir(), `${edit.role}.md`);
@@ -344,7 +345,7 @@ export class Effects {
 				// a broken role file in use: the edit is checked against nothing
 			}
 			if (!currentRole) {
-				lines.push(`Curator edit to ${edit.role}: not applied: no role file defines ${edit.role}.`);
+				lines.push(`Curator edit to ${edit.role}: not applied: unknown role (no role file defines ${edit.role}).`);
 				continue;
 			}
 			const checked = checkEdit(edit.role, edit.content, target, currentRole);

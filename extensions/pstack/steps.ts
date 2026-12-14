@@ -5,6 +5,10 @@ export type StepKind = "spec" | "review" | "split" | "approval" | "issues" | "cu
 /** The shape a step's agent submits, named for the result schema it is checked against. */
 export type ResultKind = "done" | "review" | "stories" | "issues" | "plan" | "tests" | "code" | "proof" | "curator" | "duck";
 
+const RESULT_KINDS: readonly ResultKind[] = ["done", "review", "stories", "issues", "plan", "tests", "code", "proof", "curator", "duck"];
+
+export const isResultKind = (value: string | undefined): value is ResultKind => RESULT_KINDS.includes(value as ResultKind);
+
 export interface Step {
 	id: string;
 	kind: StepKind;
@@ -69,7 +73,7 @@ const PROJECT_KINDS: ReadonlySet<StepKind> = new Set(["spec", "review", "split",
 const STORY_KINDS: ReadonlySet<StepKind> = new Set(["plan", "review", "write", "check", "proof", "pr"]);
 const AGENTLESS_KINDS: ReadonlySet<StepKind> = new Set(["approval", "check", "pr"]);
 /** Kinds that send failed work back to an earlier step. */
-const FAILING_KINDS: ReadonlySet<StepKind> = new Set(["review", "check", "proof"]);
+export const FAILING_KINDS: ReadonlySet<StepKind> = new Set(["review", "check", "proof"]);
 /** Kinds that can take failed work back. */
 const FIXING_KINDS: ReadonlySet<StepKind> = new Set(["write", "plan", "spec"]);
 const ONE_PER_WORKFLOW: readonly StepKind[] = ["split", "issues", "curate"];
@@ -117,6 +121,12 @@ export function preApprovalSteps(steps: Steps, size: EpicSize): string[] {
 	const reviews = story.slice(planAt + 1);
 	const end = reviews.findIndex((step) => step.kind !== "review" || step.onFail !== plan.id);
 	return [plan.id, ...reviews.slice(0, end < 0 ? reviews.length : end).map((step) => step.id)];
+}
+
+/** The ids `/replan` can send a plan awaiting approval back to: the spec and split steps before the approval step. */
+export function replanTargets(steps: Steps): string[] {
+	const approvalAt = steps.project.findIndex((step) => step.kind === "approval");
+	return steps.project.slice(0, approvalAt < 0 ? 0 : approvalAt).filter((step) => step.kind === "spec" || step.kind === "split").map((step) => step.id);
 }
 
 export function phaseOf(step: Step): string {

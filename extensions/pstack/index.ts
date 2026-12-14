@@ -37,9 +37,9 @@ import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
-import { counterFor, findStep, resultKindOf, type ResultKind, type Step, type StepKind, type Steps } from "./steps.ts";
+import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
-import { DEFAULT_WORKFLOW, DUCK_STAGE, loadWorkflow, type ResultStage } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, DUCK_STAGE, loadWorkflow } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ADAPTER = path.join(PKG_DIR, "docs", "harness", "pi.md");
@@ -96,18 +96,23 @@ const text = (value: string) => ({ content: [{ type: "text" as const, text: valu
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
 
-const isStage = (value: string | undefined): value is ResultStage => value === DUCK_STAGE || (value !== undefined && Object.hasOwn(DEFAULT_WORKFLOW.roles, value));
-
-/** The result kind a role run at `stage` submits, read off the default steps. */
-function resultKindOfStage(stage: ResultStage): ResultKind {
-	const step = findStep(DEFAULT_WORKFLOW.steps, stage);
-	const kind = stage === DUCK_STAGE ? "duck" : step && resultKindOf(step);
-	if (!kind) throw new Error(`pstack: the ${stage} stage submits no result`);
-	return kind;
+/** What a role run submits: PSTACK_RESULT, set from its step's kind when the orchestrator spawns it. The rubber duck submits a duck result. */
+function resultKindOfRun(env: NodeJS.ProcessEnv): ResultKind | undefined {
+	if (isResultKind(env.PSTACK_RESULT)) return env.PSTACK_RESULT;
+	return env.PSTACK_STAGE === DUCK_STAGE ? "duck" : undefined;
 }
 
-/** Kinds whose failure sends work back and charges a round counter. */
-const FAILING_KINDS: ReadonlySet<StepKind> = new Set(["review", "check", "proof"]);
+/** The /replan command's description: the spec and split steps of the workflow in the folder Pi loads pstack in. */
+function replanDescription(home: string): string {
+	let steps = DEFAULT_WORKFLOW.steps;
+	try {
+		steps = loadWorkflow(configDirs(mainCheckoutRoot(process.cwd()), home, PKG_DIR)).steps;
+	} catch {
+		// A bad workflow.json: epic start reports it; the description lists the default's steps.
+	}
+	const targets = replanTargets(steps);
+	return `Send a plan awaiting approval back to a spec or split step: /replan ${targets.join(" | ") || "<step id>"}`;
+}
 
 /**
  * The round counter the dashboard shows at a story step: a review, check or proof shows the counter its failure charges;
@@ -159,7 +164,7 @@ export interface PstackDeps extends OrchestratorDeps {
 	manager: SubagentManager;
 }
 
-/** The tools of the issues stage, the one stage that runs with the user's credentials. */
+/** The tools of an issues step, the one step kind that runs with the user's credentials. */
 const ISSUE_WRITER_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", "bash", "submit_result"]);
 
 export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> = {}) {
@@ -167,6 +172,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const subagentId = process.env.PSTACK_SUBAGENT_ID;
 	const subagentLabel = process.env.PSTACK_SUBAGENT_LABEL;
 	const stage = process.env.PSTACK_STAGE;
+	const resultKind = resultKindOfRun(process.env);
 	// A role-less task spawned in orchestrator mode: the orchestrator's limits apply here and to every task it spawns.
 	const readonlyHelper = process.env.PSTACK_READONLY_HELPER === "1";
 	const agents = loadAgents();
@@ -201,7 +207,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	};
 	const orchestrator = (): Orchestrator => requireCore().orchestrator;
 	// A read-only role run (the rubber duck) keeps its submit_result.
-	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step", ...(isStage(stage) ? ["submit_result"] : [])]) : undefined;
+	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step", ...(resultKind ? ["submit_result"] : [])]) : undefined;
 	let todos: TodoItem[] = [];
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
@@ -281,7 +287,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
 		// The issue writer holds the user's credentials, and any tool can spawn a process with them: it gets its read tools,
 		// its checked bash and submit_result, nothing else.
-		if (stage === "issues" && !ISSUE_WRITER_TOOLS.has(event.toolName)) {
+		if (resultKind === "issues" && !ISSUE_WRITER_TOOLS.has(event.toolName)) {
 			return { block: true, reason: `The issue writer may use only ${[...ISSUE_WRITER_TOOLS].join(", ")}. Refused the tool ${event.toolName}.` };
 		}
 		if (event.toolName === "bash" || event.toolName === "powershell") {
@@ -293,7 +299,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const forbidden = isForbiddenRemote(command, push);
 			if (forbidden) return { block: true, reason: `${REMOTE_REASON} Refused: ${forbidden}.` };
 			// The issue writer is the one role with the user's GitHub credentials.
-			const problem = stage === "issues" ? (event.toolName === "bash" ? issueWriterProblem(command) : "PowerShell") : undefined;
+			const problem = resultKind === "issues" ? (event.toolName === "bash" ? issueWriterProblem(command) : "PowerShell") : undefined;
 			if (problem) return { block: true, reason: `${ISSUE_REASON} Refused: ${problem}.` };
 			// The shared empty gh config folder must still be empty: an earlier command could have written a hosts.yml into it.
 			emptyGhConfigDir(deps.home);
@@ -363,10 +369,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				"When you open a pull request, call report_step with pr_url. Your final message is your report to that agent.",
 			);
 		}
-		if (isStage(stage)) {
+		if (resultKind) {
 			const story = process.env.PSTACK_STORY ? `, story ${process.env.PSTACK_STORY}` : "";
 			lines.push(
-				`You run the ${stage} stage as role ${process.env.PSTACK_ROLE ?? "unknown"}${story}. End by calling submit_result once with your result. The extension reads only submit_result: a run without it counts as no result.`,
+				`You run the ${stage ?? resultKind} step as role ${process.env.PSTACK_ROLE ?? "unknown"}${story}. End by calling submit_result once with your result. The extension reads only submit_result: a run without it counts as no result.`,
 			);
 		}
 		if (helperTools) lines.push("", HELPER_REASON);
@@ -379,21 +385,21 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			name: "task",
 			label: "Task",
 			description:
-				"Delegate work to a pstack subagent: a separate Pi process with its own context window. Runs in the background by default and posts its report as a message when it finishes. The user sees every subagent's current step on the pstack dashboard. With role, it runs a stage of the active epic on the role file's model.",
-			promptSnippet: "Delegate work to a background pstack subagent (pstack's Cursor `Task`), or run an epic stage with role.",
+				"Delegate work to a pstack subagent: a separate Pi process with its own context window. Runs in the background by default and posts its report as a message when it finishes. The user sees every subagent's current step on the pstack dashboard. With role, it runs a step of the active epic on the role file's model: the step that role is an agent of, in the workflow the orchestrator is given.",
+			promptSnippet: "Delegate work to a background pstack subagent (pstack's Cursor `Task`), or run a step of the active epic with role.",
 			promptGuidelines: [
 				"Use the task tool wherever a pstack skill says `Task`. Map its fields with the pstack Pi adapter.",
 				"After starting a background task, do not poll it with task_control. Its report arrives as a message when it finishes.",
-				"Give the task tool role (and story for per-story stages) to run an epic stage; never pass model, readonly or subagent_type with role.",
+				"Give the task tool role (and story for story steps) to run a step of the active epic; never pass model, readonly or subagent_type with role.",
 				'Before every ask_user call, spawn task with role "rubber-duck" (no story) on the decision; pstack runs it on a model from the other family.',
 			],
 			parameters: Type.Object({
 				role: Type.Optional(
 					Type.String({
-						description: 'Role name from workflow.json, such as code-writer. Runs that epic stage with the role\'s model and instructions. "rubber-duck" runs the second opinion ask_user needs.',
+						description: 'An agent of a step of the active epic, such as code-writer. Runs the step the story (or the epic) is at with the role\'s model and instructions. "rubber-duck" runs the second opinion ask_user needs.',
 					}),
 				),
-				story: Type.Optional(Type.String({ description: "Story id, for per-story stages with role" })),
+				story: Type.Optional(Type.String({ description: "Story id, for story steps with role" })),
 				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words" }),
 				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else." }),
 				subagent_type: Type.Optional(
@@ -416,15 +422,15 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					if (params.role === DUCK_ROLE) return text(await requireCore().ducks.spawn(params, signal, ctx));
 					return text(await orchestrator().roleTask({ ...params, role: params.role }, signal, ctx));
 				}
-				if (params.story !== undefined) return text("story goes with role. Give the role of the stage to run.");
+				if (params.story !== undefined) return text("story goes with role. Give the role of the step to run.");
 				// A role run, and every helper below it, runs helpers on the role's own model.
 				const forcedModel = process.env.PSTACK_FORCE_MODEL;
-				const roleRun = isStage(stage);
+				const roleRun = resultKind !== undefined;
 				if ((roleRun || forcedModel !== undefined) && (params.model !== undefined || params.worktree)) return text(ROLE_HELPER_REASON);
 				// In orchestrator mode, in its helpers and in role runs, a task without role is a read-only helper.
 				const restricted = readonlyHelper || roleRun || core?.orchestrator.mode === true;
 				if (restricted && params.worktree) {
-					return text("A task without role is a read-only helper here, so it takes no worktree. Run the stage with role, or ask the user to type /orchestrator off.");
+					return text("A task without role is a read-only helper here, so it takes no worktree. Run the step with role, or ask the user to type /orchestrator off.");
 				}
 				const manager = runs();
 				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
@@ -593,14 +599,14 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		},
 	});
 
-	if (isStage(stage)) {
+	if (resultKind) {
 		pi.registerTool({
 			name: "submit_result",
 			label: "Submit result",
-			description: `Submit your ${stage} result to the pstack extension. Call it once, when your work is done. The extension reads only this result.`,
-			promptSnippet: `Submit the ${stage} stage's result to the pstack extension.`,
-			promptGuidelines: ["Call submit_result once at the end of the stage, with the fields your role instructions name."],
-			parameters: schemaForResult(resultKindOfStage(stage)),
+			description: `Submit your ${stage ?? resultKind} result to the pstack extension. Call it once, when your work is done. The extension reads only this result.`,
+			promptSnippet: `Submit the ${stage ?? resultKind} step's result to the pstack extension.`,
+			promptGuidelines: ["Call submit_result once at the end of the step, with the fields your role instructions name."],
+			parameters: schemaForResult(resultKind),
 			async execute() {
 				return text("Recorded.");
 			},
@@ -612,7 +618,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			name: "epic",
 			label: "Epic",
 			description:
-				"The orchestrator's epic: start one (name and size tiny, small or epic), show its status (slug, stages, rounds, PRs, what can start next), or flag a story risky so it gets the interrogate stage. One epic per repository at a time.",
+				"The orchestrator's epic: start one (name and size tiny, small or epic), show its status (slug, steps, rounds, PRs, what can start next), or flag a story risky so it gets the workflow's risky-only steps. One epic per repository at a time.",
 			promptSnippet: "Start an epic, show its status, or flag a story risky (orchestrator only).",
 			promptGuidelines: ["Run the epic tool with action status after a restart, and before spawning when unsure what comes next."],
 			parameters: Type.Object({
@@ -645,7 +651,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			handler: async (args, ctx) => orchestrator().storyCommand(args, ctx),
 		});
 		pi.registerCommand("replan", {
-			description: "Send a plan awaiting approval back to the spec or the split: /replan spec | split",
+			description: replanDescription(deps.home),
 			handler: async (args, ctx) => orchestrator().replanCommand(args, ctx),
 		});
 	}
