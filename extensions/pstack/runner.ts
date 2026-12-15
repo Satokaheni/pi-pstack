@@ -43,6 +43,8 @@ export interface SubagentRun {
 	stage?: string;
 	/** The arguments of the run's last successful `submit_result` call. */
 	result?: unknown;
+	/** An in-place run's id in the container's volume: its tree is /work/runs/<sandboxRunId>. */
+	sandboxRunId?: string;
 	done: Promise<SubagentRun>;
 }
 

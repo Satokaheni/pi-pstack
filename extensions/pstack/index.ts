@@ -117,6 +117,13 @@ async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree): Prom
 	const since = head && !head.error && SHA.test(head.stdout.trim()) ? head.stdout.trim() : undefined;
 	return async () => {
 		try {
+			// A run that committed nothing has no branch to bring: its tree is still at the commit it started from.
+			const count = since ? await sandbox.git(["rev-list", "--count", `${since}..HEAD`], tree.dir) : undefined;
+			if (count && !count.error && count.stdout.trim() === "0") {
+				const status = await sandbox.git(["status", "--porcelain"], tree.dir);
+				const dirty = !status.error && status.stdout.trim() !== "";
+				return [`Branch ${tree.branch} made no commits, so there is nothing to bring to the host repo.${dirty ? ` Its uncommitted edits stay in the container's volume at ${tree.dir}.` : ""}`];
+			}
 			await sandbox.exportBranch(mainRoot, tree, since);
 			return [`Branch ${tree.branch} is in the host repo.`];
 		} catch (error) {
@@ -602,6 +609,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				// Where the run works, and in a container what brings its work to the host when it ends: report lines.
 				let runCwd = cwd;
 				let bringBack: (() => Promise<string[]>) | undefined;
+				let sandboxRunId: string | undefined;
 				if (params.worktree) {
 					try {
 						worktree = await sandbox.createWorktree(cwd, params.description, id, params.base_branch);
@@ -621,6 +629,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 							// An id of its own in the volume, which outlives this session and its run ids.
 							const runId = `${id}-${randomBytes(4).toString("hex")}`;
 							runCwd = await start(root, cwd, runId);
+							sandboxRunId = runId;
 							bringBack = async () => {
 								try {
 									return await finish(root, runId);
@@ -652,6 +661,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					depth,
 					sandbox,
 				});
+				if (sandboxRunId) run.sandboxRunId = sandboxRunId;
 
 				// The report, with what came back to the host once the run ended (done, failed or stopped).
 				const reportOf = async (finished: SubagentRun): Promise<string> => [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");

@@ -784,6 +784,9 @@ class FakeContainer implements Sandbox {
 	readonly mode = "container";
 	readonly calls: string[] = [];
 	lost = false;
+	/** What `git rev-list --count` and `git status --porcelain` answer in a worktree: its commits since it started, and its uncommitted edits. */
+	commits = "1";
+	porcelain = "";
 	/** finishInPlace throws SandboxPaused, as a ContainerSandbox does when the engine stops answering while it makes the patch. */
 	finishPaused = false;
 	constructor(
@@ -807,7 +810,10 @@ class FakeContainer implements Sandbox {
 	}
 	async git(args: string[]): Promise<ToolOutput> {
 		this.calls.push(`git ${args.join(" ")}`);
-		return { stdout: args[0] === "rev-list" ? "1\n" : "", stderr: "" };
+		if (args[0] === "rev-list") return { stdout: `${this.commits}\n`, stderr: "" };
+		if (args[0] === "status") return { stdout: this.porcelain, stderr: "" };
+		// A full sha, as rev-parse HEAD prints.
+		return { stdout: args[0] === "rev-parse" ? `${"c".repeat(40)}\n` : "", stderr: "" };
 	}
 	async createWorktree(_mainRoot: string, _label: string, id: string): Promise<Tree> {
 		this.calls.push(`worktree ${id}`);
@@ -1463,13 +1469,28 @@ test("a worktree run's branch is exported to the host when it finishes", async (
 	w.manager.finish("a1", undefined);
 	let text = await report;
 	assert.ok(text.endsWith("Branch pstack/s1-a1 is in the host repo."), text);
-	assert.deepEqual(container.calls, ["worktree a1", "git rev-parse HEAD", "export pstack/s1-a1"]);
+	assert.deepEqual(container.calls, ["worktree a1", "git rev-parse HEAD", `git rev-list --count ${"c".repeat(40)}..HEAD`, "export pstack/s1-a1"]);
 
 	// A stopped run's branch comes out too.
 	await w.tool("task", { description: "fix more", prompt: "p", worktree: true });
 	report = w.nextMessage();
 	w.manager.stop("a2");
 	assert.ok((await report).endsWith("Branch pstack/s1-a2 is in the host repo."));
+
+	// A run that made no commits has nothing to export, which is no failure; uncommitted edits are said to stay in its tree.
+	container.commits = "0";
+	await w.tool("task", { description: "look", prompt: "p", worktree: true });
+	report = w.nextMessage();
+	w.manager.finish("a3", undefined);
+	assert.ok((await report).endsWith("Branch pstack/s1-a3 made no commits, so there is nothing to bring to the host repo."));
+	container.porcelain = " M a.txt\n";
+	await w.tool("task", { description: "edit", prompt: "p", worktree: true });
+	report = w.nextMessage();
+	w.manager.finish("a4", undefined);
+	text = await report;
+	assert.ok(text.endsWith("Branch pstack/s1-a4 made no commits, so there is nothing to bring to the host repo. Its uncommitted edits stay in the container's volume at /work/trees/s1-a4."), text);
+	assert.doesNotMatch(text, /Could not/);
+	assert.ok(!container.calls.includes("export pstack/s1-a3") && !container.calls.includes("export pstack/s1-a4"));
 	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
 
 	// An export the engine cuts short is reported, with where the branch is.
@@ -1497,6 +1518,7 @@ test("an in-place run starts in the container and its changes come back when it 
 	assert.match(await w.tool("task", { description: "edit it", prompt: "p" }), /^Started subagent a1 /);
 	const key = w.manager.started[0].cwd.slice("/work/runs/".length);
 	assert.match(key, /^a1-[0-9a-f]{8}$/, "a run id of its own in the volume, which outlives the session's ids");
+	assert.equal(w.manager.get("a1")?.sandboxRunId, key, "the run record names it, for a later finish");
 	let report = w.nextMessage();
 	w.manager.finish("a1", undefined);
 	assert.ok((await report).endsWith(`Applied run ${key}'s changes to the checkout (1 file).`));

@@ -1067,19 +1067,20 @@ test("a sync with more than the engine's output can carry writes the files that 
 	}
 });
 
-// ---- own-session runs in place: the checkout's state goes in, the run's changes come back as a patch ----
+// ---- own-session runs in place: the checkout's state goes in, the run's tree comes back as a commit ----
 
 const KEPT_DIR = (home: string) => join(home, ".pi", "agent", "pstack", "outbox", "0123456789ab");
 
 /**
- * A host checkout, and a fake engine that runs the in-place commands for real: /work/runs/<id> is a clone in `volume`,
- * /briefs and /outbox are the host folders, and the host's git (deps.exec) is plain local git. Nothing reaches a network.
- * `diff` replaces the container's `git diff --output=<file>`: it gets the host path the patch goes to.
+ * A host checkout, and a fake engine that runs the in-place commands for real: /work is a folder `work` whose runs/<id>
+ * is a clone of the checkout, /briefs and /outbox are the host folders, and the host's git (deps.exec) is plain local git.
+ * Nothing reaches a network. `result` replaces the commit the container's commit-tree made (it gets the tree, the start
+ * and that commit); `bundle` replaces the container's `git bundle create` (it gets the tree and the host path of the file).
  */
-function inPlace(o: { diff?: (output: string) => void; alive?: () => boolean; hooksPath?: string } = {}) {
+function inPlace(o: { result?: (tree: string, start: string, made: string) => string; bundle?: (tree: string, output: string) => void; alive?: () => boolean; hooksPath?: string } = {}) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pstack-inplace-")));
-	const [repo, volume, briefs, outbox, home] = ["repo", "volume", "briefs", "outbox", "home"].map((name) => join(dir, name));
-	for (const each of [repo, volume, outbox, home]) mkdirSync(each);
+	const [repo, work, briefs, outbox, home] = ["repo", "work", "briefs", "outbox", "home"].map((name) => join(dir, name));
+	for (const each of [repo, join(work, "runs"), outbox, home]) mkdirSync(each, { recursive: true });
 	const gitConfig = join(dir, "gitconfig");
 	writeFileSync(gitConfig, `[user]\n\tname = t\n\temail = t@x\n[core]\n\tautocrlf = false\n${o.hooksPath ? `\thooksPath = ${o.hooksPath}\n` : ""}[init]\n\tdefaultBranch = main\n`);
 	const env = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1" };
@@ -1100,7 +1101,7 @@ function inPlace(o: { diff?: (output: string) => void; alive?: () => boolean; ho
 		const out = git(cwd, ...args);
 		return { stdout: out.stdout, stderr: out.stderr, error: out.status === 0 ? undefined : Object.assign(new Error(`git exited ${out.status}`), { code: out.status }) };
 	};
-	const roots: [string, string][] = [["/work/runs/", volume], ["/briefs/", briefs], ["/outbox/", outbox]];
+	const roots: [string, string][] = [["/work/", work], ["/briefs/", briefs], ["/outbox/", outbox]];
 	const toHost = (arg: string): string => {
 		for (const [prefix, at] of roots) {
 			const i = arg.indexOf(prefix);
@@ -1134,21 +1135,39 @@ function inPlace(o: { diff?: (output: string) => void; alive?: () => boolean; ho
 				const tree = toHost(g[5]);
 				must(dir, "clone", "-q", "--no-checkout", repo, tree);
 				must(tree, "checkout", "-q", "--detach", g[6]);
+				// The clone's refs/src/HEAD: /src's HEAD, which the host has.
+				must(tree, "update-ref", "refs/src/HEAD", g[6]);
 			}
 			return ok;
 		}
-		const output = g.find((a) => a.startsWith("--output="));
-		if (output && o.diff) {
-			o.diff(toHost(output.slice("--output=".length)));
+		if (g[2] === "bundle" && o.bundle) {
+			o.bundle(toHost(g[1]), toHost(g[4]));
 			return ok;
 		}
 		const out = git(dir, ...g.map(toHost));
+		if (g.includes("commit-tree") && o.result && out.status === 0) return { code: 0, stdout: `${o.result(toHost(g[1]), g[g.indexOf("-p") + 1], out.stdout.trim())}\n` };
 		return { code: out.status, stdout: out.stdout, stderr: out.stderr };
 	};
 	const c = config({ mainRoot: repo, briefs, outbox });
 	const sandbox = new ContainerSandbox(c, run, Date.now, home, hostExec);
-	return { dir, repo, briefs, outbox, home, sandbox, host, commands, sent, must, tree: (id: string) => join(volume, id), done: () => rmSync(dir, { recursive: true, force: true }) };
+	/** A commit on `parent` in `tree` made with git's plumbing: each entry [mode, path, content], or [path] to delete. */
+	const craft = (tree: string, parent: string, entries: ([string, string, string] | [string])[]): string => {
+		must(tree, "read-tree", parent);
+		for (const entry of entries) {
+			if (entry.length === 1) {
+				must(tree, "update-index", "--force-remove", entry[0]);
+				continue;
+			}
+			const blob = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: tree, env, input: entry[2], encoding: "utf8" }).stdout.trim();
+			must(tree, "update-index", "--add", "--cacheinfo", `${entry[0]},${blob},${entry[1]}`);
+		}
+		return must(tree, "commit-tree", must(tree, "write-tree").trim(), "-p", parent, "-m", "crafted").trim();
+	};
+	return { dir, repo, work, briefs, outbox, home, sandbox, host, commands, sent, must, craft, tree: (id: string) => join(work, "runs", id), done: () => rmSync(dir, { recursive: true, force: true }) };
 }
+
+/** The host's git calls that write the checkout. */
+const applies = (host: { args: string[] }[]) => host.filter((h) => h.args.includes("apply"));
 
 test("an in-place run starts from HEAD plus uncommitted and untracked files", async () => {
 	const s = inPlace();
@@ -1214,44 +1233,111 @@ test("untracked files over the export limits stop an in-place start, saying whic
 	}
 });
 
-test("its patch is applied with --3way, and a conflict keeps the patch and says where", async () => {
+test("a run's tree comes back as a commit on its start, and the host applies the patch it makes from the two trees", async () => {
 	const s = inPlace();
 	try {
 		writeFileSync(join(s.repo, "a.txt"), "one\ntwo\n");
+		s.must(s.repo, "commit", "-q", "-am", "two");
 		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
-		// The agent's edits, in the volume.
+		const start = s.sandbox.startOf("a1-1111") as string;
+		assert.match(start, /^[0-9a-f]{40}$/);
+		// The agent's edits, in the volume; Pi's own files in /work are outside the run's tree.
 		writeFileSync(join(s.tree("a1-1111"), "a.txt"), "one\ntwo\nthree\n");
 		writeFileSync(join(s.tree("a1-1111"), "b.txt"), "bee\n");
+		mkdirSync(join(s.work, ".pstack", "sessions"), { recursive: true });
+		writeFileSync(join(s.work, ".pstack", "sessions", "x.jsonl"), "{}\n");
+		s.commands.length = 0;
 		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} (2 files).`]);
 		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\ntwo\nthree\n");
 		assert.equal(readFileSync(join(s.repo, "b.txt"), "utf8"), "bee\n");
-		const diff = s.commands.find((command) => command.includes("diff")) as string[];
-		assert.deepEqual(diff, gitIn("-C", "/work/runs/a1-1111", "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--output=/outbox/runs/a1-1111/result.patch", diff.at(-1) as string));
-		assert.match(diff.at(-1) as string, /^[0-9a-f]{40}$/, "the diff is against the run's start commit");
-		// Applied from the host's private copy, with an empty hooks folder of its own.
-		const applied = s.host.filter((h) => h.args.includes("apply") && !h.args.includes("--numstat"));
-		assert.equal(applied.length, 1);
-		assert.equal(applied[0].cwd, s.repo);
-		assert.match(applied[0].args[1], /^core\.hooksPath=/);
-		assert.deepEqual([applied[0].args[0], ...applied[0].args.slice(2, -1)], ["-c", "apply", "--binary"]);
-		assert.ok(!(applied[0].args.at(-1) as string).startsWith(s.outbox));
-		assert.ok(!existsSync(applied[0].args.at(-1) as string), "the private copy is gone");
+		const tree = "/work/runs/a1-1111";
+		const made = s.commands.find((command) => command.includes("commit-tree")) as string[];
+		assert.deepEqual(
+			s.commands.filter((command) => !command.includes("inspect")),
+			[
+				gitIn("-C", tree, "add", "-A"),
+				gitIn("-C", tree, "write-tree"),
+				gitIn("-C", tree, "rev-parse", `${start}^{tree}`),
+				gitIn("-C", tree, "-c", "user.name=pstack", "-c", "user.email=pstack@localhost", "-c", "commit.gpgsign=false", "commit-tree", made[made.indexOf("commit-tree") + 1], "-p", start, "-m", "pstack-result"),
+				gitIn("-C", tree, "update-ref", "refs/pstack/result/a1-1111", s.must(s.repo, "rev-parse", "refs/pstack/runs/a1-1111").trim()),
+				["mkdir", "-p", "/outbox/runs/a1-1111"],
+				gitIn("-C", tree, "bundle", "create", "/outbox/runs/a1-1111/result.bundle", "refs/pstack/result/a1-1111", "^refs/src/HEAD"),
+			],
+		);
+		// The host fetched the one commit, checked, into refs/pstack/runs/<id>, never a branch or a tag.
+		const fetch = s.host.find((h) => h.args.includes("fetch")) as { args: string[] };
+		assert.deepEqual([...fetch.args.slice(0, 5), fetch.args.at(-1)], ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "+refs/pstack/result/a1-1111:refs/pstack/runs/a1-1111"]);
+		assert.ok(!(fetch.args.at(-2) as string).startsWith(s.outbox), "from the host's private copy");
+		const result = s.must(s.repo, "rev-parse", "refs/pstack/runs/a1-1111").trim();
+		assert.equal(s.must(s.repo, "rev-parse", `${result}^`).trim(), start);
+		assert.equal(s.must(s.repo, "ls-tree", "-r", "--name-only", result), ".gitignore\na.txt\nb.txt\n", "Pi's session files are not in the result");
+		assert.equal(s.must(s.repo, "branch", "--list"), "* main\n");
+		// The host made the patch itself from the two commits, and applied it with an empty hooks folder of its own.
+		assert.ok(s.host.some((h) => h.args[0] === "diff" && h.args.includes("--binary") && h.args.at(-2) === start && h.args.at(-1) === result));
+		assert.equal(applies(s.host).length, 1);
+		const apply = applies(s.host)[0] as { args: string[]; cwd: string };
+		assert.equal(apply.cwd, s.repo);
+		assert.match(apply.args[1], /^core\.hooksPath=/);
+		assert.deepEqual([apply.args[0], ...apply.args.slice(2, -1)], ["-c", "apply", "--binary"]);
+		assert.ok(!existsSync(apply.args.at(-1) as string), "the private patch is gone");
+		// The next finish diffs against the result.
+		assert.equal(s.sandbox.startOf("a1-1111"), result);
 
-		// The user edits the line the next run edits.
+		// The user takes back the first edit; the agent goes on. The second finish holds only the new edit.
+		s.must(s.repo, "checkout", "--", "a.txt");
+		writeFileSync(join(s.tree("a1-1111"), "c.txt"), "sea\n");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} (1 file).`]);
+		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\ntwo\n");
+		assert.equal(readFileSync(join(s.repo, "c.txt"), "utf8"), "sea\n");
+		const second = s.must(s.repo, "rev-parse", "refs/pstack/runs/a1-1111").trim();
+		assert.equal(s.must(s.repo, "rev-parse", `${second}^`).trim(), result);
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), ["Run a1-1111 changed no files."]);
+
+		// A start given by a caller replaces the recorded one: it must be a full commit id in the run's tree.
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111", "main"), ["Could not bring run a1-1111's changes back: main is not a full commit id. Its work is in the volume at /work/runs/a1-1111."]);
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111", "f".repeat(40)), [`Could not bring run a1-1111's changes back: ${"f".repeat(40)} is not a commit in its tree. Its work is in the volume at /work/runs/a1-1111.`]);
+		// From the first start again, once the user has thrown the run's files away, the whole run comes back.
+		rmSync(join(s.repo, "b.txt"));
+		rmSync(join(s.repo, "c.txt"));
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111", start), [`Applied run a1-1111's changes to ${s.repo} (3 files).`]);
+		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\ntwo\nthree\n");
+		assert.equal(readFileSync(join(s.repo, "c.txt"), "utf8"), "sea\n");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a2-2222"), ["Could not bring run a2-2222's changes back: its start is not recorded in this session. Its work is in the volume at /work/runs/a2-2222."]);
+	} finally {
+		s.done();
+	}
+});
+
+test("a patch that does not apply as it is gets a three-way merge, and a conflict keeps the patch and the result and says where", async () => {
+	const s = inPlace();
+	try {
+		writeFileSync(join(s.repo, "a.txt"), "1\n2\n3\n4\n5\n6\n7\n");
+		s.must(s.repo, "commit", "-q", "-am", "seven");
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		writeFileSync(join(s.tree("a1-1111"), "a.txt"), "ONE\n2\n3\n4\n5\n6\n7\n");
+		// The user commits an edit two lines on: inside the patch's context, outside its change.
+		writeFileSync(join(s.repo, "a.txt"), "1\n2\nTHREE\n4\n5\n6\n7\n");
+		s.must(s.repo, "commit", "-q", "-am", "three");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} with a three-way merge (1 file); git also staged these edits in your index.`]);
+		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "ONE\n2\nTHREE\n4\n5\n6\n7\n");
+		assert.deepEqual(applies(s.host).map((h) => h.args.slice(2, -1)), [["apply", "--binary"], ["apply", "--3way", "--binary"]]);
+		assert.ok(applies(s.host).every((h) => /^core\.hooksPath=/.test(h.args[1])));
+		s.must(s.repo, "commit", "-q", "-am", "merged");
+
+		// The user edits the line the run edits.
 		await s.sandbox.startInPlace(s.repo, s.repo, "a2-2222");
-		writeFileSync(join(s.tree("a2-2222"), "a.txt"), "ONE\ntwo\nthree\n");
-		writeFileSync(join(s.repo, "a.txt"), "uno\ntwo\nthree\n");
+		writeFileSync(join(s.tree("a2-2222"), "a.txt"), "uno\n2\nTHREE\n4\n5\n6\n7\n");
+		writeFileSync(join(s.repo, "a.txt"), "eins\n2\nTHREE\n4\n5\n6\n7\n");
 		const lines = await s.sandbox.finishInPlace(s.repo, "a2-2222");
-		const kept = join(KEPT_DIR(s.home), "pstack-0123456789ab-42-a2-2222.patch");
+		const kept = readdirSync(KEPT_DIR(s.home)).filter((name) => name.startsWith("pstack-0123456789ab-42-a2-2222-"));
+		assert.equal(kept.length, 1);
 		assert.equal(lines.length, 1);
 		assert.match(lines[0], /^Run a2-2222's changes did not apply cleanly to /);
-		assert.ok(lines[0].includes(`The whole patch is kept at ${kept}`), lines[0]);
-		assert.match(readFileSync(kept, "utf8"), /^\+ONE$/m);
-		const threeWay = s.host.filter((h) => h.args.includes("--3way"));
-		assert.equal(threeWay.length, 1, "a patch that does not apply as it is gets a three-way merge");
-		assert.match(threeWay[0].args[1], /^core\.hooksPath=/);
-		assert.deepEqual(threeWay[0].args.slice(2, -1), ["apply", "--3way", "--binary"]);
-		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "uno\ntwo\nthree\n", "the user's edit stays");
+		assert.ok(lines[0].endsWith(`The whole patch is kept at ${join(KEPT_DIR(s.home), kept[0])}, and the result at refs/pstack/runs/a2-2222.`), lines[0]);
+		assert.match(readFileSync(join(KEPT_DIR(s.home), kept[0]), "utf8"), /^\+uno$/m);
+		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "eins\n2\nTHREE\n4\n5\n6\n7\n", "the user's edit stays");
+		const start = s.must(s.repo, "rev-parse", "refs/pstack/runs/a2-2222^").trim();
+		assert.equal(s.sandbox.startOf("a2-2222"), start, "a failed apply leaves the start where it was");
 
 		// A run that changed nothing applies nothing.
 		await s.sandbox.startInPlace(s.repo, s.repo, "a3-3333");
@@ -1261,88 +1347,197 @@ test("its patch is applied with --3way, and a conflict keeps the patch and says 
 	}
 });
 
-const created = (file: string, mode = "100644", body = "x") => `diff --git a/${file} b/${file}\nnew file mode ${mode}\nindex 0000000..1111111\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1 @@\n+${body}\n`;
-
-test("a patch that touches hooks or git settings, or makes or changes a link, is refused and kept", async () => {
-	const relinked = "diff --git a/l b/l\nindex 1111111..2222222 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-old\n+new\n";
-	const cases: [string, string][] = [
-		[created(".git/hooks/pre-commit", "100755"), ".git/hooks/pre-commit"],
-		[created("sub/.GIT/config"), "sub/.GIT/config"],
-		[created(".husky/pre-commit", "100755"), ".husky/pre-commit"],
-		[created(".githooks/pre-push", "100755"), ".githooks/pre-push"],
-		[created("tools/hooks/pre-push", "100755"), "tools/hooks/pre-push"],
-		[created(".gitmodules"), ".gitmodules"],
-		[created("src/.gitattributes"), "src/.gitattributes"],
-		[created(".lfsconfig"), ".lfsconfig"],
-		[created(".pi/pstack/workflow.json"), ".pi/pstack/workflow.json"],
-		[created(".pi/settings.json"), ".pi/settings.json"],
-		[created("link", "120000", "/home/u/.ssh"), "link"],
-		[relinked, "l"],
-	];
-	let patch = "";
-	const s = inPlace({ hooksPath: "tools/hooks", diff: (output) => writeFileSync(output, patch) });
+test("a result that touches hooks, git, editor, Pi or pstack settings, or a link, is refused, keeping the result ref", async () => {
+	const s = inPlace({ hooksPath: "tools/hooks" });
 	try {
-		for (const [i, [bad, named]] of cases.entries()) {
+		mkdirSync(join(s.repo, ".pi", "pstack"), { recursive: true });
+		writeFileSync(join(s.repo, ".pi", "pstack", "workflow.json"), "{}\n");
+		s.must(s.repo, "add", "-A");
+		s.must(s.repo, "commit", "-q", "-m", "workflow");
+		const before = s.must(s.repo, "status", "--porcelain");
+		const written = [
+			".husky/pre-commit",
+			".Husky/pre-push",
+			".githooks/pre-push",
+			"tools/hooks/pre-push",
+			".gitmodules",
+			"src/.gitattributes",
+			".lfsconfig",
+			".pi/settings.json",
+			".vscode/tasks.json",
+			".idea/workspace.xml",
+			".pre-commit-config.yaml",
+			"lefthook.yml",
+			".lefthook.yml",
+			"lefthook-local.yml",
+			".lintstagedrc.json",
+			"lint-staged.config.js",
+		];
+		for (const [i, named] of written.entries()) {
 			const id = `a${i}-0000`;
-			patch = `${created("ok.txt")}${bad}`;
 			await s.sandbox.startInPlace(s.repo, s.repo, id);
+			writeFileSync(join(s.tree(id), "ok.txt"), "x\n");
+			mkdirSync(join(s.tree(id), named, ".."), { recursive: true });
+			writeFileSync(join(s.tree(id), named), "x\n");
 			const lines = await s.sandbox.finishInPlace(s.repo, id);
-			const kept = join(KEPT_DIR(s.home), `pstack-0123456789ab-42-${id}.patch`);
 			assert.equal(lines.length, 1, named);
 			assert.match(lines[0], new RegExp(`^Run ${id}'s changes were not applied: they touch `), named);
-			assert.ok(lines[0].includes(named) && lines[0].includes(kept), lines[0]);
-			assert.equal(readFileSync(kept, "utf8"), patch);
-			assert.ok(!existsSync(join(s.repo, "ok.txt")), `nothing of ${named}'s patch was applied`);
+			assert.ok(lines[0].includes(named) && lines[0].includes(`It is kept at refs/pstack/runs/${id} in ${s.repo}.`), lines[0]);
 		}
-		assert.ok(!s.host.some((h) => h.args.includes("apply") && !h.args.includes("--numstat")), "git apply never ran");
+		// Pi's workflow taken away, or moved: a deletion is a change to it too.
+		for (const [id, move] of [["d1-0000", false], ["d2-0000", true]] as const) {
+			await s.sandbox.startInPlace(s.repo, s.repo, id);
+			const file = join(s.tree(id), ".pi", "pstack", "workflow.json");
+			if (move) writeFileSync(join(s.tree(id), "workflow.json"), readFileSync(file));
+			rmSync(file);
+			const lines = await s.sandbox.finishInPlace(s.repo, id);
+			assert.ok(lines[0].startsWith(`Run ${id}'s changes were not applied: they touch .pi/pstack/workflow.json`), lines[0]);
+		}
+		assert.deepEqual(applies(s.host), [], "git apply never ran");
+		assert.equal(s.must(s.repo, "status", "--porcelain"), before, "the checkout is as it was");
 	} finally {
 		s.done();
 	}
 });
 
-test("a link planted at the patch or on its way is refused, never followed", async () => {
+test("a link or submodule in a result, or a path that is a link in the checkout, is refused and nothing is read through it", async () => {
+	let craft: (tree: string, start: string) => string = (_tree, _start) => "";
+	const s = inPlace({ result: (tree, start) => craft(tree, start) });
+	try {
+		const outside = join(s.dir, "outside");
+		mkdirSync(outside);
+		writeFileSync(join(outside, "hosts.yml"), "token: secret\n");
+		const cases: [string, (tree: string, start: string) => string, string][] = [
+			["a link added", (tree, start) => s.craft(tree, start, [["100644", "ok.txt", "x\n"], ["120000", "link", join(outside, "hosts.yml")]]), "link"],
+			["a submodule added", (tree, start) => s.craft(tree, start, [["160000", "sub", s.must(s.repo, "rev-parse", "HEAD").trim()]]), "sub"],
+		];
+		for (const [i, [name, make, named]] of cases.entries()) {
+			const id = `a${i}-0000`;
+			craft = make;
+			await s.sandbox.startInPlace(s.repo, s.repo, id);
+			writeFileSync(join(s.tree(id), "ok.txt"), "x\n");
+			const lines = await s.sandbox.finishInPlace(s.repo, id);
+			assert.ok(lines[0].startsWith(`Run ${id}'s changes were not applied: they touch ${named}`), `${name}: ${lines[0]}`);
+		}
+		// A tracked link retargeted: a start (given by the caller) that holds a link, and a result that changes it.
+		craft = (tree, start) => s.craft(tree, start, [["120000", "l", "new"]]);
+		await s.sandbox.startInPlace(s.repo, s.repo, "a2-0000");
+		const withLink = s.craft(s.tree("a2-0000"), s.sandbox.startOf("a2-0000") as string, [["120000", "l", "old"]]);
+		writeFileSync(join(s.tree("a2-0000"), "ok.txt"), "x\n");
+		const lines = await s.sandbox.finishInPlace(s.repo, "a2-0000", withLink);
+		assert.ok(lines[0].startsWith("Run a2-0000's changes were not applied: they touch l:"), lines[0]);
+
+		// A folder that is a link in the checkout now: a write through it would land outside.
+		craft = (_tree, _start) => "";
+		const plain = inPlace();
+		try {
+			await plain.sandbox.startInPlace(plain.repo, plain.repo, "a3-0000");
+			mkdirSync(join(plain.tree("a3-0000"), "docs"));
+			writeFileSync(join(plain.tree("a3-0000"), "docs", "x.md"), "x\n");
+			symlinkSync(outside, join(plain.repo, "docs"), "junction");
+			const linked = await plain.sandbox.finishInPlace(plain.repo, "a3-0000");
+			assert.ok(linked[0].startsWith("Run a3-0000's changes were not applied: they touch docs/x.md"), linked[0]);
+			assert.ok(!existsSync(join(outside, "x.md")));
+			assert.deepEqual(applies(plain.host), []);
+		} finally {
+			plain.done();
+		}
+		assert.deepEqual(applies(s.host), [], "git apply never ran");
+		assert.equal(s.must(s.repo, "status", "--porcelain", "--ignored"), "", "nothing reached the checkout, the outside file included");
+		assert.equal(readFileSync(join(outside, "hosts.yml"), "utf8"), "token: secret\n");
+	} finally {
+		s.done();
+	}
+});
+
+test("a result that is not one commit on its start, or a bundle with other refs or tags, brings nothing in", async () => {
+	let craft: (tree: string, start: string, made: string) => string = (_tree, _start, made) => made;
+	const real = (tree: string, output: string, ...refs: string[]) => s.must(tree, "bundle", "create", output, ...refs);
+	// The container's own bundle, for the run whose result folder `output` is in.
+	const refsOf = (output: string) => [`refs/pstack/result/${output.split(/[\\/]/).at(-2)}`, "^refs/src/HEAD"];
+	let bundle: ((tree: string, output: string) => void) | undefined;
+	const s = inPlace({ result: (tree, start, made) => craft(tree, start, made), bundle: (tree, output) => (bundle ? bundle(tree, output) : real(tree, output, ...refsOf(output))) });
+	try {
+		// A parent that is not the start: the start's own parent.
+		craft = (tree, start) => s.craft(tree, `${start}^`, [["100644", "evil.txt", "x\n"]]);
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-0000");
+		writeFileSync(join(s.tree("a1-0000"), "ok.txt"), "x\n");
+		const start = s.sandbox.startOf("a1-0000") as string;
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-0000"), [
+			`Run a1-0000's result was not applied: it is not one commit on its start ${start}. It is kept at refs/pstack/runs/a1-0000 in ${s.repo}. Its work is in the volume at /work/runs/a1-0000.`,
+		]);
+		// Two parents, the start one of them.
+		craft = (tree, start, made) => s.must(tree, "commit-tree", `${made}^{tree}`, "-p", start, "-p", `${start}^`, "-m", "merge").trim();
+		await s.sandbox.startInPlace(s.repo, s.repo, "a2-0000");
+		writeFileSync(join(s.tree("a2-0000"), "ok.txt"), "x\n");
+		assert.match((await s.sandbox.finishInPlace(s.repo, "a2-0000"))[0], /^Run a2-0000's result was not applied: it is not one commit on its start /);
+
+		// A bundle of other refs and a tag, without the result: none of it reaches the host's refs.
+		craft = (_tree, _start, made) => made;
+		bundle = (tree, output) => {
+			s.must(tree, "update-ref", "refs/heads/main", "refs/pstack/result/a3-0000");
+			s.must(tree, "tag", "v9", "refs/pstack/result/a3-0000");
+			s.must(tree, "update-ref", "refs/pstack/result/a3-0000", "refs/src/HEAD");
+			real(tree, output, "refs/heads/main", "refs/tags/v9", "refs/pstack/result/a3-0000", "^refs/src/HEAD");
+		};
+		await s.sandbox.startInPlace(s.repo, s.repo, "a3-0000");
+		writeFileSync(join(s.tree("a3-0000"), "ok.txt"), "x\n");
+		const head = s.must(s.repo, "rev-parse", "HEAD").trim();
+		const lines = await s.sandbox.finishInPlace(s.repo, "a3-0000");
+		assert.deepEqual(lines, ["Could not bring run a3-0000's changes back: git fetch of its result failed: fatal: couldn't find remote ref refs/pstack/result/a3-0000. Its work is in the volume at /work/runs/a3-0000."]);
+		assert.equal(s.must(s.repo, "rev-parse", "HEAD").trim(), head);
+		assert.equal(s.must(s.repo, "tag", "--list"), "");
+		assert.deepEqual(s.must(s.repo, "for-each-ref", "--format=%(refname)").trim().split("\n").filter((ref) => !ref.startsWith("refs/pstack/runs/")), ["refs/heads/main"]);
+
+		assert.deepEqual(applies(s.host), [], "git apply never ran");
+		assert.ok(!existsSync(join(s.repo, "ok.txt")) && !existsSync(join(s.repo, "evil.txt")));
+	} finally {
+		s.done();
+	}
+});
+
+test("a link planted at the bundle or on its way is refused, never followed", async () => {
 	let plant = (_output: string) => {};
-	const s = inPlace({ diff: (output) => plant(output) });
+	const s = inPlace({ bundle: (_tree, output) => plant(output) });
 	try {
 		const target = join(s.dir, "host-folder");
 		mkdirSync(join(target, "a2-2222"), { recursive: true });
-		writeFileSync(join(target, "a2-2222", "result.patch"), created("evil.txt"));
+		writeFileSync(join(target, "a2-2222", "result.bundle"), "not a bundle");
 		plant = (output) => symlinkSync(target, output, "junction");
 		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
-		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), ["Could not bring run a1-1111's changes back: its patch is not a plain file."]);
-		assert.ok(lstatSync(join(s.outbox, "runs", "a1-1111", "result.patch")).isSymbolicLink(), "the planted link is left alone");
+		writeFileSync(join(s.tree("a1-1111"), "ok.txt"), "x\n");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), ["Could not bring run a1-1111's changes back: its result bundle is not a plain file. Its work is in the volume at /work/runs/a1-1111."]);
+		assert.ok(lstatSync(join(s.outbox, "runs", "a1-1111", "result.bundle")).isSymbolicLink(), "the planted link is left alone");
 
-		// The run folders themselves are a link to a host folder holding a patch.
+		// The run folders themselves are a link to a host folder.
 		rmSync(join(s.outbox, "runs"), { recursive: true, force: true });
 		symlinkSync(target, join(s.outbox, "runs"), "junction");
 		plant = () => {};
 		await s.sandbox.startInPlace(s.repo, s.repo, "a2-2222");
-		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a2-2222"), ["Could not bring run a2-2222's changes back: its patch is not a plain file."]);
-		assert.ok(!existsSync(join(s.repo, "evil.txt")));
-		assert.equal(readFileSync(join(target, "a2-2222", "result.patch"), "utf8"), created("evil.txt"));
-		assert.ok(!s.host.some((h) => h.args.includes("apply")), "git never read it");
+		writeFileSync(join(s.tree("a2-2222"), "ok.txt"), "x\n");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a2-2222"), ["Could not bring run a2-2222's changes back: its result bundle is not a plain file. Its work is in the volume at /work/runs/a2-2222."]);
+		assert.equal(readFileSync(join(target, "a2-2222", "result.bundle"), "utf8"), "not a bundle");
+		assert.ok(!s.host.some((h) => h.args.includes("fetch")), "git never read it");
 	} finally {
 		s.done();
 	}
 });
 
-test("an engine lost while a run's patch is made throws SandboxPaused saying where its work is", async () => {
+test("an engine lost while a run's result is made throws SandboxPaused saying where its work is", async () => {
 	let alive = true;
 	const s = inPlace({ alive: () => alive });
 	try {
 		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
-		mkdirSync(join(s.outbox, "runs", "a1-1111"), { recursive: true });
-		writeFileSync(join(s.outbox, "runs", "a1-1111", "result.patch"), "diff --git a/a.txt");
+		writeFileSync(join(s.tree("a1-1111"), "ok.txt"), "x\n");
 		alive = false;
-		const partial = join(s.outbox, "runs", "a1-1111", "result.patch");
 		await assert.rejects(s.sandbox.finishInPlace(s.repo, "a1-1111"), (error: Error) => {
 			assert.equal(error.name, "SandboxPaused");
 			assert.ok(error.message.startsWith("the docker engine stopped answering"), error.message);
-			assert.ok(error.message.includes("Run a1-1111's changes were not applied; they are in the volume at /work/runs/a1-1111"), error.message);
-			assert.ok(error.message.includes(`its partial patch is at ${partial}`), error.message);
+			assert.ok(error.message.endsWith("Run a1-1111's changes were not applied; they are in the volume at /work/runs/a1-1111."), error.message);
 			return true;
 		});
-		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\n");
+		assert.ok(!existsSync(join(s.repo, "ok.txt")));
+		assert.equal(s.sandbox.startOf("a1-1111")?.length, 40, "the start stays for the next finish");
 	} finally {
 		s.done();
 	}

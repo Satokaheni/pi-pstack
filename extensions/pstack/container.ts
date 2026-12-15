@@ -38,8 +38,10 @@ const REPO = "/work/repo.git";
 const TREES = "/work/trees";
 /** In-place runs' trees: the checkout's state at the run's start, committed, and the run's edits on top. */
 const RUNS = "/work/runs";
-/** The most a run's result patch may be: the export limit for a whole folder. */
-const PATCH_MAX = CAPS.total;
+/** The most a run's start patch or result bundle may be: the export limit for a whole folder. */
+const RESULT_MAX = CAPS.total;
+/** How the host diffs a run's start and result: every change as itself, whatever the user's diff settings. */
+const DIFF_FLAGS = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none"];
 const NOT_COPIED = "Commit them, add them to .gitignore, or run the task with worktree: true.";
 /**
  * Writes start-files.json's files into a run's tree in the container: node -e <this> <json> <tree>. The host made the list
@@ -239,51 +241,44 @@ function checkRunId(id: string): string {
 	return id;
 }
 
-/** The paths `git apply --numstat -z` lists, a rename's or copy's both, and how many files it names. */
-function numstatPaths(listing: string): { paths: string[]; files: number } {
-	const tokens = listing.split("\0");
-	const paths: string[] = [];
-	let files = 0;
-	for (let i = 0; i < tokens.length; i++) {
-		const entry = /^(?:\d+|-)\t(?:\d+|-)\t([\s\S]*)$/.exec(tokens[i]);
-		if (!entry) continue;
-		files++;
-		if (entry[1]) paths.push(entry[1]);
-		else paths.push(tokens[++i] ?? "", tokens[++i] ?? "");
-	}
-	return { paths, files };
-}
+/** A full commit id: sha-1, or sha-256 in a repository that uses it. */
+const SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+/** Who the container's own commits (a run's start and result) are by. */
+const IDENT = ["-c", "user.name=pstack", "-c", "user.email=pstack@localhost", "-c", "commit.gpgsign=false"];
+/** Tree entry modes the host never writes into the checkout: a link, and a submodule's commit. */
+const LINK_MODES = new Set(["120000", "160000"]);
+/** Files hook managers and editors run commands from. */
+const DENIED_NAMES = [".gitmodules", ".gitattributes", ".lfsconfig", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml", "lefthook-local.yml"];
+/** Folders the same: git's own, hook managers', editors', and Pi's and pstack's (test commands, roles, the extensions Pi loads). */
+const DENIED_FOLDERS = [".git", ".husky", ".githooks", ".vscode", ".idea", ".pi"];
 
 /**
- * The files a patch makes into a link or changes while it is one: a header mode git reads as a link. git reads the mode
- * as octal after any spaces and a +, and a link is any mode with the link type bits.
+ * Whether an in-place run may not change `rel` in the checkout: a file that could run a command with the user's
+ * credentials at pstack's next git call, or when the user opens the checkout. `hooks` is core.hooksPath inside it.
  */
-function linksIn(patch: string): string[] {
-	const links: string[] = [];
-	let file = "a file";
-	for (const line of patch.split("\n")) {
-		const header = /^diff --git .* b\/(.*?)\r?$/.exec(line);
-		if (header) file = header[1];
-		const mode = /^(?:new file mode|new mode|old mode|index [0-9a-fA-F]+\.\.[0-9a-fA-F]+) (.*)$/.exec(line);
-		const value = mode && /^\s*\+?([0-7]+)/.exec(mode[1]);
-		if (value && (Number.parseInt(value[1], 8) & 0o170000) === 0o120000 && !links.includes(file)) links.push(file);
-	}
-	return links;
-}
-
-/**
- * Whether a patch path, under the checkout, holds git's own files, hooks or settings, or pstack's and Pi's (.pi decides
- * the test commands, the roles and the extensions Pi loads): `hooks` is core.hooksPath inside the checkout.
- */
-function gitControlled(rel: string, hooks: string | undefined): boolean {
-	// Windows ignores case and trailing dots and spaces, and knows .git by its short name too.
+function deniedPath(rel: string, hooks: string | undefined): boolean {
+	// Windows ignores case and trailing dots and spaces.
 	const parts = rel.toLowerCase().split(/[\\/]/).map((part) => part.replace(/[. ]+$/, ""));
-	if (parts.some((part) => part === ".git" || part === "git~1" || part === ".husky" || part === ".githooks")) return true;
-	// .lfsconfig points git-lfs, which runs on checkout with the user's credentials, at another server.
-	if ([".gitmodules", ".gitattributes", ".lfsconfig"].includes(parts.at(-1) ?? "") || parts[0] === ".pi") return true;
+	const name = parts.at(-1) ?? "";
+	if (parts.some((part) => DENIED_FOLDERS.includes(part))) return true;
+	// An 8.3 short name, such as GIT~1 for .git, can name any of them on Windows.
+	if (process.platform === "win32" && parts.some((part) => /~\d/.test(part))) return true;
+	if (DENIED_NAMES.includes(name) || name.startsWith(".lintstagedrc") || name.startsWith("lint-staged.config.")) return true;
 	const joined = parts.join("/");
 	// A hooks folder that is the checkout itself makes any file a hook.
 	return hooks !== undefined && (hooks === "" || joined === hooks || joined.startsWith(`${hooks}/`));
+}
+
+/** `git diff --raw -z --no-renames` as entries: each path with its old and new mode. */
+function rawEntries(listing: string): { path: string; modes: string[] }[] {
+	const tokens = listing.split("\0");
+	const entries: { path: string; modes: string[] }[] = [];
+	for (let i = 0; i < tokens.length; i++) {
+		if (!tokens[i].startsWith(":")) continue;
+		entries.push({ path: tokens[i + 1] ?? "", modes: tokens[i].slice(1).split(" ").slice(0, 2) });
+		i++;
+	}
+	return entries;
 }
 
 export class ContainerSandbox implements Sandbox {
@@ -660,7 +655,7 @@ export class ContainerSandbox implements Sandbox {
 		if (inSrc !== "/src" && !inSrc.startsWith("/src/")) throw new Error(`${cwd} is not in the checkout`);
 		if (pathUnder(this.c.mainRoot, "/src", mainRoot) !== "/src") throw new Error(`${mainRoot} is not the checkout this container mounts at /src`);
 		const head = (await this.hostGit(["rev-parse", "--verify", "HEAD"], mainRoot)).trim();
-		if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new Error(`the checkout's HEAD is ${head || "missing"}, not a commit`);
+		if (!SHA.test(head)) throw new Error(`the checkout's HEAD is ${head || "missing"}, not a commit`);
 		const files = await this.untrackedFiles(mainRoot);
 		const dir = `${RUNS}/${id}`;
 		await this.ready();
@@ -674,14 +669,16 @@ export class ContainerSandbox implements Sandbox {
 			const patch = path.join(briefDir, "start.patch");
 			// git writes the patch itself, so its bytes stay as they are whatever the files' encoding.
 			await this.hostGit(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=all", `--output=${patch}`, head], mainRoot);
+			const size = statSync(patch).size;
+			if (size > RESULT_MAX) throw new Error(`the checkout's uncommitted changes make a ${size}-byte patch, more than the ${RESULT_MAX} bytes that can go into the container. Commit them, or run the task with worktree: true.`);
 			writeFileSync(path.join(briefDir, "start-files.json"), JSON.stringify({ files }), { encoding: "utf8", mode: 0o644, flag: "wx" });
 			// The clone gets /src's HEAD now; the tree starts at the commit the diff was made against.
 			await this.mustGit(["-C", REPO, "fetch", "/src", "+HEAD:refs/src/HEAD"], "/work");
 			await this.mustGit(["-C", REPO, "worktree", "add", "--detach", dir, head], "/work");
-			if (statSync(patch).size > 0) await this.mustGit(["-C", dir, "apply", "--binary", "--whitespace=nowarn", `/briefs/${id}/start.patch`], dir);
+			if (size > 0) await this.mustGit(["-C", dir, "apply", "--binary", "--whitespace=nowarn", `/briefs/${id}/start.patch`], dir);
 			if (files.length > 0) await this.mustRun(["node", "-e", WRITE_FILES, `/briefs/${id}/start-files.json`, dir]);
 			await this.mustGit(["-C", dir, "add", "-A"], dir);
-			await this.mustGit(["-C", dir, "-c", "user.name=pstack", "-c", "user.email=pstack@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "--allow-empty", "-m", "pstack-start"], dir);
+			await this.mustGit(["-C", dir, ...IDENT, "commit", "-q", "--no-verify", "--allow-empty", "-m", "pstack-start"], dir);
 			this.starts.set(id, (await this.mustGit(["-C", dir, "rev-parse", "HEAD"], dir)).trim());
 		} finally {
 			try {
@@ -693,62 +690,97 @@ export class ContainerSandbox implements Sandbox {
 		return `${dir}${inSrc.slice("/src".length)}`;
 	}
 
+	/** The start an in-place run's next finish diffs against: its start commit, or the result of its last applied finish. */
+	startOf(runId: string): string | undefined {
+		return this.starts.get(runId);
+	}
+
 	/**
-	 * Writes the run's changes since its start as <outbox>/runs/<id>/result.patch and applies it to the checkout with git
-	 * apply through deps.exec: as it is, else with --3way. Returns report lines; on a conflict, or paths that could run a
-	 * command with the user's credentials, says so and names the kept patch. Throws SandboxPaused, saying where the run's
-	 * work is, when the engine stops answering.
+	 * Commits the run's tree on its start in the container and brings that commit to the host as a bundle, into
+	 * refs/pstack/runs/<runId>. The host then lists the changes from git's own tree diff, refuses links and files that
+	 * could run a command with the user's credentials, makes the patch itself and applies it to the checkout: as it is,
+	 * else with --3way. The host never reads patch text an agent wrote. Returns report lines; throws SandboxPaused, saying
+	 * where the run's work is, when the engine stops answering. `start` (a full sha in the run's tree) replaces the start
+	 * recorded in this session; an applied finish moves the start to its result.
 	 */
-	async finishInPlace(mainRoot: string, id: string): Promise<string[]> {
-		checkRunId(id);
-		const dir = `${RUNS}/${id}`;
-		const start = this.starts.get(id);
-		if (!start) return [`Could not bring run ${id}'s changes back: its start is not recorded in this session. Its work is in the volume at ${dir}.`];
-		const runs = path.join(this.c.outbox, "runs");
-		const runDir = path.join(runs, id);
-		const file = path.join(runDir, "result.patch");
-		// The host reads the outbox only through folders the container made, never through a link it planted.
-		const plainFolders = () => [runs, runDir].every((folder) => lstatSync(folder).isDirectory());
+	async finishInPlace(mainRoot: string, runId: string, start?: string): Promise<string[]> {
+		checkRunId(runId);
+		const dir = `${RUNS}/${runId}`;
+		const where = `Its work is in the volume at ${dir}.`;
+		const notBack = (why: string) => [`Could not bring run ${runId}'s changes back: ${why}. ${where}`];
+		const resultRef = `refs/pstack/result/${runId}`;
+		const hostRef = `refs/pstack/runs/${runId}`;
+		let from: string;
 		try {
 			await this.ready();
-			await this.mustGit(["-C", dir, "add", "-A"], dir);
-			await this.mustRun(["mkdir", "-p", `/outbox/runs/${id}`]);
-			await this.mustGit(["-C", dir, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", `--output=/outbox/runs/${id}/result.patch`, start], dir);
-		} catch (error) {
-			if (!isSandboxPaused(error)) throw error;
-			let partial = false;
-			try {
-				partial = plainFolders() && lstatSync(file).isFile();
-			} catch {
-				// No patch was written.
+			if (start !== undefined) {
+				if (!SHA.test(start)) return notBack(`${start} is not a full commit id`);
+				if ((await this.git(["-C", dir, "cat-file", "-e", `${start}^{commit}`], dir)).error) return notBack(`${start} is not a commit in its tree`);
+				from = start;
+			} else {
+				const recorded = this.starts.get(runId);
+				if (!recorded) return notBack("its start is not recorded in this session");
+				from = recorded;
 			}
-			throw new SandboxPaused(`${error.message}. Run ${id}'s changes were not applied; they are in the volume at ${dir}${partial ? `, and its partial patch is at ${file}` : ""}.`);
+			await this.mustGit(["-C", dir, "add", "-A"], dir);
+			const tree = (await this.mustGit(["-C", dir, "write-tree"], dir)).trim();
+			if (tree === (await this.mustGit(["-C", dir, "rev-parse", `${from}^{tree}`], dir)).trim()) return [`Run ${runId} changed no files.`];
+			const result = (await this.mustGit(["-C", dir, ...IDENT, "commit-tree", tree, "-p", from, "-m", "pstack-result"], dir)).trim();
+			await this.mustGit(["-C", dir, "update-ref", resultRef, result], dir);
+			await this.mustRun(["mkdir", "-p", `/outbox/runs/${runId}`]);
+			// The start is not on the host yet: the bundle carries it, from /src's HEAD on.
+			await this.mustGit(["-C", dir, "bundle", "create", `/outbox/runs/${runId}/result.bundle`, resultRef, "^refs/src/HEAD"], dir);
+		} catch (error) {
+			if (isSandboxPaused(error)) throw new SandboxPaused(`${error.message}. Run ${runId}'s changes were not applied; they are in the volume at ${dir}.`);
+			return notBack((error as Error).message);
 		}
-		const tmp = mkdtempSync(path.join(tmpdir(), "pstack-patch-"));
+		const runs = path.join(this.c.outbox, "runs");
+		const runDir = path.join(runs, runId);
+		const tmp = mkdtempSync(path.join(tmpdir(), "pstack-result-"));
 		try {
-			// The host's private copy: the container can change the outbox's at any time.
-			const copy = path.join(tmp, "result.patch");
+			// The host's private copy, read only through folders the container made: never through a link it planted.
+			const copy = path.join(tmp, "result.bundle");
 			let why: string | undefined;
 			try {
-				if (!plainFolders() || !copyPlainFile(file, copy, PATCH_MAX)) why = "its patch is not a plain file";
+				const plain = [runs, runDir].every((folder) => lstatSync(folder).isDirectory());
+				if (!plain || !copyPlainFile(path.join(runDir, "result.bundle"), copy, RESULT_MAX)) why = "its result bundle is not a plain file";
 			} catch (error) {
-				why = (error as NodeJS.ErrnoException).code === "ENOENT" ? "the container wrote no patch" : `its patch is ${(error as Error).message}`;
+				why = (error as NodeJS.ErrnoException).code === "ENOENT" ? "the container wrote no result bundle" : `its result bundle is ${(error as Error).message}`;
 			}
-			if (why) return [`Could not bring run ${id}'s changes back: ${why}.`];
-			if (statSync(copy).size === 0) return [`Run ${id} changed no files.`];
-			const checked = await this.patchProblem(mainRoot, copy);
-			if ("problem" in checked) return [`Run ${id}'s changes were not applied: ${checked.problem} The patch is kept at ${this.keep(copy, id)}; check it before you apply it yourself.`];
-			// An empty hooks folder of the host's own: no hook in the checkout runs, whatever the patch holds.
+			if (why) return notBack(why);
+			// Only the one ref comes in, under refs/pstack/ (no tags, no submodules), and every object is checked.
+			const fetched = await this.hostExec("git", ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", copy, `+${resultRef}:${hostRef}`], mainRoot);
+			if (fetched.error) return notBack(`git fetch of its result failed: ${outputOf(fetched)}`);
+			const kept = `It is kept at ${hostRef} in ${mainRoot}.`;
+			const type = await this.hostExec("git", ["cat-file", "-t", hostRef], mainRoot);
+			const line = (await this.hostExec("git", ["rev-list", "--parents", "-n", "1", hostRef], mainRoot)).stdout.trim().split(/\s+/);
+			const known = !(await this.hostExec("git", ["cat-file", "-e", `${from}^{commit}`], mainRoot)).error;
+			if (type.error || type.stdout.trim() !== "commit" || line.length !== 2 || line[1] !== from || !known) {
+				return [`Run ${runId}'s result was not applied: it is not one commit on its start ${from}. ${kept} ${where}`];
+			}
+			const result = line[0];
+			const checked = await this.resultProblem(mainRoot, from, result);
+			if ("problem" in checked) return [`Run ${runId}'s changes were not applied: ${checked.problem} ${kept} Compare it with ${from} before you take any of it.`];
+			const patch = path.join(tmp, "result.patch");
+			const made = await this.hostExec("git", ["diff", ...DIFF_FLAGS, "--binary", "--no-color", `--output=${patch}`, from, result], mainRoot);
+			if (made.error) return notBack(`git diff of its result failed: ${outputOf(made)}`);
+			// An empty hooks folder of the host's own: no hook in the checkout runs.
 			const hooks = path.join(tmp, "hooks").replace(/\\/g, "/");
 			mkdirSync(hooks);
-			const apply = (how: string[]) => this.hostExec("git", ["-c", `core.hooksPath=${hooks}`, "apply", ...how, "--binary", copy], mainRoot);
+			const apply = (how: string[]) => this.hostExec("git", ["-c", `core.hooksPath=${hooks}`, "apply", ...how, "--binary", patch], mainRoot);
 			const count = `${checked.files} file${checked.files === 1 ? "" : "s"}`;
-			if (!(await apply([])).error) return [`Applied run ${id}'s changes to ${mainRoot} (${count}).`];
-			// The user changed the same files meanwhile: git merges what it can with the blobs it has.
+			if (!(await apply([])).error) {
+				this.starts.set(runId, result);
+				return [`Applied run ${runId}'s changes to ${mainRoot} (${count}).`];
+			}
+			// The user changed the same files meanwhile: git merges with the start's blobs, which the bundle brought.
 			const merged = await apply(["--3way"]);
-			if (!merged.error) return [`Applied run ${id}'s changes to ${mainRoot} with a three-way merge (${count}).`];
+			if (!merged.error) {
+				this.starts.set(runId, result);
+				return [`Applied run ${runId}'s changes to ${mainRoot} with a three-way merge (${count}); git also staged these edits in your index.`];
+			}
 			return [
-				`Run ${id}'s changes did not apply cleanly to ${mainRoot}; git apply --3way said: ${outputOf(merged).slice(-2000)}. Files it merged with conflicts have conflict markers. The whole patch is kept at ${this.keep(copy, id)}.`,
+				`Run ${runId}'s changes did not apply cleanly to ${mainRoot}; git apply --3way said: ${outputOf(merged).slice(-2000)}. Files it merged with conflicts have conflict markers. The whole patch is kept at ${this.keep(patch, runId)}, and the result at ${hostRef}.`,
 			];
 		} finally {
 			rmSync(tmp, { recursive: true, force: true });
@@ -785,13 +817,13 @@ export class ContainerSandbox implements Sandbox {
 	}
 
 	/**
-	 * Why a run's patch must not be applied on the host, or how many files it changes. Applied in the checkout, a hook, git
-	 * setting or link would run, or reach, something with the user's credentials at pstack's next git call.
+	 * Why a run's result must not reach the checkout, from git's own diff of the two commits on the host, or how many files
+	 * it changes: a link or submodule, a denied path, or a path that is a link in the checkout now.
 	 */
-	private async patchProblem(mainRoot: string, copy: string): Promise<{ problem: string } | { files: number }> {
-		const listing = await this.hostExec("git", ["apply", "--numstat", "-z", copy], mainRoot);
-		if (listing.error) return { problem: `git apply cannot read the patch: ${outputOf(listing).slice(-2000)}.` };
-		const { paths, files } = numstatPaths(listing.stdout);
+	private async resultProblem(mainRoot: string, from: string, result: string): Promise<{ problem: string } | { files: number }> {
+		const listing = await this.hostExec("git", ["diff", ...DIFF_FLAGS, "--raw", "-z", from, result], mainRoot);
+		if (listing.error) return { problem: `git could not compare it with its start: ${outputOf(listing).slice(-2000)}.` };
+		const entries = rawEntries(listing.stdout);
 		// The hooks folder git config names for this checkout (pstack's own -c value has scope command).
 		const config = await this.hostExec("git", ["config", "--show-scope", "--get-all", "core.hooksPath"], mainRoot);
 		const unset = (config.error as { code?: unknown } | undefined)?.code === 1 && !`${config.stderr}${config.stdout}`.trim();
@@ -807,16 +839,22 @@ export class ContainerSandbox implements Sandbox {
 			const inside = path.relative(mainRoot, path.resolve(mainRoot, value.replace(/^~(?=[\\/])/, this.home)));
 			if (inside !== ".." && !inside.startsWith(`..${path.sep}`) && !path.isAbsolute(inside)) hooks = inside.split(path.sep).join("/").toLowerCase();
 		}
-		const touched = [...new Set([...paths.filter((rel) => gitControlled(rel, hooks)), ...linksIn(readFileSync(copy, "latin1"))])];
-		if (touched.length > 0) return { problem: `they touch ${touched.slice(0, LISTED_SKIPS).join(", ")}: git hooks, git, Pi or pstack settings, or links, which could run a command with your credentials on the host.` };
-		return { files };
+		const touched = entries
+			.filter((entry) => entry.modes.some((mode) => LINK_MODES.has(mode)) || deniedPath(entry.path, hooks) || linkOnTheWay(mainRoot, path.resolve(mainRoot, ...entry.path.split("/"))))
+			.map((entry) => entry.path);
+		if (touched.length > 0) {
+			const more = touched.length > LISTED_SKIPS ? ` and ${touched.length - LISTED_SKIPS} more` : "";
+			return { problem: `they touch ${touched.slice(0, LISTED_SKIPS).join(", ")}${more}: links, submodules, or git, hook, editor, Pi or pstack settings, which could run a command with your credentials on the host.` };
+		}
+		return { files: entries.length };
 	}
 
-	/** Keeps a patch the host did not apply where no container reaches it: ~/.pi/agent/pstack/outbox/<repo-hash>/. Returns its path. */
+	/** Keeps a patch the host made and could not apply where no container reaches it: ~/.pi/agent/pstack/outbox/<repo-hash>/. Returns its path. */
 	private keep(copy: string, id: string): string {
 		const dir = path.join(this.home, ".pi", "agent", "pstack", "outbox", this.c.repoHash);
 		mkdirSync(dir, { recursive: true });
-		const kept = path.join(dir, `${this.c.name}-${id}.patch`);
+		// A run can finish more than once, so each kept patch gets a name of its own.
+		const kept = path.join(dir, `${this.c.name}-${id}-${randomBytes(4).toString("hex")}.patch`);
 		copyFileSync(copy, kept, constants.COPYFILE_EXCL);
 		return kept;
 	}

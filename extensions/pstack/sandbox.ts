@@ -59,8 +59,13 @@ export interface Sandbox {
 	toSandboxPath(hostPath: string): string;
 	/** A container's own: the checkout's state copied into a run tree of its own, for a run that edits in place. Returns its dir. */
 	startInPlace?(mainRoot: string, cwd: string, id: string): Promise<string>;
-	/** A container's own: that run's changes applied to the checkout as a patch. Returns report lines. */
-	finishInPlace?(mainRoot: string, id: string): Promise<string[]>;
+	/**
+	 * A container's own: that run's changes since `start` (default: its start, or its last applied finish) applied to the
+	 * checkout as a patch the host makes from git trees. Returns report lines.
+	 */
+	finishInPlace?(mainRoot: string, runId: string, start?: string): Promise<string[]>;
+	/** A container's own: the commit that run's next finish diffs against. */
+	startOf?(runId: string): string | undefined;
 	/** A container's own: why a run on `model` cannot start in it, for want of an API key. */
 	keyProblem?(model?: string): string | undefined;
 }
