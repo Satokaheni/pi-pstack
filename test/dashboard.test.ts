@@ -363,6 +363,12 @@ test("the rows and the side panel make room for the step and the time left", () 
 	const rows = new Dashboard(theme, fakeManager([r]), () => [], () => "overdue").render(80);
 	for (const line of rows) assert.ok(visibleWidth(line) <= 80);
 	assert.match(strip(rows[1]), /bug-fix ▰▰▱▱▱▱ 2\/6 .*\$1\.00$/);
+	assert.match(strip(rows[1]), /taking longer than expected {2}\$1\.00$/);
+	const long = { ...r, label: "a label of twenty-five ch" };
+	const tight = strip(new Dashboard(theme, fakeManager([long]), () => [], () => "overdue").render(80)[1]);
+	assert.match(tight, /2\/6 .* 0s {2}overdue {2}\$1\.00$/, "the short word when the long one does not fit");
+	const free = strip(new Dashboard(theme, fakeManager([{ ...r, cost: 0 }]), () => [], () => "overdue").render(40)[1]);
+	assert.match(free, /bug-fix ▰▰▱▱▱▱ 2\/6/, "the step comes before a time that does not fit");
 	const wide = strip(new Dashboard(theme, fakeManager([r]), () => [], () => "overdue").render(160)[1]);
 	assert.match(wide, /long-model-name.*taking longer than expected {2}\$1\.00$/);
 	const side = new SidePanel(theme, fakeManager([r]), () => [], () => "overdue").render(44).map(strip).join("\n");

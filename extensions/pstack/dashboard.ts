@@ -122,7 +122,7 @@ export class Dashboard implements Component {
 		const left = `${icon} ${fit(label, labelWidth)} `;
 		const progress = this.progress(run);
 		// Room for the playbook and its bar.
-		const right = fitFacts(runFacts(run, this.left), "  ", width - visibleWidth(left) - 2 - Math.min(24, visibleWidth(progress)));
+		const right = runFacts(run, this.left, "  ", width - visibleWidth(left) - 2 - Math.min(24, visibleWidth(progress)));
 		const middleWidth = width - visibleWidth(left) - visibleWidth(right) - 2;
 		const middle = fit(progress, middleWidth);
 		return truncateToWidth(`${left}${middle}  ${t.fg("dim", right)}`, width);
@@ -157,20 +157,22 @@ function statusIcon(run: SubagentRun, t: Theme): string {
 	}[run.status];
 }
 
-function runFacts(run: SubagentRun, left: LeftOf): string[] {
-	return [
-		shortModel(run.model, run.thinking),
-		formatElapsed((run.endedAt ?? Date.now()) - run.startedAt),
-		leftText(left(run)) ?? "",
-		run.cost ? formatCost(run.cost) : "",
-	].filter(Boolean);
-}
-
-/** The facts that fit in `room`: the model goes first, then the times; the cost stays longest. */
-function fitFacts(facts: string[], separator: string, room: number): string {
-	const shown = [...facts];
-	while (shown.length > 1 && visibleWidth(shown.join(separator)) > room) shown.shift();
-	return shown.join(separator);
+/** The run's model, elapsed time, time left and cost, as far as they fit in `room`: the cost matters most, then the time left. */
+function runFacts(run: SubagentRun, left: LeftOf, separator: string, room: number): string {
+	const time = left(run);
+	const facts = [shortModel(run.model, run.thinking), formatElapsed((run.endedAt ?? Date.now()) - run.startedAt), leftText(time) ?? "", run.cost ? formatCost(run.cost) : ""];
+	const shown = ["", "", "", ""];
+	const line = () => shown.filter(Boolean).join(separator);
+	const put = (at: number, text: string): boolean => {
+		shown[at] = text;
+		if (visibleWidth(line()) <= room) return true;
+		shown[at] = "";
+		return false;
+	};
+	put(3, facts[3]);
+	if (!put(2, facts[2]) && time === "overdue") put(2, "overdue");
+	if (put(1, facts[1])) put(0, facts[0]);
+	return line();
 }
 
 /** Why the time left changed a lot, as the agent put it. */
@@ -344,7 +346,7 @@ export class SidePanel implements Component {
 		}
 		// A PR opened before the run finished gets its label and link on lines of their own.
 		if (run.status !== "done" && run.prUrl) lines.push(indent(prLabel(run, t)), indent(prLink(run.prUrl, t)));
-		lines.push(indent(t.fg("dim", fitFacts(runFacts(run, this.left), " · ", inner - 2))));
+		lines.push(indent(t.fg("dim", runFacts(run, this.left, " · ", inner - 2))));
 		return lines;
 	}
 }
@@ -483,7 +485,7 @@ export class AgentsView implements Component {
 		const marker = selected ? t.fg("accent", "›") : " ";
 		const label = selected ? t.fg("accent", t.bold(run.label)) : run.status === "running" ? t.bold(run.label) : run.label;
 		const head = `${marker} ${statusIcon(run, t)} ${label}`;
-		const facts = t.fg("dim", fitFacts(runFacts(run, this.left), " · ", width - visibleWidth(head) - 3));
+		const facts = t.fg("dim", runFacts(run, this.left, " · ", width - visibleWidth(head) - 3));
 		const gap = width - visibleWidth(head) - visibleWidth(facts) - 1;
 		const lines = [gap >= 2 ? `${head}${" ".repeat(gap)}${facts}` : head];
 		const indent = (text: string) => `    ${text}`;

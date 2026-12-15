@@ -26,8 +26,8 @@ The Agents tab says how long a whole task still takes, not only its current step
 
 - `report_step` takes `turns_left_min`, `turns_left_max` and `estimate_note`. The range is for the whole task, up to the final report.
 - Pace: the run's middle turn, so one long wait for a helper or a test run does not change it. The pace of earlier runs of the same kind and model counts as 5 turns. Without earlier runs it needs 3 turns.
-- Correction: the median of actual divided by estimated time, long waits included, over the last 20 runs, once there are 3, kept between 1/4 and 4.
-- Between reports the time counts down, by one usual turn at most while a turn lasts. More than a turn past its end, or 5 minutes into a last turn, it reads "taking longer than expected". The range never exceeds the run's turn limit.
+- Correction: the median of actual divided by estimated time, long waits included, over the last 20 runs, once there are 3, kept between 1/4 and 8. Until then, the high end of a run with several long turns expects more of them.
+- Between reports the time counts down, by one usual turn at most while a turn lasts. With a correction, which has the long turns in it, the time itself counts down. More than a turn or 5 minutes past its end, it reads "taking longer than expected". The range never exceeds the run's turn limit.
 - A continued or follow-up run is not kept: it is only part of a run.
 - An agent that gives no range gets the middle half of earlier runs of the same kind, once there are 3. With neither, "estimating…" for 10 turns, then nothing.
 - `↑ reason` or `↓ reason` shows when the expected total moved by more than a quarter.

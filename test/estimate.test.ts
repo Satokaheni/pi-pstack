@@ -78,7 +78,27 @@ test("estimates that ran short before are stretched by the median, within limits
 	const r = run(5, { step: { text: "s", playbook: "bug-fix" }, estimates: [says(5, 10, 20)] });
 	assert.deepEqual(runLeft(r, past([{ ratio: 2 }, { ratio: 2 }]), 5 * MIN), { low: 10 * MIN, high: 20 * MIN }, "two runs are too few");
 	assert.deepEqual(runLeft(r, past([{ ratio: 1 }, { ratio: 2 }, { ratio: 9 }]), 5 * MIN), { low: 20 * MIN, high: 40 * MIN });
-	assert.deepEqual(runLeft(r, past([{ ratio: 50 }, { ratio: 50 }, { ratio: 50 }]), 5 * MIN), { low: 40 * MIN, high: 80 * MIN });
+	assert.deepEqual(runLeft(r, past([{ ratio: 50 }, { ratio: 50 }, { ratio: 50 }]), 5 * MIN), { low: 80 * MIN, high: 160 * MIN });
+});
+
+test("with a known correction, which counts long turns, the time itself counts down", () => {
+	const slow = past([{ ratio: 4 }, { ratio: 4 }, { ratio: 4 }]);
+	const step = { text: "s", playbook: "bug-fix" };
+	// 10 turns were said, so 40 minutes. Five turns later, one of them a long wait, 24 have gone by.
+	const r = run(10, { step, turnAt: 29 * MIN, turnMs: [...minutesEach(9), 20 * MIN], estimates: [says(5, 10, 10)] });
+	assert.deepEqual(runLeft(r, slow, 29 * MIN), { low: 16 * MIN, high: 16 * MIN });
+	assert.deepEqual(runLeft(r, slow, 49 * MIN), { low: 0, high: 0 });
+	assert.equal(runLeft(r, slow, 51 * MIN), "overdue");
+	const last = run(5, { step, estimates: [says(5, 0, 0)] });
+	assert.deepEqual(runLeft(last, slow, 9 * MIN), { low: 0, high: 0 }, "a long final report");
+});
+
+test("until there is a correction, a run with several long turns gets a high end that has more of them", () => {
+	const turnMs = [...Array.from({ length: 20 }, () => MIN / 3), ...Array.from({ length: 4 }, () => 10 * MIN)];
+	const at = turnMs.reduce((sum, ms) => sum + ms, 0);
+	const r = run(24, { turnAt: at, turnMs, estimates: [{ turn: 24, at, min: 24, max: 24 }] });
+	const left = runLeft(r, none, at) as { low: number; high: number };
+	assert.deepEqual([Math.round(left.low / MIN), Math.round(left.high / MIN)], [8, 38]);
 });
 
 test("a run whose agent gives no range gets the middle half of earlier runs of its kind", () => {
@@ -134,6 +154,7 @@ test("a finished run is kept with its error, and no text of its task", async () 
 	ended({ step: { text: "secret step", playbook: "Bug fix" }, estimates: [says(4, 6, 10), says(10, 5, 5)] });
 	ended({ status: "failed" });
 	ended({ status: "stopped" });
+	ended({ turnMs: undefined }); // From the run manager of an older pstack, which marks nothing.
 	ended({ continued: true }); // Only the rest of a run: it says nothing about a whole one.
 	for (const notify of [...listeners, ...listeners]) notify();
 	await new Promise((resolve) => setImmediate(resolve));

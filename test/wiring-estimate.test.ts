@@ -42,6 +42,7 @@ test("a finished task is kept in the user's pstack folder, for every repository"
 	const run = w.manager.runs[0];
 	run.startedAt = Date.now() - 60_000;
 	run.turns = 4;
+	run.turnMs = [15_000, 15_000, 15_000, 15_000];
 	const message = w.nextMessage();
 	w.manager.clearFinished(); // Tells the listeners, as a real start does.
 	w.manager.finish("a1", undefined);

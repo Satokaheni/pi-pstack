@@ -200,10 +200,12 @@ export class Timings {
 	}
 
 	private finished(run: SubagentRun): void {
-		if (run.status !== "done" || run.continued || run.turns === 0 || run.endedAt === undefined) return;
+		if (run.status !== "done" || run.continued || run.endedAt === undefined) return;
 		const turn = usualTurn(run);
+		// No turns, or a run of an older pstack's manager (kept over a /reload), which does not mark continued ones.
+		if (turn === undefined) return;
 		const ratio = ratioOf(run, turn);
-		this.add({ kind: kindOf(run), ...(run.model ? { model: run.model } : {}), turns: run.turns, ms: run.endedAt - run.startedAt, ...(turn === undefined ? {} : { turn }), ...(ratio === undefined ? {} : { ratio }) });
+		this.add({ kind: kindOf(run), ...(run.model ? { model: run.model } : {}), turns: run.turns, ms: run.endedAt - run.startedAt, turn, ...(ratio === undefined ? {} : { ratio }) });
 	}
 
 	/** `value` at `share` of the newest rows of the first group that has at least `least` of them. */
@@ -232,10 +234,11 @@ export class Timings {
 		return this.ask(`pace ${key}`, groups, (row) => row.turn, ENOUGH);
 	}
 
-	/** What to multiply an agent's estimate by. */
-	factor(run: SubagentRun): number {
+	/** What to multiply an agent's estimate by, once there are enough earlier runs. */
+	factor(run: SubagentRun): number | undefined {
 		const { key, groups } = this.alike(run);
-		return Math.min(4, Math.max(0.25, this.ask(`ratio ${key}`, groups, (row) => row.ratio, ENOUGH) ?? 1));
+		const ratio = this.ask(`ratio ${key}`, groups, (row) => row.ratio, ENOUGH);
+		return ratio === undefined ? undefined : Math.min(8, Math.max(0.25, ratio));
 	}
 
 	/** The middle half of what earlier runs of this run's kind took. General runs have nothing in common. */
@@ -271,16 +274,26 @@ export function runLeft(run: SubagentRun, timings: Timings, now: number): TimeLe
 	const prior = timings.pace(run);
 	const own = usualTurn(run);
 	if (run.turnAt === undefined || own === undefined || (prior === undefined && run.turns < ENOUGH)) return "estimating";
-	const pace = prior === undefined ? own : (run.turns * own + PRIOR_TURNS * prior) / (run.turns + PRIOR_TURNS);
+	const blend = (turn: number) => (prior === undefined ? turn : (run.turns * turn + PRIOR_TURNS * prior) / (run.turns + PRIOR_TURNS));
+	const pace = blend(own);
 	const factor = timings.factor(run);
 	const allowed = run.turnLimit ? Math.max(0, run.turnLimit - run.turns) : Number.POSITIVE_INFINITY;
-	const turnsLeft = (said: number) => Math.min(said * factor - (run.turns - estimate.turn), allowed);
+	if (factor !== undefined) {
+		// The correction is one of time, long turns included, so the time since the estimate counts in full.
+		const left = (said: number) => Math.min(said * factor * pace - (now - estimate.at), allowed * Math.max(1, factor) * pace);
+		if (left(estimate.max) < -Math.max(GRACE, pace)) return "overdue";
+		return { low: Math.max(0, left(estimate.min)), high: Math.max(0, left(estimate.max)) };
+	}
+	const turnsLeft = (said: number) => Math.min(said - (run.turns - estimate.turn), allowed);
 	const [low, high] = [turnsLeft(estimate.min), turnsLeft(estimate.max)];
 	const inTurn = now - run.turnAt;
 	if (high < -1 || (high <= 0 && inTurn > GRACE)) return "overdue";
 	// The turn in progress counts down by one usual turn at most: a long one says nothing about the turns after it.
-	const time = (turns: number) => Math.max(0, turns * pace - Math.min(inTurn, pace));
-	return { low: time(low), high: time(high) };
+	const time = (turns: number, each: number) => Math.max(0, turns * each - Math.min(inTurn, pace));
+	// One long turn may be the only one. After several, the high end expects more of them.
+	const turns = run.turnMs ?? [];
+	const others = turns.length > 1 ? (turns.reduce((sum, ms) => sum + ms, 0) - Math.max(...turns)) / (turns.length - 1) : own;
+	return { low: time(low, pace), high: time(high, Math.max(pace, blend(others))) };
 }
 
 /** `~15–25 min`, `~40 min–2 h`. */
