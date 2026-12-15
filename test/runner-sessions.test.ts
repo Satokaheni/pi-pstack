@@ -51,6 +51,38 @@ const options = (sandbox: Sandbox, over: Partial<SpawnOptions> = {}): SpawnOptio
 const toolLine = (n: number) => JSON.stringify({ type: "tool_execution_start", toolName: "read", toolCallId: `t${n}`, args: { path: `f${n}.ts` } });
 const prints = (...lines: string[]) => `process.stdout.write(${JSON.stringify(lines.map((l) => `${l}\n`).join(""))})`;
 
+test("text that is not ASCII survives a pipe chunk that ends inside a character", async () => {
+	const text = "café 日本 🦆";
+	const line = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } });
+	// Each stream in two writes, the first ending after the first byte of the é.
+	const script = `
+		const send = (stream, text) => {
+			const bytes = Buffer.from(text);
+			const cut = bytes.indexOf("é") + 1;
+			stream.write(bytes.subarray(0, cut), () => setTimeout(() => stream.write(bytes.subarray(cut)), 100));
+		};
+		send(process.stdout, ${JSON.stringify(`${line}\n`)});
+		send(process.stderr, ${JSON.stringify(text)});`;
+	const run = await new SubagentManager(() => {}).start("a1", options(scriptSandbox(script))).done;
+	assert.equal(run.output, text);
+	assert.equal(run.stderr, text);
+});
+
+test("a pull request that a researcher read about is not its own, and another subagent's is", async () => {
+	const url = "https://github.com/nodejs/node/pull/67654";
+	const step = JSON.stringify({ type: "tool_execution_start", toolName: "report_step", toolCallId: "t1", args: { step: "read it", pr_url: url } });
+	const report = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `Merged in ${url}.` }], stopReason: "stop" } });
+	for (const lines of [[report], [step, report]]) {
+		const start = (over: Partial<SpawnOptions>) => new SubagentManager(() => {}).start("a1", options(scriptSandbox(prints(...lines)), over)).done;
+		for (const type of ["researcher", "report-writer"]) {
+			const run = await start({ agent: type, env: { PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: type } });
+			assert.equal(run.prUrl, undefined, type);
+			assert.equal(run.output, `Merged in ${url}.`);
+		}
+		assert.equal((await start({})).prUrl, url);
+	}
+});
+
 test("the runner passes --session with the run's session file and never --no-session", async () => {
 	const launched: Launched[] = [];
 	const manager = new SubagentManager(() => {});
@@ -347,4 +379,27 @@ test("a continued in-place run in the same process keeps the start the sandbox a
 	const place = await inPlaceRun(sandbox, "/host/repo", "/work/runs/a1-0123abcd", "a1", RECORD);
 	await place.bringBack();
 	assert.deepEqual(calls, [`finish a1-0123abcd from ${"e".repeat(40)} into /host/repo`], "no adopt: memory is as new as the record or newer");
+});
+
+test("a long continue note goes as a file, never as one argument", async () => {
+	const launched: Launched[] = [];
+	const note = `Compare.\n${"x".repeat(60_000)}`;
+	await new SubagentManager(() => {}).start("a4", options(scriptSandbox("", launched), { sessionFile: join(root, "a4.jsonl"), continueNote: note })).done;
+	const [{ args, files }] = launched;
+	assert.deepEqual(Object.keys(files), ["note.md"]);
+	assert.equal(files["note.md"], note);
+	assert.ok(args.includes("@/briefs/note.md"), args.join(" "));
+	assert.ok(args.every((arg) => arg.length < 1000), "no argument holds the note");
+});
+
+test("a short continue note stays an argument", async () => {
+	const launched: Launched[] = [];
+	await new SubagentManager(() => {}).start("a4", options(scriptSandbox("", launched), { sessionFile: join(root, "a4.jsonl"), continueNote: "Short." })).done;
+	assert.deepEqual(launched[0].files, {});
+	assert.equal(launched[0].args.at(-1), "Short.");
+});
+
+test("a started run carries its record's origin", () => {
+	const run = new SubagentManager(() => {}).start("a1", options(scriptSandbox(""), { record: { kind: "own", origin: "session-1" } }));
+	assert.equal(run.origin, "session-1");
 });

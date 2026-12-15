@@ -76,4 +76,14 @@ The [Session pickup playbook](../../skills/poteto-mode/playbooks/session-pickup.
 
 **Pitfall:** don't skip this page's skills because "the agent will read the code anyway." An agent that starts editing without a traced model tends to fix the symptom at the first plausible spot. `/how` first is cheaper than the second bug.
 
+## Research beyond the code with `deep-research`
+
+Some answers aren't in the repo. In Pi, with pi-pstack:
+
+```text
+/skill:deep-research which job queues for Postgres keep working through a failover, and what do they cost to run?
+```
+
+[`deep-research`](../../skills/deep-research/SKILL.md) splits the question into topics, sends a researcher to read the web for each one, and saves one report with a link for every claim. Ask more in the same chat and the researcher that read the sources answers. Search terms leave your machine, so keep internal names out of the question. The [README](../../README.md#deep-research) has the setup.
+
 Next: [Design the change](./04-design.md).

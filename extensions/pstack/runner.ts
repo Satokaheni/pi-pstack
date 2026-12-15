@@ -52,6 +52,10 @@ export interface SubagentRun {
 	result?: unknown;
 	/** An in-place run's id in the container's volume: its tree is /work/runs/<sandboxRunId>. */
 	sandboxRunId?: string;
+	/** The main conversation's Pi session id, for a run it started. */
+	origin?: string;
+	/** The last assistant message stopped at the model's output limit, so the output may be incomplete. */
+	cutShort?: boolean;
 	/** Set when the run ends. */
 	endReason?: EndReason;
 	/** The run restarts at its next safe break to pick up new skills and agent files; cleared once it has. */
@@ -127,6 +131,9 @@ export interface AssistantUsage {
 	note: string;
 }
 
+/** A continue note longer than this goes to Pi as a file, not as an argument. */
+const NOTE_FILE_OVER = 4000;
+
 const PR_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g;
 
 function lastPrUrl(text: string): string | undefined {
@@ -173,6 +180,7 @@ export function childEnv(id: string, options: SpawnOptions, base: NodeJS.Process
 		PSTACK_RESULT: undefined,
 		PSTACK_STORY: undefined,
 		PSTACK_READONLY_HELPER: undefined,
+		PSTACK_HELPER_TYPE: undefined,
 		...(options.role ? { PSTACK_FORCE_MODEL: options.model ?? "", PSTACK_FORCE_THINKING: options.thinking ?? "" } : {}),
 		...options.env,
 		PSTACK_SUBAGENT_ID: id,
@@ -227,6 +235,8 @@ export class RunEvents {
 		private readonly label: string,
 		/** At each turn's end. `withTools`: the turn ran tools, so Pi has saved their results and the run goes on. */
 		private readonly onTurnEnd?: (withTools: boolean) => void,
+		/** False for a run that cannot open a pull request: a link it names is one it read about. */
+		private readonly opensPrs = true,
 	) {}
 
 	handle(line: string): void {
@@ -250,7 +260,7 @@ export class RunEvents {
 							playbook: typeof args.playbook === "string" ? args.playbook : this.run.step?.playbook,
 						};
 					}
-					if (typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) this.run.prUrl = lastPrUrl(args.pr_url);
+					if (this.opensPrs && typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) this.run.prUrl = lastPrUrl(args.pr_url);
 				} else if (event.toolName === "submit_result") {
 					this.pendingResults.set(event.toolCallId, args);
 					this.run.activity = "submitting its result";
@@ -282,6 +292,7 @@ export class RunEvents {
 				this.run.turns++;
 				this.run.cost += message.usage?.cost?.total ?? 0;
 				this.stopReason = message.stopReason;
+				this.run.cutShort = message.stopReason === "length";
 				if (message.errorMessage) this.run.error = message.errorMessage;
 				const text = textOf(message.content).trim();
 				if (text) this.run.output = text;
@@ -456,6 +467,7 @@ export class SubagentManager {
 			story: options.story,
 			stage: options.stage,
 			sandboxRunId: options.record?.sandboxRunId,
+			origin: options.record?.origin,
 			done: new Promise((resolve) => {
 				resolveDone = resolve;
 			}),
@@ -505,6 +517,9 @@ export class SubagentManager {
 		this.processes.set(id, { sandbox, options, env });
 		// A continued run's task is in its session already.
 		const files: Record<string, string> = options.continueNote === undefined ? { "task.md": options.prompt } : {};
+		// A long note would pass the limit of one command-line argument (about 32,000 characters on Windows), so it goes as a file too.
+		const noteAsFile = options.continueNote !== undefined && options.continueNote.length > NOTE_FILE_OVER;
+		if (noteAsFile) files["note.md"] = options.continueNote as string;
 		if (options.agentPrompt) files["agent.md"] = options.agentPrompt;
 		const failed = (error: unknown) => this.end(run, options, resolveDone, "failed", restart ? restartError(error) : error);
 
@@ -521,7 +536,8 @@ export class SubagentManager {
 					if (options.readonly) args.push("--tools", "-edit,-write");
 					if (paths["agent.md"]) args.push("--append-system-prompt", paths["agent.md"]);
 					// Pi reads an argument that starts with - as a flag and one that starts with @ as a file.
-					if (options.continueNote !== undefined) args.push(/^[-@]/.test(options.continueNote) ? ` ${options.continueNote}` : options.continueNote);
+					if (noteAsFile) args.push(`@${paths["note.md"]}`, "Carry out the follow-up in the attached file. Your final message is your report to the agent that delegated it.");
+					else if (options.continueNote !== undefined) args.push(/^[-@]/.test(options.continueNote) ? ` ${options.continueNote}` : options.continueNote);
 					else args.push(`@${paths["task.md"]}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
 					return args;
 				});
@@ -562,6 +578,8 @@ export class SubagentManager {
 		// This process's refresh stop was sent; it gave its final reply (a turn without tools that was not cut off).
 		let refreshStopSent = false;
 		let finalReply = false;
+		// An agent with its own tool list (a researcher) has no shell to open one with.
+		const opensPrs = options.env?.PSTACK_HELPER_TYPE === undefined;
 		const events = new RunEvents(
 			run,
 			() => {
@@ -582,16 +600,18 @@ export class SubagentManager {
 					this.refreshing.delete(id);
 				}
 			},
+			opensPrs,
 		);
 
-		child.stdout?.on("data", (chunk: Buffer) => {
-			const lines = chunk.toString().split("\n");
+		// setEncoding keeps a character that a chunk ends inside for the next one.
+		child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+			const lines = chunk.split("\n");
 			lines[0] = buffer + lines[0];
 			buffer = lines.pop() ?? "";
 			for (const line of lines) events.handle(line);
 		});
-		child.stderr?.on("data", (chunk: Buffer) => {
-			run.stderr = (run.stderr + chunk.toString()).slice(-8000);
+		child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+			run.stderr = (run.stderr + chunk).slice(-8000);
 		});
 
 		let over = false;
@@ -617,7 +637,7 @@ export class SubagentManager {
 				if (!this.stopped.has(id)) run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
 			}
 			this.settle(run, options, status);
-			if (!run.prUrl && run.endReason === "done") run.prUrl = lastPrUrl(run.output);
+			if (opensPrs && !run.prUrl && run.endReason === "done") run.prUrl = lastPrUrl(run.output);
 			launch.cleanup();
 			this.changedSafely();
 			resolveDone(run);

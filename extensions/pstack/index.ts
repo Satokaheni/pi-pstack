@@ -14,6 +14,7 @@ import {
 	createReadToolDefinition,
 	type ExtensionAPI,
 	type ExtensionContext,
+	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -28,6 +29,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink, processOwner } from "./core.ts";
+import { SESSION } from "./container.ts";
 import { HerdrBlocked, isHerdrBlocked } from "./herdr.ts";
 import { workflowBrief } from "./briefs.ts";
 import { historyLine, listHistory, undoEdit } from "./curator-history.ts";
@@ -45,6 +47,7 @@ import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
+import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, nextStep, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -52,7 +55,7 @@ import { type RunRecord, savesRuns } from "./runs.ts";
 import { isSandboxPaused, notBroughtBack, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
 import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
-import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
+import { checkoutRoot, ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -79,15 +82,27 @@ const AGENTS_DIR = path.join(PKG_DIR, "agents");
 /** What a subagent is told after a /reload restarts it at a safe break, continuing its session. */
 const REFRESH_NOTE = "Your skills, agent instructions or project context were updated. Carry on from where you were.";
 
-/** A packaged agent's prompt: its file without the frontmatter. */
-function readAgent(name: string): string {
-	return fs.readFileSync(path.join(AGENTS_DIR, `${name}.md`), "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
+interface PackagedAgent {
+	/** Its file without the frontmatter. */
+	prompt: string;
+	/** The only tools its subagent gets besides report_step; undefined when its file names none. */
+	tools?: string[];
 }
 
-function loadAgents(): Map<string, string> {
-	const agents = new Map<string, string>();
+function readAgent(name: string): PackagedAgent {
+	const file = fs.readFileSync(path.join(AGENTS_DIR, `${name}.md`), "utf8");
+	return { prompt: file.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim(), tools: limitedTools(file) };
+}
+
+function loadAgents(): Map<string, PackagedAgent> {
+	const agents = new Map<string, PackagedAgent>();
 	for (const file of fs.existsSync(AGENTS_DIR) ? fs.readdirSync(AGENTS_DIR) : []) {
-		if (file.endsWith(".md")) agents.set(file.slice(0, -3), readAgent(file.slice(0, -3)));
+		if (!file.endsWith(".md")) continue;
+		try {
+			agents.set(file.slice(0, -3), readAgent(file.slice(0, -3)));
+		} catch {
+			// An unreadable file defines no agent. A throw here would unload pstack, and a helper's limits with it.
+		}
 	}
 	return agents;
 }
@@ -99,7 +114,7 @@ function loadAgents(): Map<string, string> {
 function agentSource(id: string, name: string, link: PiLink | undefined): () => string | undefined {
 	return () => {
 		try {
-			return readAgent(name);
+			return readAgent(name).prompt;
 		} catch (error) {
 			link?.log(`pstack: run ${id} keeps its ${name} prompt; its agent file could not be read again: ${errorText(error)}`);
 			return undefined;
@@ -215,13 +230,19 @@ export async function inPlaceRun(
 	return { runCwd, sandboxRunId: runId, bringBack };
 }
 
-/** A run's report, with what came back to the host once it ended (done, failed or stopped); its record then says so. */
-async function reportWith(core: Core | undefined, finished: SubagentRun, bringBack?: () => Promise<BroughtBack>): Promise<string> {
-	if (!bringBack) return report(finished);
+/**
+ * A run's report, with what came back to the host once it ended (done, failed or stopped); its record then says so.
+ * `answer`: the run answered a follow-up.
+ */
+async function reportWith(core: Core | undefined, finished: SubagentRun, bringBack?: () => Promise<BroughtBack>, answer = false): Promise<string> {
+	// Only the main session, which has a core, has save_report.
+	const next = core ? nextStep(finished, answer) : undefined;
+	const ending = next ? ["", next] : [];
+	if (!bringBack) return [report(finished), ...ending].join("\n");
 	const { lines, back } = await bringBack();
 	// A core made by an older pstack (before a /reload) records no work that is still coming back.
 	if (back) core?.resume?.broughtBack?.(finished.id);
-	return [report(finished), "", ...lines].join("\n");
+	return [report(finished), "", ...lines, ...ending].join("\n");
 }
 
 /** Shows a subagent's report in whichever session is live now. */
@@ -232,8 +253,8 @@ function sendReport(link: PiLink | undefined, id: string, content: string): void
 }
 
 /** A background run's report goes to whichever session is live when it ends. */
-function reportWhenDone(core: Core | undefined, run: SubagentRun, bringBack?: () => Promise<BroughtBack>): void {
-	void run.done.then((finished) => reportWith(core, finished, bringBack)).then((content) => sendReport(core?.link, run.id, content));
+function reportWhenDone(core: Core | undefined, run: SubagentRun, bringBack?: () => Promise<BroughtBack>, answer = false): void {
+	void run.done.then((finished) => reportWith(core, finished, bringBack, answer)).then((content) => sendReport(core?.link, run.id, content));
 }
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
@@ -356,6 +377,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const resultKind = resultKindOfRun(process.env);
 	// A role-less task spawned in orchestrator mode: the orchestrator's limits apply here and to every task it spawns.
 	const readonlyHelper = process.env.PSTACK_READONLY_HELPER === "1";
+	// A helper whose agent file has its own tool list: that list is all it gets, whatever the mode or workflow.json says.
+	const helperType = process.env.PSTACK_HELPER_TYPE;
 	const agents = loadAgents();
 	// What the user's git, ssh and gh config was at load: pstack's credentialed calls stop if an agent changes it.
 	captureUserConfig();
@@ -390,8 +413,37 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		return core;
 	};
 	const orchestrator = (): Orchestrator => requireCore().orchestrator;
-	// A read-only role run (the rubber duck) keeps its submit_result.
-	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step", ...(resultKind ? ["submit_result"] : [])]) : undefined;
+	let helperTools: Set<string> | undefined;
+	let helperReason = HELPER_REASON;
+	if (helperType !== undefined) {
+		// A type that is no packaged agent with a list keeps only report_step, never a wider set.
+		helperTools = new Set([...(agents.get(helperType)?.tools ?? []), "report_step"]);
+		helperReason = `You are a ${helperType} helper: your only tools are ${[...helperTools].join(", ")}. Your final message is your report.`;
+	} else if (readonlyHelper) {
+		// A read-only role run (the rubber duck) keeps its submit_result.
+		helperTools = new Set([...ORCHESTRATOR_TOOLS, "report_step", ...(resultKind ? ["submit_result"] : [])]);
+	}
+	// A helper that reads pages: a page may try to have it read a secret here and put it in a web address.
+	const readsWeb = helperType !== undefined && WEB_TOOLS.some((name) => helperTools?.has(name));
+	if (readsWeb) cloneLinksAsFiles(process.env);
+	const readPlaces = (cwd: string): ReadPlaces => {
+		// In the container a linked worktree's .git names a host folder, so git can tell neither checkout there.
+		const inSandbox = process.env.PSTACK_IN_SANDBOX === "1";
+		return {
+			cwd,
+			checkout: checkoutRoot(cwd) ?? (inSandbox ? SESSION : undefined),
+			main: mainCheckoutRoot(cwd) ?? (inSandbox ? "/src" : cwd),
+			pkgDir: PKG_DIR,
+			tmp: os.tmpdir(),
+			home: deps.home,
+			agentDirs: [path.join(deps.home, ".pi", "agent"), getAgentDir()],
+		};
+	};
+	/** The environment that limits a helper's process: an agent with its own tool list always has one, another only when `restricted`. */
+	const helperEnv = (agent: string, restricted: boolean): Record<string, string> | undefined => {
+		if (agents.get(agent)?.tools) return { PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: agent };
+		return restricted ? { PSTACK_READONLY_HELPER: "1" } : undefined;
+	};
 	let todos: TodoItem[] = [];
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
@@ -461,9 +513,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				model: record.model,
 				thinking: record.thinking,
 				readonly: record.readonly,
-				env: record.readonlyHelper ? { PSTACK_READONLY_HELPER: "1" } : undefined,
+				env: helperEnv(record.agent, record.readonlyHelper),
 				background: true,
-				agentPrompt: general ? undefined : agents.get(record.agent),
+				agentPrompt: general ? undefined : agents.get(record.agent)?.prompt,
 				agentSource: general ? undefined : agentSource(record.id, record.agent, made.link),
 				worktree,
 				depth,
@@ -481,7 +533,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		} catch (error) {
 			return why(errorText(error));
 		}
-		reportWhenDone(made, run, bringBack);
+		reportWhenDone(made, run, bringBack, followUp !== undefined);
 		return undefined;
 	};
 
@@ -691,14 +743,17 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			return;
 		}
 		if (helperTools) {
-			try {
-				const allow = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
-				helperTools = new Set([...helperTools, ...allow]);
-			} catch {
-				// A bad workflow.json keeps the read-only set.
+			if (helperType !== undefined) pi.setActiveTools([...helperTools]);
+			else {
+				try {
+					const allow = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
+					helperTools = new Set([...helperTools, ...allow]);
+				} catch {
+					// A bad workflow.json keeps the read-only set.
+				}
+				const allowed = helperTools;
+				pi.setActiveTools(pi.getActiveTools().filter((name) => allowed.has(name)));
 			}
-			const allowed = helperTools;
-			pi.setActiveTools(pi.getActiveTools().filter((name) => allowed.has(name)));
 		}
 		dashboard?.refresh();
 	});
@@ -730,7 +785,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		if (helperTools) {
 			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
-			return toolBlocked(event.toolName, command, helperTools) ? { block: true, reason: HELPER_REASON } : undefined;
+			if (toolBlocked(event.toolName, command, helperTools)) return { block: true, reason: helperReason };
+			const given = readsWeb ? localPaths(event.toolName, event.input) : [];
+			if (given.length === 0) return undefined;
+			const places = readPlaces(ctx?.cwd ?? process.cwd());
+			const refused = given.map((each) => readRefusal(each, places)).find((reason) => reason !== undefined);
+			return refused ? { block: true, reason: refused } : undefined;
 		}
 		const blocked = core?.orchestrator.toolCall(event);
 		if (blocked) return blocked;
@@ -851,10 +911,18 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		if (helperType !== undefined && helperTools) {
+			// Again, since a session_start handler after ours may have changed them: on some models pi-web-access leaves only a
+			// loader for its tools on. Pi puts an edit of selectedTools above what later handlers activate.
+			pi.setActiveTools([...helperTools]);
+			event.systemPromptOptions.selectedTools = pi.getActiveTools();
+		}
 		const rules = modelRules();
 		const lines = [
 			`pstack is installed at ${PKG_DIR}. Its skills use Cursor tool names. Before you follow any pstack skill, read ${ADAPTER} once per session. It maps those names to Pi.`,
 			`The poteto-mode skill is ${path.join(PKG_DIR, "skills", "poteto-mode", "SKILL.md")}.`,
+			// Pi's prompt has no date, and a model asked for one makes it up. UTC, as in a saved report's file name.
+			`Today's date is ${new Date(deps.now()).toISOString().slice(0, 10)} (UTC). Your training data is older, so never guess the date.`,
 		];
 		if (rules) lines.push(`pstack model roles, from ${rules.file}:`, rules.text);
 		else lines.push("No pstack model rule exists yet. Each role uses its skill's default until /skill:setup-pstack writes ~/.pi/agent/pstack-models.md.");
@@ -863,7 +931,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				"",
 				`You are pstack subagent "${subagentLabel}" (${subagentId}). The agent that delegated this task watches a dashboard of your progress.`,
 				'Call report_step when you start each step of the playbook or plan you follow. Give the step a short name, its number and the total, and the playbook when there is one, such as step "Plan the fix", index 3, total 6, playbook "bug-fix".',
-				"When you open a pull request, call report_step with pr_url. Your final message is your report to that agent.",
+				`${helperType === undefined ? "When you open a pull request, call report_step with pr_url. " : ""}Your final message is your report to that agent.`,
 			);
 		}
 		if (resultKind) {
@@ -872,7 +940,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				`You run the ${stage ?? resultKind} step as role ${process.env.PSTACK_ROLE ?? "unknown"}${story}. End by calling submit_result once with your result. The extension reads only submit_result: a run without it counts as no result.`,
 			);
 		}
-		if (helperTools) lines.push("", HELPER_REASON);
+		if (helperTools) lines.push("", helperReason);
 		if (core) lines.push(...core.orchestrator.promptLines());
 		if (core?.orchestrator.mode) {
 			const epic = core.orchestrator.snapshot()?.state;
@@ -882,18 +950,31 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	});
 
 	if (depth < MAX_DEPTH) {
+		/** The finished runs of this conversation that `notesFrom` names, or the first reason one cannot be used. */
+		const notesOf = (ids: readonly string[] | undefined, ctx: ExtensionContext): SubagentRun[] | string => {
+			const notes: SubagentRun[] = [];
+			for (const id of new Set(ids)) {
+				const found = finishedReport(runs().runs, id, core ? ctx.sessionManager.getSessionId() : undefined);
+				if (typeof found === "string") return found;
+				notes.push(found);
+			}
+			return notes;
+		};
+
 		/**
 		 * A follow-up message to a finished subagent this conversation started: only from the main session, and only with
-		 * description and prompt, since the run keeps its own agent, model and folder.
+		 * description, prompt and notesFrom, since the run keeps its own agent, model and folder.
 		 */
-		const followUp = async (params: { followUp?: string; description: string; prompt: string } & Record<string, unknown>, ctx: ExtensionContext): Promise<string> => {
+		const followUp = async (params: { followUp?: string; description: string; prompt: string; notesFrom?: string[] } & Record<string, unknown>, ctx: ExtensionContext): Promise<string> => {
 			const id = params.followUp ?? "";
 			const why = (reason: string) => `Cannot follow up ${id}: ${reason}.`;
 			if (subagentId || process.env.PSTACK_IN_SANDBOX === "1") return why("follow-ups are only for the main session");
-			if (FOLLOW_UP_UNSET.some((key) => params[key] !== undefined)) return why("a follow-up keeps the run's agent, model and folder; give only followUp, description and prompt");
+			if (FOLLOW_UP_UNSET.some((key) => params[key] !== undefined)) return why("a follow-up keeps the run's agent, model and folder; give only followUp, description, prompt and notesFrom");
 			const resume = core?.resume;
 			if (!resume) return why(`no run ${id}`);
-			const sent = await resume.followUp(id, ctx.sessionManager.getSessionId(), params.prompt, params.description);
+			const notes = notesOf(params.notesFrom, ctx);
+			if (typeof notes === "string") return notes;
+			const sent = await resume.followUp(id, ctx.sessionManager.getSessionId(), withNotes(params.prompt, notes), params.description);
 			if ("refused" in sent) return sent.refused;
 			return `Sent the follow-up to subagent ${id} "${sent.label}". Its answer arrives as a message when it finishes.`;
 		};
@@ -919,15 +1000,20 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				),
 				story: Type.Optional(Type.String({ description: "Story id, for story steps with role" })),
 				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words. With followUp it may be empty, to keep the run's earlier label." }),
-				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else. With followUp, the message to the subagent." }),
+				prompt: Type.String({ description: "The full brief. List file paths, and paste upstream reports or, without role, name finished subagents of this conversation in notesFrom; the subagent sees nothing else. With followUp, the message to the subagent." }),
+				notesFrom: Type.Optional(
+					Type.Array(Type.String(), {
+						description: 'Ids of finished subagents of this conversation, such as ["a1","a2"]. Their full reports are added to the end of prompt, so do not paste them.',
+					}),
+				),
 				followUp: Type.Optional(
 					Type.String({
 						description:
-							"The id of a finished subagent this conversation started (such as a3): it continues its own conversation under that id with prompt as its only new message, and its answer arrives as a message. Give only description and prompt with it.",
+							"The id of a finished subagent this conversation started (such as a3): it continues its own conversation under that id with prompt as its only new message, and its answer arrives as a message. Give only description, prompt and notesFrom with it.",
 					}),
 				),
 				subagent_type: Type.Optional(
-					Type.String({ description: 'Agent persona: "generalPurpose" (default), "poteto-agent" or "comment-sicko"' }),
+					Type.String({ description: 'Agent persona: "generalPurpose" (default), "poteto-agent" or "comment-sicko"; for the deep-research skill, "researcher" (one topic of web research) or "report-writer" (the report from the researchers\' notes)' }),
 				),
 				model: Type.Optional(
 					Type.String({
@@ -943,6 +1029,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 				if (params.followUp !== undefined) return text(await followUp(params, ctx));
 				if (params.role !== undefined) {
+					if (params.notesFrom?.length) return text("notesFrom goes with a task without role; paste upstream reports into a role's brief.");
 					if (subagentId) return text("A task with role runs only from the main session, which orchestrates the epic.");
 					if (params.role === DUCK_ROLE) return text(await requireCore().ducks.spawn(params, signal, ctx));
 					return text(await orchestrator().roleTask({ ...params, role: params.role }, signal, ctx));
@@ -952,17 +1039,31 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const forcedModel = process.env.PSTACK_FORCE_MODEL;
 				const roleRun = resultKind !== undefined;
 				if ((roleRun || forcedModel !== undefined) && (params.model !== undefined || params.worktree)) return text(ROLE_HELPER_REASON);
-				// In orchestrator mode, in its helpers and in role runs, a task without role is a read-only helper.
-				const restricted = readonlyHelper || roleRun || core?.orchestrator.mode === true;
+				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
+				const general = ["generalPurpose", "general-purpose", "general"].includes(type);
+				const ownTools = general ? undefined : agents.get(type)?.tools;
+				if (ownTools) {
+					if (params.worktree) return text(`A ${type} only reads, so it takes no worktree.`);
+					const here = new Set(pi.getAllTools().map((tool) => tool.name));
+					const missing = WEB_TOOLS.filter((name) => ownTools.includes(name) && !here.has(name));
+					if (missing.length > 0) {
+						return text(
+							`The ${type} subagent needs the web tools ${missing.join(", ")}, from ${WEB_PACKAGE}. Ask the user to run "pi install ${WEB_PACKAGE}" and restart Pi; never install it yourself. The README's "Deep research" section says how to keep search on Exa.`,
+						);
+					}
+				}
+				// In orchestrator mode, in its helpers and in role runs, a task without role is a read-only helper. An agent with its own tool list always is.
+				const restricted = readonlyHelper || roleRun || core?.orchestrator.mode === true || ownTools !== undefined;
 				if (restricted && params.worktree) {
 					return text("A task without role is a read-only helper here, so it takes no worktree. Run the step with role, or ask the user to type /orchestrator off.");
 				}
 				const manager = runs();
-				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
-				const general = ["generalPurpose", "general-purpose", "general"].includes(type);
 				if (!general && !agents.has(type)) {
 					return text(`Unknown subagent_type "${type}". Use generalPurpose or one of: ${[...agents.keys()].join(", ")}.`);
 				}
+				// Before the sandbox, a run id or a worktree: a refusal leaves nothing behind.
+				const notes = notesOf(params.notesFrom, ctx);
+				if (typeof notes === "string") return text(notes);
 				// The main session's runs go where the session's agents run; a subagent's run where the subagent runs.
 				const sandbox = core ? await ownSandbox(core.orchestrator) : plain;
 				if (typeof sandbox === "string") return text(sandbox);
@@ -1016,15 +1117,15 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const run = manager.start(id, {
 					label: params.description,
 					agent: general ? "general" : type,
-					prompt: params.prompt,
+					prompt: withNotes(params.prompt, notes),
 					cwd: runCwd,
 					model: choice.model,
 					thinking: choice.thinking,
 					modelNote: choice.note,
 					readonly: restricted || (params.readonly ?? false),
-					env: restricted ? { PSTACK_READONLY_HELPER: "1" } : undefined,
+					env: helperEnv(type, restricted),
 					background,
-					agentPrompt: general ? undefined : agents.get(type),
+					agentPrompt: general ? undefined : agents.get(type)?.prompt,
 					agentSource: general ? undefined : agentSource(id, type, core?.link),
 					worktree,
 					depth,
@@ -1164,6 +1265,36 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			return text(`Plan: ${done}/${todos.length} done.${current ? ` In progress: ${current.content}.` : ""}`);
 		},
 	});
+
+	if (!subagentId) {
+		// The orchestrator cannot write files: this is how it saves a report. It runs in Pi's own process on the host, like todo and epic.
+		pi.registerTool({
+			name: "save_report",
+			label: "Save report",
+			description: "Save the finished report of a report-writer subagent as a file under .pi/pstack/research in the project. Pass the writer's run id and a title; the file is named from the date and the title and never replaces another.",
+			promptSnippet: "Save a report-writer's finished report as a file in the project (deep research).",
+			parameters: Type.Object({
+				run: Type.String({ description: "Id of the finished report-writer run, such as a4" }),
+				title: Type.String({ description: "The report's title; it names the file" }),
+			}),
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				const found = finishedReport(runs().runs, params.run, ctx.sessionManager.getSessionId());
+				if (typeof found === "string") return text(found);
+				if (found.agent !== "report-writer") {
+					return text(
+						`save_report saves only a report-writer's report; ${found.id} is a ${found.agent}. Nothing is saved yet. Now call task with subagent_type "report-writer", the question in prompt, and notesFrom naming every finished researcher, such as ["${found.id}"]. Then call save_report with the writer's id.`,
+					);
+				}
+				const root = mainCheckoutRoot(ctx.cwd) ?? path.resolve(ctx.cwd);
+				try {
+					const file = saveReport(root, params.title, found.output, deps.now());
+					return text(`Saved the report to ${file}.`);
+				} catch (error) {
+					return text(errorText(error));
+				}
+			},
+		});
+	}
 
 	if (resultKind) {
 		pi.registerTool({

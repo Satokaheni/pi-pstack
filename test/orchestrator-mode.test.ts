@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { isForbiddenRemote, isForbiddenTool, isWriteCommand, ORCHESTRATOR_TOOLS, type PushContext, type PushRepo, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
 
 test("the orchestrator keeps only read-only tools, bash and its own", () => {
-	assert.deepEqual([...ORCHESTRATOR_TOOLS], ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"]);
+	assert.deepEqual([...ORCHESTRATOR_TOOLS], ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user", "save_report"]);
 });
 
 test("toolBlocked: allowlist, then the bash write guard", () => {

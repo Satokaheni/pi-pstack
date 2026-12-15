@@ -54,3 +54,13 @@ test("report_step and assistant messages still update the run", () => {
 	assert.equal(run.turns, 1);
 	assert.equal(events.stopReason, "stop");
 });
+
+test("a message that stopped at the output limit marks the run cut short, and a later one clears it", () => {
+	const run = newRun();
+	const events = new RunEvents(run, () => {}, () => {}, "review");
+	const message = (stopReason: string) => line({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "t" }], stopReason } });
+	events.handle(message("length"));
+	assert.equal(run.cutShort, true);
+	events.handle(message("stop"));
+	assert.equal(run.cutShort, false);
+});

@@ -197,7 +197,7 @@ test("claimFollowUp claims only this conversation's finished own run", () => {
 
 test("followUp with role or agent set is refused", async () => {
 	const w = await finishedRun();
-	const refusal = "Cannot follow up a1: a follow-up keeps the run's agent, model and folder; give only followUp, description and prompt.";
+	const refusal = "Cannot follow up a1: a follow-up keeps the run's agent, model and folder; give only followUp, description, prompt and notesFrom.";
 	assert.equal(await w.tool("task", { followUp: "a1", role: "code-writer", description: "", prompt: "More." }), refusal);
 	assert.equal(await w.tool("task", { followUp: "a1", subagent_type: "poteto-agent", description: "", prompt: "More." }), refusal);
 	assert.equal(await w.tool("task", { followUp: "a1", model: "opus high", description: "", prompt: "More." }), refusal);

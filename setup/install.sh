@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Sets up the Pi harness on a new macOS or Linux machine: Pi, the CodeGraph CLI, and the Pi packages
-# this repo is built around (pi-pstack, pi-tuck, pi-codegraph, agentmemory). Safe to run again.
+# this repo is built around (pi-pstack, pi-tuck, pi-codegraph, pi-web-access, agentmemory). Safe to run again.
 #   sh setup/install.sh
 set -eu
 PSTACK_SOURCE="${PSTACK_SOURCE:-git:github.com/Satokaheni/pi-pstack}"
@@ -23,6 +23,25 @@ step "Install pi-tuck 1.18.1 (model-free compaction)"
 pi install npm:pi-tuck@1.18.1
 step "Install pi-codegraph 0.10.0 (per-worktree CodeGraph)"
 pi install npm:@henryqw/pi-codegraph@0.10.0
+step "Install pi-web-access 0.48.0 (web search and page fetch for deep research)"
+pi install npm:pi-web-access@0.48.0
+# Only Exa may be used. This looks for web-search.json where pi-web-access 0.48.0 does (PI_CODING_AGENT_DIR and nowhere
+# else; or XDG_CONFIG_HOME/pi, then ~/.pi; or ~/.pi/agent, then ~/.pi) and writes one only when it would find none.
+# web-search: begin
+older="$HOME/.pi/web-search.json"
+if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+	search_dir="$PI_CODING_AGENT_DIR"
+	older=""
+elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+	search_dir="$XDG_CONFIG_HOME/pi"
+else
+	search_dir="$HOME/.pi/agent"
+fi
+if [ ! -e "$search_dir/web-search.json" ] && { [ -z "$older" ] || [ ! -e "$older" ]; }; then
+	mkdir -p "$search_dir"
+	printf '%s\n' '{"webSearch": {"allowedProviders": ["exa"]}}' > "$search_dir/web-search.json"
+fi
+# web-search: end
 step "Connect agentmemory 0.9.35 to Pi (local, no API key)"
 npx -y @agentmemory/agentmemory@0.9.35 connect pi
 

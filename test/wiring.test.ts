@@ -622,6 +622,29 @@ async function pstackSection(emit: (event: string, payload: unknown, ctx: unknow
 	return event.systemPromptOptions.sections.pstack;
 }
 
+test("every session and subagent is told today's date, which Pi does not say", async () => {
+	let now = Date.UTC(2026, 11, 15, 23, 59);
+	const deps = { now: () => now };
+	const today = /^Today's date is 2026-12-15 \(UTC\)\./m;
+	const main = setup(undefined, undefined, { deps });
+	await main.start();
+	assert.match(await pstackSection(main.emit, main.ctx), today);
+	await main.command("orchestrator", "off");
+	assert.match(await pstackSection(main.emit, main.ctx), today);
+	now = Date.UTC(2026, 11, 16);
+	assert.match(await pstackSection(main.emit, main.ctx), /^Today's date is 2026-12-16 \(UTC\)\./m, "a session that runs past midnight");
+	now = Date.UTC(2026, 11, 15);
+	const helper = { PSTACK_SUBAGENT_ID: "a1", PSTACK_DEPTH: "1", PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: "researcher" };
+	Object.assign(process.env, helper);
+	try {
+		const researcher = setup(undefined, undefined, { deps });
+		await researcher.start();
+		assert.match(await pstackSection(researcher.emit, researcher.ctx), today);
+	} finally {
+		for (const name of Object.keys(helper)) delete process.env[name];
+	}
+});
+
 test("orchestrator mode adds the workflow to the system prompt", async () => {
 	writeWorkflow(SMALL);
 	writeRole("planner", "impl-planner");

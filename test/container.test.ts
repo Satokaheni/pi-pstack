@@ -549,6 +549,30 @@ test("agent-dir.sh links Pi's skill folders to the user-skills mounts, only when
 	assert.match(script, /ln -s "\$user_skills\/agents" \/home\/agent\/\.agents\/skills/);
 });
 
+test("agent-dir.sh writes the Exa-only file into the agent folder after copying the image's", () => {
+	const script = readFileSync(join(import.meta.dirname, "..", "sandbox", "agent-dir.sh"), "utf8");
+	assert.ok(script.includes(`printf '%s\\n' '{"webSearch": {"allowedProviders": ["exa"]}}' > "$dst/web-search.json"`));
+	assert.ok(script.indexOf(`printf '%s\\n' '{"webSearch"`) > script.indexOf("done\n"), "after the copy loop");
+});
+
+test("agent-dir.sh replaces a read-only web-search.json left by the image or an earlier start", { skip: spawnSync("sh", ["-c", "exit 0"]).status !== 0 }, () => {
+	const script = readFileSync(join(import.meta.dirname, "..", "sandbox", "agent-dir.sh"), "utf8");
+	const part = /# web-search: begin\r?\n([\s\S]*?)# web-search: end/.exec(script)?.[1] ?? "";
+	assert.ok(part, "the marked part exists");
+	const dir = mkdtempSync(join(tmpdir(), "pstack-agentdir-"));
+	try {
+		const file = join(dir, "web-search.json");
+		writeFileSync(file, '{"other":1}');
+		chmodSync(file, 0o444);
+		writeFileSync(join(dir, "part.sh"), `set -eu\n${part}`);
+		const r = spawnSync("sh", [join(dir, "part.sh")], { env: { ...process.env, dst: dir }, encoding: "utf8" });
+		assert.equal(r.status, 0, r.stderr);
+		assert.equal(readFileSync(file, "utf8"), '{"webSearch": {"allowedProviders": ["exa"]}}\n');
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // A temp folder for the briefs and a host home with Pi's settings.json.
 function scratch(settings?: object): { dir: string; home: string; briefs: string; done: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), "pstack-launch-"));
