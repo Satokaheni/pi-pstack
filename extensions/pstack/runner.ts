@@ -544,6 +544,9 @@ export class SubagentManager {
 		this.processes.set(id, { child, sandbox: options.sandbox, options, env });
 
 		let buffer = "";
+		// This process's refresh stop was sent; it gave its final reply (a turn without tools that was not cut off).
+		let refreshStopSent = false;
+		let finalReply = false;
 		const events = new RunEvents(
 			run,
 			() => {
@@ -553,8 +556,16 @@ export class SubagentManager {
 			this.onUsage,
 			options.label,
 			(withTools) => {
-				// A turn that ran tools: Pi has saved their results and will call the model again. A turn without is the last reply.
-				if (withTools) this.stopForRefresh(id, child, options.sandbox);
+				// A turn that ran tools: Pi has saved their results and will call the model again. A turn without is the last
+				// reply, unless it was cut off (aborted, or an error Pi may retry): a run that reached its end is not relaunched.
+				if (withTools) {
+					// The run went on after a reply (a queued message): that reply was not its last.
+					finalReply = false;
+					refreshStopSent = this.stopForRefresh(id, child, options.sandbox) || refreshStopSent;
+				} else if (events.stopReason !== "aborted" && events.stopReason !== "error") {
+					finalReply = true;
+					this.refreshing.delete(id);
+				}
 			},
 		);
 
@@ -574,7 +585,7 @@ export class SubagentManager {
 			over = true;
 			if (buffer.trim()) events.handle(buffer);
 			const refresh = this.refreshing.get(id);
-			if (refresh && !this.stopped.has(id)) {
+			if (refresh && !finalReply && !this.stopped.has(id)) {
 				// Not the run's end: done stays pending, and the old launch is cleaned up before the relaunch writes its briefs.
 				launch.cleanup();
 				this.processes.set(id, { sandbox: options.sandbox, options, env });
@@ -584,7 +595,9 @@ export class SubagentManager {
 			this.processes.delete(id);
 			run.endedAt = Date.now();
 			let status: Exclude<RunStatus, "running"> = "done";
-			if (spawnError || code !== 0 || events.stopReason === "error" || events.stopReason === "aborted") {
+			// The refresh stop landed after the final reply: the exit code is the stop's, not the run's.
+			const killedAfterEnd = refreshStopSent && finalReply;
+			if (spawnError || (code !== 0 && !killedAfterEnd) || events.stopReason === "error" || events.stopReason === "aborted") {
 				status = "failed";
 				if (!this.stopped.has(id)) run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
 			}
@@ -598,15 +611,16 @@ export class SubagentManager {
 		child.on("close", (code) => finish(code));
 	}
 
-	/** At a safe break of a run marked by refreshAll: stops its process, and its exit launches it again. */
-	private stopForRefresh(id: string, child: ChildProcess, sandbox: Sandbox): void {
+	/** At a safe break of a run marked by refreshAll: stops its process, and its exit launches it again. True if it sent the stop. */
+	private stopForRefresh(id: string, child: ChildProcess, sandbox: Sandbox): boolean {
 		const note = this.refreshNotes.get(id);
-		if (note === undefined || this.stopped.has(id) || !child.pid) return;
+		if (note === undefined || this.stopped.has(id) || !child.pid) return false;
 		this.refreshNotes.delete(id);
 		const stopping = Promise.resolve()
 			.then(() => sandbox.stopRun(id, child.pid, () => child.exitCode !== null || child.signalCode !== null))
 			.catch(() => {});
 		this.refreshing.set(id, { note, stopping });
+		return true;
 	}
 
 	/** Launches a run again once its refresh stop is through: the same run and id, its session continued with the note. */

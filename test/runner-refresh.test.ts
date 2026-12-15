@@ -52,10 +52,13 @@ interface Box {
 }
 
 /**
- * A sandbox whose nth launch runs the nth script. Its stopRun kills the process unless `kill` is false, then waits for
- * `hold`. `launchError` makes the launch with that number reject.
+ * A sandbox whose nth launch runs the nth script. Its stopRun waits for `killAfter`, kills the process unless `kill` is
+ * false, then waits for `hold`. `launchError` makes the launch with that number reject.
  */
-function box(scripts: string[], opts: { kill?: boolean; hold?: Promise<void>; launchError?: { at: number; error: Error }; lost?: boolean } = {}): Box {
+function box(
+	scripts: string[],
+	opts: { kill?: boolean; killAfter?: Promise<void>; hold?: Promise<void>; launchError?: { at: number; error: Error }; lost?: boolean } = {},
+): Box {
 	const launches: Box["launches"] = [];
 	const log: string[] = [];
 	const pids: number[] = [];
@@ -75,6 +78,7 @@ function box(scripts: string[], opts: { kill?: boolean; hold?: Promise<void>; la
 		stopRun: async (_runId: string, pid: number | undefined, exited?: () => boolean) => {
 			log.push("stop");
 			if (pid !== undefined) pids.push(pid);
+			await opts.killAfter;
 			if (opts.kill !== false && pid !== undefined && !exited?.()) process.kill(pid);
 			await opts.hold;
 		},
@@ -338,4 +342,38 @@ test("a relaunch that cannot start ends the run failed with the reason, and done
 	const failed = await two.done;
 	assert.equal(failed.status, "failed");
 	assert.match(failed.error ?? "", /ENOENT|no-such-pi/);
+});
+
+test("a run that reaches its final reply while its refresh stop is on the way is not relaunched", async () => {
+	const b = box([exits(TOOL_START, TOOL_END, TURN_WITH_TOOLS, reply("final"), TURN_LAST)], { kill: false });
+	const manager = new SubagentManager(() => {});
+	const run = manager.start("a1", options(b.sandbox));
+	assert.equal(manager.refreshAll(NOTE), 1);
+	const done = await run.done;
+	assert.equal(done.status, "done");
+	assert.equal(done.endReason, "done");
+	assert.equal(done.output, "final");
+	assert.ok(!done.refreshPending);
+	assert.equal(b.launches.length, 1, b.log.join(", "));
+});
+
+test("a run killed by its refresh stop after its final reply ends done with that reply, and is not relaunched", async () => {
+	const gate = join(root, "gate");
+	let kill!: () => void;
+	const killAfter = new Promise<void>((resolve) => (kill = resolve));
+	const b = box([hangs(TOOL_START, TOOL_END, TURN_WITH_TOOLS, { gate }, reply("final"), TURN_LAST), exits(reply("again"))], { killAfter });
+	const manager = new SubagentManager(() => {});
+	const run = manager.start("a1", options(b.sandbox));
+	assert.equal(manager.refreshAll(NOTE), 1);
+	await until(() => b.log.includes("stop"), "the refresh stop");
+	writeFileSync(gate, "");
+	await until(() => run.output === "final", "the final reply");
+	kill();
+	const done = await run.done;
+	assert.equal(done.status, "done");
+	assert.equal(done.endReason, "done");
+	assert.equal(done.output, "final");
+	assert.equal(done.error, undefined);
+	assert.ok(!done.refreshPending);
+	assert.equal(b.launches.length, 1, b.log.join(", "));
 });
