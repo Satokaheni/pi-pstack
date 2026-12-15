@@ -45,7 +45,7 @@ import {
 } from "./isolation.ts";
 import { recentLessons } from "./lessons.ts";
 import { resolveRoleModel, shortModel, type ModelContext } from "./models.ts";
-import { ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
+import { ORCHESTRATOR_TOOLS, restrictedTools, type SessionTools, toolBlocked } from "./orchestrator-mode.ts";
 import { claimEpic, HEARTBEAT_MS, type Owner, ownerAlive, pidAlive } from "./owners.ts";
 import type { ExtraPrs } from "./pr-state.ts";
 import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts";
@@ -151,6 +151,8 @@ export class Orchestrator {
 	private config: WorkflowConfig = structuredClone(DEFAULT_WORKFLOW);
 	private autoOverride: boolean | undefined;
 	private removedTools: string[] = [];
+	/** Tools that orchestrator mode turned on and that were off before. */
+	private addedTools: string[] = [];
 	private readonly mergedPrs = new Set<string>();
 	private readonly roleRuns = new Map<string, RoleRun>();
 	private ui: ExtensionContext["ui"] | undefined;
@@ -759,16 +761,21 @@ export class Orchestrator {
 		const pi = this.link.live;
 		if (!pi) return;
 		this.link.call("a tool change", () => {
-			const active = pi.getActiveTools();
-			if (on) {
-				const allowed = this.allowedTools();
-				this.removedTools = [...new Set([...this.removedTools, ...active.filter((t) => !allowed.has(t))])];
-				pi.setActiveTools(active.filter((t) => allowed.has(t)));
-			} else {
-				pi.setActiveTools([...new Set([...active, ...this.removedTools])]);
-				this.removedTools = [];
-			}
+			if (on) return this.restrictTools(pi);
+			const added = new Set(this.addedTools);
+			pi.setActiveTools([...new Set([...pi.getActiveTools().filter((t) => !added.has(t)), ...this.removedTools])]);
+			this.removedTools = [];
+			this.addedTools = [];
 		});
+	}
+
+	/** Leaves only orchestrator mode's tools on, and remembers what it changed for /orchestrator off. */
+	restrictTools(pi: SessionTools): void {
+		const before = pi.getActiveTools();
+		const allowed = this.allowedTools();
+		pi.setActiveTools(restrictedTools(before, allowed, this.config.orchestratorAllowTools));
+		this.removedTools = [...new Set([...this.removedTools, ...before.filter((t) => !allowed.has(t))])];
+		this.addedTools = [...new Set([...this.addedTools, ...pi.getActiveTools().filter((t) => !before.includes(t))])];
 	}
 
 	toolCall(event: ToolCallEvent): ToolCallEventResult | undefined {
