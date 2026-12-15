@@ -163,7 +163,9 @@ export function runArgs(c: ContainerConfig): string[] {
 		// Never a registry's image of that name: only the one ensureImage built or checked.
 		"run", "--pull=never", "-d", "--name", c.name,
 		"--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/agent",
+		// Without a mode, docker mounts /home/agent as root's with the image folder's mode, and uid 1000 cannot write it.
+		// mode=1777 is /tmp's own, and both engines take it.
+		"--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/agent:mode=1777",
 		"--mount", "type=volume,src=pstack-cache,dst=/cache",
 		"--mount", `type=volume,src=pstack-repo-${c.repoHash},dst=/work`,
 		"--mount", bind(c.mainRoot, "/src", true),

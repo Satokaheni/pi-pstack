@@ -62,6 +62,8 @@ test("a real container engine: image, probe, commands, branch export and in-plac
 
 	// A host repo with a committed file, a dirty tracked file and an untracked one.
 	git(mainRoot, "init", "-q", "-b", "main");
+	// Off, so no detached git maintenance is still writing here when the test removes the folder.
+	git(mainRoot, "config", "maintenance.auto", "false");
 	writeFileSync(join(mainRoot, "a.txt"), "base\n");
 	writeFileSync(join(mainRoot, "keep.txt"), "keep\n");
 	git(mainRoot, "add", "-A");

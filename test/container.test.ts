@@ -63,9 +63,11 @@ test("runArgs carries every required flag and no forbidden one", () => {
 	const joined = args.join(" ");
 	// --pull=never: the image is the one ensureImage built or checked, never one a registry hands back by that name.
 	assert.deepEqual(args.slice(0, 5), ["run", "--pull=never", "-d", "--name", "pstack-0123456789ab-42"]);
-	for (const flag of ["--user 1000:1000", "--cap-drop ALL", "--security-opt no-new-privileges", "--read-only", "--tmpfs /tmp", "--tmpfs /home/agent"]) {
+	for (const flag of ["--user 1000:1000", "--cap-drop ALL", "--security-opt no-new-privileges", "--read-only"]) {
 		assert.ok(joined.includes(flag), flag);
 	}
+	// With no mode, docker gives /home/agent the image folder's mode and root as its owner, so uid 1000 cannot write there.
+	assert.deepEqual(valuesOf(args, "--tmpfs"), ["/tmp", "/home/agent:mode=1777"]);
 	const mounts = valuesOf(args, "--mount");
 	assert.ok(mounts.includes("type=volume,src=pstack-cache,dst=/cache"));
 	assert.ok(mounts.includes("type=volume,src=pstack-repo-0123456789ab,dst=/work"));
@@ -1253,7 +1255,8 @@ function inPlace(o: { result?: (tree: string, start: string, made: string) => st
 	const [repo, work, briefs, outbox, home] = ["repo", "work", "briefs", "outbox", "home"].map((name) => join(dir, name));
 	for (const each of [repo, join(work, "runs"), outbox, home]) mkdirSync(each, { recursive: true });
 	const gitConfig = join(dir, "gitconfig");
-	writeFileSync(gitConfig, `[user]\n\tname = t\n\temail = t@x\n[core]\n\tautocrlf = false\n${o.hooksPath ? `\thooksPath = ${o.hooksPath}\n` : ""}[init]\n\tdefaultBranch = main\n`);
+	// maintenance.auto off: a fetch would leave git maintenance running, still writing in .git/objects when done() removes it.
+	writeFileSync(gitConfig, `[user]\n\tname = t\n\temail = t@x\n[core]\n\tautocrlf = false\n${o.hooksPath ? `\thooksPath = ${o.hooksPath}\n` : ""}[init]\n\tdefaultBranch = main\n[maintenance]\n\tauto = false\n`);
 	const env = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1" };
 	const git = (cwd: string, ...args: string[]) => spawnSync("git", args, { cwd, env, encoding: "utf8" });
 	const must = (cwd: string, ...args: string[]): string => {
