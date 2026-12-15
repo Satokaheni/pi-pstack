@@ -115,7 +115,7 @@ Without a UI (headless or print mode), and in auto mode (`/auto on`), pstack nev
 
 **A quit is not a result.** When Pi quits, the role runs it stops have no result: the epic keeps them in `running`, and neither a round nor a "no result" is counted for them.
 
-**Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss.
+**Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss. Dropping a story clears its cut-off runs, so nothing waits on the user for them.
 
 **Where a continued role works.** A story's role works in the story's own worktree and branch from the epic, whatever its record says. Only an epic-level role uses its record's folder, after checking that it is inside this repo's main checkout or one of its linked worktrees.
 
@@ -191,6 +191,7 @@ Each window owns its own runs (section 3). A refresh in one window refreshes onl
 - Every applied edit, whether accepted at once or applied later from the held list, writes one history entry first: id, time, role, file, the epic, the curator's reason, the full file before (or none when the user had no copy) and after.
 - The curator may give a one-line `why` with each edit; it is optional, so older curator output still parses.
 - `/curator-history` lists entries, newest first. `/curator-undo <id>` puts the file back as it was before that edit, or removes the user copy when there was none, so the packaged role applies again. Undo is itself an entry, so it can be undone.
+- When the role file cannot be written or removed after the entry was saved, the entry is taken back out and the message says why, for an edit and for an undo. It stays only when the failed write did change the file, since it then holds the only copy of the earlier text.
 - If the file changed after that edit, undo shows the difference and asks before overwriting; with no UI it refuses. (My call.)
 - History lives in `~/.pi/agent/pstack/curator-history/`, one JSON file per entry, written atomically; the newest 100 are kept.
 - Not taken: automatic tracking of whether an edit helped. Prime Agent records an outcome per refinement; pstack has no reliable signal for that yet.

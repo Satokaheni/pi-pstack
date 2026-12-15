@@ -150,6 +150,9 @@ export function storyCommand(state: EpicState, config: WorkflowConfig, id: strin
 		delete s.stuckAt;
 		delete s.testsPending;
 		delete s.checkPending;
+		// Nothing is left to choose for a run a restart cut off: the story no longer waits on the user for it.
+		s.running = s.running.filter((run) => !s.cutOff?.includes(run));
+		delete s.cutOff;
 		const blocked = blockDependents(draft);
 		const also = blocked.length > 0 ? ` Blocked until dropped or re-planned: ${blocked.join(", ")}.` : "";
 		return { state: draft, effects: [notify(`Story ${id} was dropped.${also}`), ...finishIfComplete(draft)] };
