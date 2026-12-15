@@ -144,13 +144,15 @@ test("a report under the cap is shown whole and saved nowhere", async () => {
 	assert.equal(existsSync(keptFile()), false);
 });
 
-test("a later report of the same run replaces the file", async () => {
+test("a later report of the same run gets a file of its own, so an earlier message's path stays right", async () => {
 	const { text } = await messageOf(LONG, () => {
 		mkdirSync(join(dirs.repo, ".pi", "pstack", "reports"), { recursive: true });
 		writeFileSync(keptFile(), "older");
 	});
-	assert.ok(text.includes(keptFile()));
-	assert.equal(readFileSync(keptFile(), "utf8"), LONG);
+	const second = keptFile().replace("a1.md", "a1-2.md");
+	assert.ok(text.includes(second), text.slice(-400));
+	assert.equal(readFileSync(second, "utf8"), LONG);
+	assert.equal(readFileSync(keptFile(), "utf8"), "older");
 });
 
 test("when the file cannot be written the report is still shown, cut, with the reason", async () => {
@@ -201,6 +203,31 @@ test("a task stopped at a limit says how to go on, and another failure does not"
 		if (limited) assert.match(text, /pstack: .*followUp "a1"/);
 		else assert.doesNotMatch(text, /followUp/);
 	}
+});
+
+test("outside git, where no conversation is saved, a task stopped at a limit is not said to take a follow-up", async () => {
+	freshDirs();
+	rmSync(join(dirs.repo, ".git"), { recursive: true });
+	const w = setup();
+	await w.start();
+	await w.tool("task", { description: "t", prompt: "p" });
+	const message = w.nextMessage();
+	w.manager.finish("a1", undefined);
+	Object.assign(w.manager.runs[0], { status: "failed", endReason: "failed", error: "Stopped at its limit of 300 turns.", limited: true });
+	const text = await message;
+	assert.doesNotMatch(text, /followUp|is saved/);
+	assert.match(text, /pstack: .*start a new task/);
+});
+
+test("a reminder joins a result that has no content", async () => {
+	const w = setup();
+	await w.start();
+	let last: unknown;
+	for (const id of ["c1", "c2", "c3"]) {
+		await w.emit("tool_call", { toolName: "read", toolCallId: id, input: { path: "a" } }, w.ctx);
+		last = await w.emit("tool_result", { toolName: "read", toolCallId: id, input: { path: "a" }, content: undefined }, w.ctx);
+	}
+	assert.match((last as { content: { text: string }[] }).content[0].text, /3 times in a row/);
 });
 
 /** Starts a task with the real manager, in a sandbox that starts nothing. Returns the limits in the task's environment. */

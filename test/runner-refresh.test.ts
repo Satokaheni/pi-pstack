@@ -509,7 +509,55 @@ test("a run the user stops at its limit is stopped, not failed", async () => {
 	m.stop("a1");
 	land();
 	await run.done;
-	assert.deepEqual([run.status, run.endReason], ["stopped", "stopped"]);
+	assert.deepEqual([run.status, run.endReason, run.limited, run.error], ["stopped", "stopped", undefined, undefined]);
+});
+
+test("a run that the limit's stop kills after its final reply is done", async () => {
+	let land!: () => void;
+	const gate = join(root, "gate");
+	const b = box([hangs(...TURN, { gate }, `${reply("the report")}\n${TURN_LAST}`)], { killAfter: new Promise((resolve) => (land = resolve)) });
+	const run = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) }).start("a1", options(b.sandbox));
+	await until(() => b.log.includes("stop"));
+	writeFileSync(gate, "");
+	await until(() => run.output === "the report");
+	land();
+	await run.done;
+	assert.deepEqual([run.status, run.limited, run.error, run.output], ["done", undefined, undefined, "the report"]);
+});
+
+test("a run that reaches its limit while its refresh stop lands fails, and is not started again", async () => {
+	let land!: () => void;
+	const gate = join(root, "gate");
+	const b = box([hangs(...TURN, { gate }, ...TURN), exits(reply("again"), TURN_LAST)], { killAfter: new Promise((resolve) => (land = resolve)) });
+	const m = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 2, cost: 0 }) });
+	const run = m.start("a1", options(b.sandbox));
+	assert.equal(m.refreshAll(NOTE), 1);
+	await until(() => b.log.includes("stop"));
+	writeFileSync(gate, "");
+	await until(() => b.log.filter((entry) => entry === "stop").length === 2, "the limit's stop");
+	land();
+	await run.done;
+	assert.deepEqual([run.status, run.limited, b.launches.length], ["failed", true, 1]);
+});
+
+test("a run at its limit ends only when the sandbox's stop is through, so a follow-up never meets that stop", async () => {
+	let release!: () => void;
+	const b = box([hangs(...TURN)], { hold: new Promise((resolve) => (release = resolve)) });
+	const run = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) }).start("a1", options(b.sandbox));
+	await until(() => b.pids.length === 1);
+	await until(() => {
+		try {
+			process.kill(b.pids[0], 0);
+			return false;
+		} catch {
+			return true;
+		}
+	}, "the process's exit");
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	assert.equal(run.status, "running");
+	release();
+	await run.done;
+	assert.deepEqual([run.status, run.limited], ["failed", true]);
 });
 
 test("a run passes its limits on to the helpers it starts", async () => {

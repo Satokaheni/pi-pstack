@@ -249,9 +249,11 @@ export async function inPlaceRun(
 	return { runCwd, sandboxRunId: runId, bringBack };
 }
 
-/** What the main session can do with its own run that a limit stopped. */
-const afterLimit = (id: string): string =>
-	`pstack: its conversation is saved. If it was getting somewhere, call task with followUp "${id}" to let it go on or to ask for what it has; it then gets the full limits again. If it was going round in circles, start a new task that is smaller or clearer instead.`;
+/** What the main session can do with its own run that a limit stopped. `saved`: its conversation is, so it can go on. */
+const afterLimit = (id: string, saved: boolean): string =>
+	saved
+		? `pstack: its conversation is saved. If it was getting somewhere, call task with followUp "${id}" to let it go on or to ask for what it has; it then gets the full limits again. If it was going round in circles, start a new task that is smaller or clearer instead.`
+		: "pstack: if its work is still needed, start a new task that is smaller or clearer.";
 
 /**
  * A run's report, with what came back to the host once it ended (done, failed or stopped); its record then says so.
@@ -259,7 +261,7 @@ const afterLimit = (id: string): string =>
  */
 async function reportWith(core: Core | undefined, finished: SubagentRun, bringBack?: () => Promise<BroughtBack>, answer = false): Promise<string> {
 	// Only the main session, which has a core, has save_report.
-	const next = core ? (finished.limited ? afterLimit(finished.id) : nextStep(finished, answer)) : undefined;
+	const next = core ? (finished.limited ? afterLimit(finished.id, core.resume !== undefined) : nextStep(finished, answer)) : undefined;
 	const shown = report(finished, core?.key);
 	const ending = next ? ["", next] : [];
 	if (!bringBack) return [shown, ...ending].join("\n");
@@ -813,7 +815,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		if (reminder === undefined) return undefined;
 		reminders.delete(event.toolCallId);
 		// Pi drops the structured content when a handler replaces only the content.
-		return { content: [...event.content, { type: "text" as const, text: reminder }], ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }) };
+		return { content: [...(event.content ?? []), { type: "text" as const, text: reminder }], ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }) };
 	});
 	const checkCall = async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
@@ -846,7 +848,6 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		return undefined;
 	};
-
 
 	if (!subagentId) {
 		// The main session's shells run without GitHub credentials while it orchestrates. Subagents start without them.

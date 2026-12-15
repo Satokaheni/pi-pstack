@@ -589,8 +589,8 @@ export class SubagentManager {
 		// This process's refresh stop was sent; it gave its final reply (a turn without tools that was not cut off).
 		let refreshStopSent = false;
 		let finalReply = false;
-		// Why the run was stopped at its limit, once that stop was sent.
-		let limit: string | undefined;
+		// The limit the run was stopped at, once that stop was sent.
+		let limit: { reached: string; stopping: Promise<void> } | undefined;
 		// An agent with its own tool list (a researcher) has no shell to open one with.
 		const opensPrs = options.env?.PSTACK_HELPER_TYPE === undefined;
 		const events = new RunEvents(
@@ -635,6 +635,11 @@ export class SubagentManager {
 			if (over) return;
 			over = true;
 			if (buffer.trim()) events.handle(buffer);
+			// The sandbox's stop may still be clearing the run's processes under this id, which a follow-up would start again.
+			if (limit) void limit.stopping.then(() => ended(code, spawnError));
+			else ended(code, spawnError);
+		};
+		const ended = (code: number | null, spawnError?: Error) => {
 			const refresh = this.refreshing.get(id);
 			const limited = limit !== undefined && !finalReply && !this.stopped.has(id);
 			if (refresh && !limited && !finalReply && !this.stopped.has(id)) {
@@ -652,7 +657,7 @@ export class SubagentManager {
 			if (limited) {
 				status = "failed";
 				run.limited = true;
-				run.error = limit;
+				run.error = limit?.reached;
 			} else if (spawnError || (code !== 0 && !killedAfterEnd) || events.stopReason === "error" || events.stopReason === "aborted") {
 				status = "failed";
 				if (!this.stopped.has(id)) run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
@@ -668,17 +673,17 @@ export class SubagentManager {
 	}
 
 	/**
-	 * At a safe break, so the saved session can go on later: stops a run that has reached a limit, and returns which.
-	 * Undefined for a run under its limits, and for one already being stopped or whose sandbox is gone.
+	 * At a safe break, so the saved session can go on later: stops a run that has reached a limit, and returns which, with
+	 * the sandbox's stop. Undefined for a run under its limits, and for one already being stopped or whose sandbox is gone.
 	 */
-	private stopAtLimit(run: SubagentRun, child: ChildProcess, sandbox: Sandbox): string | undefined {
+	private stopAtLimit(run: SubagentRun, child: ChildProcess, sandbox: Sandbox): { reached: string; stopping: Promise<void> } | undefined {
 		const limits = this.runLimits.get(run.id);
 		const reached = limits && limitReached(run, limits);
 		if (reached === undefined || this.stopped.has(run.id) || !child.pid || sandbox.lost) return undefined;
-		void Promise.resolve()
+		const stopping = Promise.resolve()
 			.then(() => sandbox.stopRun(run.id, child.pid, () => child.exitCode !== null || child.signalCode !== null))
 			.catch(() => {});
-		return reached;
+		return { reached, stopping };
 	}
 
 	/**

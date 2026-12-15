@@ -273,9 +273,9 @@ To use others, add them to the list (see [pi-web-access](https://www.npmjs.com/p
 
 ## Loops, limits and long reports
 
-- **Loops.** When an agent makes the same tool call with the same arguments 3, 5 or 8 times in a row, pstack adds a reminder to the result. It never blocks the call.
-- **Limits.** pstack stops a subagent at 300 turns or $10, whichever comes first. It waits for the turn to end, so a run can go over by about a turn. The subagent shows as failed, with the limit it reached. Its conversation is saved, so a [follow-up](#follow-ups) can let it go on, with the full limits again. An epic role stopped this way counts as a run without a result, unless it had already submitted one.
-- **Long reports.** The agent that started a subagent sees the first 48 KB of its report, and the path of a file with all of it. The main session's files are in `.pi/pstack/reports/`. Opening a report on the Agents tab shows all of it.
+- **Loops.** When an agent makes the same tool call with the same arguments 3, 5 or 8 times in a row, pstack adds a reminder to the result. It never blocks the call. Calls that Pi itself turns down, such as one with a missing argument, are not counted.
+- **Limits.** pstack stops a subagent at 300 turns or $10, whichever comes first. It waits for the turn to end, so a run can go over by about a turn. The subagent shows as failed, with the limit it reached. In a git repository its conversation is saved, so a [follow-up](#follow-ups) can let it go on, with the full limits again. An epic role stopped this way counts as a run without a result, unless it had already submitted one.
+- **Long reports.** The agent that started a subagent sees the first 48 KB of its report, and the path of a file with all of it. The main session's files are in `.pi/pstack/reports/`. pstack never deletes them, so clear the folder when you like. Opening a report on the Agents tab shows all of it.
 
 Change the limits with `subagentLimits` in `workflow.json`. `0` means no limit:
 
