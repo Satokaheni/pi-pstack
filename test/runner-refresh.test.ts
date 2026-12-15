@@ -377,3 +377,62 @@ test("a run killed by its refresh stop after its final reply ends done with that
 	assert.ok(!done.refreshPending);
 	assert.equal(b.launches.length, 1, b.log.join(", "));
 });
+
+test("a run the isolation policy refuses by its break is not stopped; it carries on unrefreshed", async () => {
+	const gate = join(root, "gate");
+	const b = box([exits(TOOL_START, TOOL_END, { gate }, TURN_WITH_TOOLS, reply("finished"), TURN_LAST), exits(reply("again"))]);
+	const manager = new SubagentManager(() => {});
+	const run = manager.start("a1", options(b.sandbox));
+	let refusal: string | undefined;
+	const seen: Sandbox[] = [];
+	const canRelaunch = (_run: SubagentRun, sandbox: Sandbox) => {
+		seen.push(sandbox);
+		return refusal;
+	};
+	assert.equal(manager.refreshAll(NOTE, canRelaunch), 1);
+	assert.equal(run.refreshPending, true);
+	// requireIsolation went on between the mark and the break.
+	refusal = "requireIsolation is on in workflow.json and agents are not isolated";
+	let changes = 0;
+	manager.subscribe(() => changes++);
+	writeFileSync(gate, "");
+	const done = await run.done;
+	assert.equal(done.status, "done");
+	assert.equal(done.output, "finished");
+	assert.ok(!done.refreshPending);
+	assert.deepEqual(b.log, ["launch 1", "cleanup 1"], "never stopped, never relaunched");
+	assert.ok(seen.length >= 2 && seen.every((sandbox) => sandbox === b.sandbox), "asked at the mark and again at the break, with the run's sandbox");
+	assert.ok(changes > 0);
+});
+
+test("a run whose sandbox is lost by its break is not stopped; it carries on unrefreshed", async () => {
+	const gate = join(root, "gate");
+	const b = box([exits(TOOL_START, TOOL_END, { gate }, TURN_WITH_TOOLS, reply("finished"), TURN_LAST), exits(reply("again"))]);
+	const manager = new SubagentManager(() => {});
+	const run = manager.start("a1", options(b.sandbox));
+	assert.equal(manager.refreshAll(NOTE), 1);
+	(b.sandbox as { lost: boolean }).lost = true;
+	writeFileSync(gate, "");
+	await until(() => b.log.length > 1 || run.refreshPending === false, "the break");
+	assert.equal(run.refreshPending, false, "cleared at the break");
+	const done = await run.done;
+	assert.equal(done.status, "done");
+	assert.deepEqual(b.log, ["launch 1", "cleanup 1"]);
+});
+
+test("a policy that refuses the run while its refresh stop lands fails it with the reason, and never relaunches it", async () => {
+	let kill!: () => void;
+	const killAfter = new Promise<void>((resolve) => (kill = resolve));
+	const b = box([hangs(TOOL_START, TOOL_END, TURN_WITH_TOOLS), exits(reply("again"))], { killAfter });
+	const manager = new SubagentManager(() => {});
+	const run = manager.start("a1", options(b.sandbox));
+	let refusal: string | undefined;
+	assert.equal(manager.refreshAll(NOTE, () => refusal), 1);
+	await until(() => b.log.includes("stop"), "the refresh stop");
+	refusal = "requireIsolation is on in workflow.json and agents are not isolated";
+	kill();
+	const done = await run.done;
+	assert.equal(done.status, "failed");
+	assert.equal(done.error, "Could not restart the run to pick up updated skills and agent files: requireIsolation is on in workflow.json and agents are not isolated");
+	assert.equal(b.launches.length, 1, b.log.join(", "));
+});

@@ -1,7 +1,7 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { AgentsView, formatCost, mountDashboard, tabBar, type EpicView } from "../extensions/pstack/dashboard.ts";
+import { AgentsView, Dashboard, formatCost, mountDashboard, SidePanel, tabBar, type EpicView } from "../extensions/pstack/dashboard.ts";
 import { epicView } from "../extensions/pstack/index.ts";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
@@ -308,4 +308,26 @@ test("dispose clears the timer and unsubscribes", () => {
 	assert.equal(unsubscribed, 1);
 	dash.refresh();
 	assert.equal(live.size, 0);
+});
+
+test("the dashboard shows refresh pending on a marked run", () => {
+	const step = { text: "Write the endpoint", index: 2, total: 5 };
+	const marked = run("r1", undefined, { status: "running", endedAt: undefined, step, refreshPending: true });
+	const other = run("r2", undefined, { status: "running", endedAt: undefined, step });
+	const manager = fakeManager([marked, other]);
+	const layouts = {
+		rows: new Dashboard(theme, manager, () => []).render(120),
+		side: new SidePanel(theme, manager, () => []).render(60),
+		agents: new AgentsView(theme, manager, () => [], () => 40, () => {}, () => {}, () => undefined).render(120),
+	};
+	for (const [name, lines] of Object.entries(layouts)) {
+		const text = lines.map(strip);
+		const pending = text.filter((line) => line.includes("refresh pending"));
+		assert.equal(pending.length, 1, `${name}: ${text.join("\n")}`);
+		// On the marked run's own lines, before the next run's.
+		const at = text.indexOf(pending[0]);
+		assert.ok(at >= text.findIndex((line) => line.includes("label r1")) && at < text.findIndex((line) => line.includes("label r2")), `${name}: ${text.join("\n")}`);
+	}
+	marked.refreshPending = false;
+	assert.ok(!new Dashboard(theme, manager, () => []).render(120).map(strip).some((line) => line.includes("refresh pending")), "cleared once it restarted");
 });

@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
 import { ContainerSandbox } from "../extensions/pstack/container.ts";
 import { cores } from "../extensions/pstack/core.ts";
 import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
-import type { Chosen } from "../extensions/pstack/isolation.ts";
+import { agentImageTag, type Chosen } from "../extensions/pstack/isolation.ts";
 import type { CommandResult, ToolOutput } from "../extensions/pstack/mechanics.ts";
 import { type PiLaunch, PlainSandbox, type Sandbox, SandboxPaused, type Tree } from "../extensions/pstack/sandbox.ts";
-import { SubagentManager } from "../extensions/pstack/runner.ts";
+import { SubagentManager, type SubagentRun } from "../extensions/pstack/runner.ts";
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
@@ -1691,9 +1691,13 @@ class LaunchingContainer extends FakeContainer {
 	constructor(private readonly scripts: string[]) {
 		super();
 	}
-	override async launchPi(): Promise<PiLaunch> {
+	/** What each launch was given: its agent prompt, and its Pi arguments. */
+	readonly given: { agentPrompt?: string; args: string[] }[] = [];
+	override async launchPi(_runId?: string, files: Record<string, string> = {}, _cwd?: string, _env?: NodeJS.ProcessEnv, args?: (paths: Record<string, string>) => string[]): Promise<PiLaunch> {
+		this.given.push({ agentPrompt: files["agent.md"], args: args?.({ "agent.md": "/briefs/agent.md", "task.md": "/briefs/task.md" }) ?? [] });
 		const source = this.scripts[this.launches++];
 		this.calls.push(`launch ${this.launches}`);
+		if (source === undefined) throw new Error(`no script for launch ${this.launches}`);
 		return { command: process.execPath, args: ["-e", source], cwd: ".", env: process.env, cleanup: () => {} };
 	}
 	override async stopRun(_runId: string, pid: number | undefined, exited?: () => boolean): Promise<void> {
@@ -1885,4 +1889,285 @@ test("a continued own worktree run in a container brings its whole branch back, 
 	assert.ok(!container.calls.includes("git rev-parse HEAD"), "no start read from the tree");
 	assert.ok(!container.calls.some((c) => c.startsWith("git rev-list")), "nothing counted from a start it does not have");
 	assert.ok(container.calls.includes("export pstack/s1-a3"));
+});
+
+// ---- /reload and /refresh ----
+
+const REFRESH_NOTE = "Your skills, agent instructions or project context were updated. Carry on from where you were.";
+const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const HANG = "setInterval(() => {}, 1000);";
+const printEvents = (events: object[]) => `process.stdout.write(${JSON.stringify(events.map((e) => `${JSON.stringify(e)}\n`).join(""))});`;
+/** Waits for the gate file, then prints the events and keeps running. */
+const gated = (gate: string, events: object[]) =>
+	`const fs = require("fs"); const t = setInterval(() => { if (!fs.existsSync(${JSON.stringify(gate)})) return; clearInterval(t); ${printEvents(events)} ${HANG} }, 10);`;
+const TOOLS_TURN = [
+	{ type: "tool_execution_start", toolName: "read", toolCallId: "t1", args: { path: "f.ts" } },
+	{ type: "tool_execution_end", toolCallId: "t1", result: { content: [] } },
+	{ type: "turn_end", message: { role: "assistant" }, toolResults: [{ role: "toolResult", toolCallId: "t1" }] },
+];
+const LAST_REPLY = { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "all done" }], stopReason: "stop" } };
+
+/** A LaunchingContainer that runs the agent image `tag`, as a ContainerSandbox says through its image getter. */
+class ImageContainer extends LaunchingContainer {
+	constructor(
+		scripts: string[],
+		private readonly tag: string,
+	) {
+		super(scripts);
+	}
+	get image(): string {
+		return this.tag;
+	}
+}
+
+/** The host sandbox, whose nth launch runs the nth node script and whose stopRun kills the process. */
+class LaunchingPlain extends PlainSandbox {
+	readonly calls: string[] = [];
+	private launches = 0;
+	constructor(private readonly scripts: string[]) {
+		super({ runCommand: async () => OK, exec: async () => ({ stdout: "", stderr: "" }), createWorktree: async () => ({ branch: "b", dir: dirs.wt }) });
+	}
+	override async launchPi(): Promise<PiLaunch> {
+		const source = this.scripts[this.launches++];
+		this.calls.push(`launch ${this.launches}`);
+		return { command: process.execPath, args: ["-e", source], cwd: ".", env: process.env, cleanup: () => {} };
+	}
+	override async stopRun(_runId: string, pid: number | undefined, exited?: () => boolean): Promise<void> {
+		this.calls.push("stop");
+		if (pid !== undefined && !exited?.()) process.kill(pid);
+	}
+}
+
+/** Resolves once `ok()` holds; fails the test after 5 s instead of hanging it. */
+async function until(ok: () => boolean, what: string): Promise<void> {
+	const deadline = Date.now() + 5000;
+	while (!ok()) {
+		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+		await new Promise((done) => setTimeout(done, 5));
+	}
+}
+
+/** Pi's /reload: the session's runtime shuts down, and a new one starts on the core it left. */
+async function reload(w: ReturnType<typeof setup>, deps: Parameters<typeof setup>[2] = {}) {
+	await w.emit("session_shutdown", { reason: "reload" }, w.ctx);
+	const next = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	await next.emit("session_start", { reason: "reload" }, next.ctx);
+	return next;
+}
+
+const refreshNotes = (notes: string[]) => notes.filter((note) => note.startsWith("Refreshing"));
+
+async function stopEverything(manager: SubagentManager): Promise<void> {
+	manager.stopAll();
+	await Promise.all(manager.runs.map((run) => run.done));
+}
+
+test("reload marks running subagents and notifies how many", async () => {
+	// The image the session's container runs is the one pstack and Pi's settings would build now.
+	const container = new ImageContainer([HANG, HANG, HANG], agentImageTag(dirs.home, PKG_DIR, undefined));
+	const manager = new SubagentManager(() => {});
+	const deps = { manager: manager as FakeManager, deps: { chooseSandbox: async () => DOCKER(container) } };
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "one", prompt: "p" });
+	await w.tool("task", { description: "two", prompt: "p" });
+	await w.tool("task", { description: "three", prompt: "p" });
+	manager.stop("a3");
+	await manager.get("a3")?.done;
+	const next = await reload(w, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), ["Refreshing 2 subagents at their next safe break."]);
+	assert.deepEqual(manager.runs.map((run) => [run.id, run.refreshPending ?? false]), [["a1", true], ["a2", true], ["a3", false]]);
+	await stopEverything(manager);
+});
+
+test("the refresh notice says a restart is needed only when the agent image changed", async () => {
+	const container = new ImageContainer([HANG], "pstack-agent:000000000000");
+	const manager = new SubagentManager(() => {});
+	const deps = { manager: manager as FakeManager, deps: { chooseSandbox: async () => DOCKER(container) } };
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "one", prompt: "p" });
+	const next = await reload(w, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), ["Refreshing 1 subagents at their next safe break. Extension and Pi changes apply after you restart Pi."]);
+	await stopEverything(manager);
+});
+
+test("reload with no running subagents says nothing", async () => {
+	const container = new ImageContainer([HANG], "pstack-agent:000000000000");
+	const manager = new SubagentManager(() => {});
+	const deps = { manager: manager as FakeManager, deps: { chooseSandbox: async () => DOCKER(container) } };
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "one", prompt: "p" });
+	await stopEverything(manager);
+	const next = await reload(w, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), []);
+	assert.deepEqual(container.calls.filter((call) => call.startsWith("launch")), ["launch 1"]);
+});
+
+test("only a reload refreshes: a resume, a new session or a new core leaves running subagents alone", async () => {
+	const container = new ImageContainer([HANG], agentImageTag(dirs.home, PKG_DIR, undefined));
+	const manager = new SubagentManager(() => {});
+	const deps = { manager: manager as FakeManager, deps: { chooseSandbox: async () => DOCKER(container) } };
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	// A first session_start that says reload makes a new core: nothing of its own runs to refresh.
+	await w.emit("session_start", { reason: "reload" }, w.ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "one", prompt: "p" });
+	let current = w;
+	for (const reason of ["resume", "new", "fork", "startup"]) {
+		await current.emit("session_shutdown", { reason }, current.ctx);
+		current = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+		await current.emit("session_start", { reason }, current.ctx);
+		assert.deepEqual(refreshNotes(current.calls.notes), [], reason);
+		assert.ok(!manager.get("a1")?.refreshPending, reason);
+	}
+	const next = await reload(current, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), ["Refreshing 1 subagents at their next safe break."]);
+	await stopEverything(manager);
+});
+
+test("/refresh calls ctx.reload", async () => {
+	const w = setup();
+	await w.start();
+	let reloads = 0;
+	(w.ctx as Record<string, unknown>).reload = async () => {
+		reloads++;
+	};
+	await w.command("refresh", "");
+	assert.equal(reloads, 1);
+});
+
+test("a refreshed role run gets the edited role file", async () => {
+	const agentsDir = join(dirs.repo, ".pi", "pstack", "agents");
+	mkdirSync(agentsDir, { recursive: true });
+	const packaged = readFileSync(join(PKG_DIR, "agents", "code-writer.md"), "utf8");
+	const head = packaged.slice(0, packaged.indexOf("\n---", 4) + 5);
+	writeFileSync(join(agentsDir, "code-writer.md"), `${head}\nOLD INSTRUCTIONS for the code writer.\n`);
+	saveSmall({ stage: "code", ...CONTAINER_STORY }, { isolation: "container", engine: "docker" });
+	const gate = join(dirs.home, "gate");
+	const container = new ImageContainer([gated(gate, TOOLS_TURN), printEvents([LAST_REPLY])], agentImageTag(dirs.home, PKG_DIR, undefined));
+	const manager = new SubagentManager(() => {});
+	const deps = { manager: manager as FakeManager, deps: { chooseSandbox: async () => DOCKER(container) } };
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.match(await w.tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" }), /^Started subagent a1 /);
+	const run = manager.get("a1") as SubagentRun;
+
+	writeFileSync(join(agentsDir, "code-writer.md"), `${head}\nNEW INSTRUCTIONS for the code writer.\n`);
+	const next = await reload(w, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), ["Refreshing 1 subagents at their next safe break."]);
+	writeFileSync(gate, "");
+	await run.done;
+	assert.deepEqual(container.calls.filter((call) => call === "stop" || call.startsWith("launch")), ["launch 1", "stop", "launch 2"]);
+	const [first, second] = container.given;
+	assert.match(first.agentPrompt ?? "", /OLD INSTRUCTIONS/);
+	assert.match(second.agentPrompt ?? "", /NEW INSTRUCTIONS/);
+	assert.doesNotMatch(second.agentPrompt ?? "", /OLD INSTRUCTIONS/);
+	assert.equal(second.args.at(-1), REFRESH_NOTE);
+	assert.equal(run.status, "done");
+});
+
+test("a run the isolation policy refuses by its break is not stopped, and a later reload does not mark it", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const gate = join(dirs.home, "gate");
+	const host = new LaunchingPlain([gated(gate, TOOLS_TURN), gated(gate, TOOLS_TURN)]);
+	const manager = new SubagentManager(() => {});
+	const deps = { manager: manager as FakeManager, deps: { sandbox: host, chooseSandbox: async (): Promise<Chosen> => ({ sandbox: host, status: NO_ENGINE }) } };
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	assert.match(await w.tool("task", { description: "own", prompt: "p" }), /^Started subagent a1 /);
+	assert.match(await w.tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" }), /^Started subagent a2 /);
+	let next = await reload(w, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), ["Refreshing 2 subagents at their next safe break."]);
+
+	// requireIsolation goes on before either reaches its break (the next own task reads workflow.json): neither may start again on the host.
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"requireIsolation":true}');
+	assert.match(await next.tool("task", { description: "more", prompt: "p" }), /^requireIsolation is on in workflow\.json/);
+	assert.ok(manager.runs.every((run) => run.refreshPending));
+	writeFileSync(gate, "");
+	await until(() => manager.runs.every((run) => run.activity === "read f.ts"), "both breaks");
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.ok(manager.runs.every((run) => !run.refreshPending), "unmarked at the break");
+	assert.deepEqual(host.calls, ["launch 1", "launch 2"], "never stopped for a refresh, never relaunched");
+	assert.ok(manager.runs.every((run) => run.status === "running"));
+
+	// A later reload does not mark them either.
+	next = await reload(next, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), []);
+	assert.ok(manager.runs.every((run) => !run.refreshPending));
+	await stopEverything(manager);
+});
+
+test("a core made before refresh existed does nothing on reload", async () => {
+	const container = new ImageContainer([HANG, HANG], "pstack-agent:000000000000");
+	const manager = new SubagentManager(() => {});
+	const deps = { manager: manager as FakeManager, deps: { chooseSandbox: async () => DOCKER(container) } };
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", ...deps });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "one", prompt: "p" });
+	const core = cores().get(dirs.repo) as unknown as { manager: Record<string, unknown>; orchestrator: Record<string, unknown> };
+	core.manager.refreshAll = undefined;
+	let next = await reload(w, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), []);
+	// A manager that can refresh, under an orchestrator that cannot check the isolation policy: nothing is refreshed either.
+	delete core.manager.refreshAll;
+	core.orchestrator.relaunchProblem = undefined;
+	next = await reload(next, deps);
+	assert.deepEqual(refreshNotes(next.calls.notes), []);
+	assert.ok(!manager.get("a1")?.refreshPending);
+	await stopEverything(manager);
+});
+
+test("own runs and ducks re-read their agent file for a refresh; a general agent has none", async () => {
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5" });
+	await w.start();
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "typed", prompt: "p", subagent_type: "poteto-agent" });
+	await w.tool("task", { description: "general", prompt: "p" });
+	assert.match(await w.tool("task", { role: "rubber-duck", description: "duck", prompt: "p" }), /^Started rubber duck a3 as rubber-duck-openai/);
+	const [typed, general, duck] = w.manager.started;
+	assert.ok(typed.agentPrompt);
+	assert.equal(typed.agentSource?.(), typed.agentPrompt);
+	assert.equal(general.agentSource, undefined);
+
+	const agentsDir = join(dirs.repo, ".pi", "pstack", "agents");
+	mkdirSync(agentsDir, { recursive: true });
+	const packaged = readFileSync(join(PKG_DIR, "agents", "rubber-duck-openai.md"), "utf8");
+	const head = packaged.slice(0, packaged.indexOf("\n---", 4) + 5);
+	writeFileSync(join(agentsDir, "rubber-duck-openai.md"), `${head}\nEDITED DUCK instructions.\n`);
+	assert.match(duck.agentSource?.() ?? "", /^EDITED DUCK instructions\./);
+
+	// A bad edit keeps the prompt the run has, and says why in the log.
+	writeFileSync(join(agentsDir, "rubber-duck-openai.md"), "---\nname: rubber-duck-openai\nkind: reviewer\n---\nno model\n");
+	assert.equal(duck.agentSource?.(), undefined);
+	const log = readFileSync(join(dirs.repo, ".pi", "pstack", "pstack.log"), "utf8");
+	assert.match(log, /a3 .*rubber-duck-openai.*missing model/);
+});
+
+test("a role run's refresh keeps its prompt when the role file is gone or malformed, with a warning", async () => {
+	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const agentsDir = join(dirs.repo, ".pi", "pstack", "agents");
+	mkdirSync(agentsDir, { recursive: true });
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5" });
+	await w.start();
+	assert.match(await w.tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" }), /^Started subagent a1 /);
+	const [role] = w.manager.started;
+	assert.equal(role.agentSource?.(), role.agentPrompt, "unchanged files give the same prompt");
+	writeFileSync(join(agentsDir, "code-writer.md"), "---\nname: code-writer\nkind: author\n---\nno model\n");
+	assert.equal(role.agentSource?.(), undefined);
+	assert.match(readFileSync(join(dirs.repo, ".pi", "pstack", "pstack.log"), "utf8"), /a1 .*code-writer.*missing model/);
 });

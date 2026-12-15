@@ -398,6 +398,11 @@ export class ContainerSandbox implements Sandbox {
 		return this.c.engine;
 	}
 
+	/** The agent image tag this container runs. */
+	get image(): string {
+		return this.c.image;
+	}
+
 	/** The main checkout this container mounts at /src: the host repo exports and in-place runs go to, whatever cwd a model names. */
 	get mainRoot(): string {
 		return this.c.mainRoot;

@@ -58,6 +58,15 @@ const running = (reply: (call: Call) => Reply, calls: Call[]): ExecLike =>
 // The value following each occurrence of `flag`.
 const valuesOf = (args: string[], flag: string) => args.flatMap((a, i) => (a === flag ? [args[i + 1]] : []));
 
+test("a container sandbox says which image it runs, and the tag cannot be set", () => {
+	const sandbox = new ContainerSandbox(config({ image: "pstack-agent:0123456789ab" }), running(() => ({ code: 0, stdout: "" }), []));
+	assert.equal(sandbox.image, "pstack-agent:0123456789ab");
+	assert.throws(() => {
+		(sandbox as unknown as { image: string }).image = "pstack-agent:other";
+	}, TypeError);
+	assert.equal(sandbox.image, "pstack-agent:0123456789ab");
+});
+
 test("runArgs carries every required flag and no forbidden one", () => {
 	const args = runArgs(config());
 	const joined = args.join(" ");

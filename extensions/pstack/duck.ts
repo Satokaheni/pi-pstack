@@ -185,6 +185,7 @@ export class Ducks {
 			readonly: true,
 			background,
 			agentPrompt: rolePrompt(role, this.deps.pkgDir, ""),
+			agentSource: this.roleSource(id, role.name, dirs),
 			depth: 0,
 			// It runs in the main checkout: as a read-only helper, its bash cannot write either.
 			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: DUCK_STAGE, PSTACK_STORY: "", PSTACK_READONLY_HELPER: "1" },
@@ -216,6 +217,23 @@ export class Ducks {
 		const text = await done;
 		signal?.removeEventListener("abort", onAbort);
 		return text;
+	}
+
+	/**
+	 * The duck's prompt as its role file says now, for a refresh. A file gone or malformed keeps the run's prompt
+	 * (undefined), with a warning in the log.
+	 */
+	private roleSource(id: string, name: string, dirs: string[]): () => string | undefined {
+		return () => {
+			try {
+				const role = loadRoles(dirs).get(name);
+				if (!role) throw new Error(`no role file defines ${name}`);
+				return rolePrompt(role, this.deps.pkgDir, "");
+			} catch (error) {
+				this.deps.link.log(`pstack: rubber duck ${id} keeps its ${name} prompt; its role file could not be read again: ${errorText(error)}`);
+				return undefined;
+			}
+		};
 	}
 
 	private finished(run: SubagentRun): void {

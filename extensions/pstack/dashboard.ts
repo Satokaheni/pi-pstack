@@ -47,6 +47,8 @@ export interface EpicView {
 }
 
 export const READ_ONLY_TAG = "(read-only: driven by another Pi window)";
+/** On a running run that restarts at its next safe break to pick up new skills and agent files. */
+const REFRESH_PENDING = "refresh pending";
 
 /** One line of text: newlines and tabs from model-written titles must not break a row. */
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -200,6 +202,7 @@ function rowProgress(run: SubagentRun, t: Theme, withPr = true): string {
 	if (run.status === "stopped") return t.fg("warning", "stopped");
 
 	const parts: string[] = [];
+	if (run.refreshPending) parts.push(t.fg("warning", REFRESH_PENDING));
 	if (run.prUrl && withPr) parts.push(hyperlink(prLabel(run, t), run.prUrl));
 	if (run.step) {
 		const { index, total, playbook, text } = run.step;
@@ -286,6 +289,7 @@ export class SidePanel implements Component {
 		const label = run.status === "running" ? t.bold(run.label) : run.label;
 		const lines = [`${statusIcon(run, t)} ${label}`];
 		const indent = (text: string) => `  ${text}`;
+		if (run.status === "running" && run.refreshPending) lines.push(indent(t.fg("warning", REFRESH_PENDING)));
 
 		if (run.status === "done" && run.prUrl) {
 			lines.push(indent(prLabel(run, t)), indent(prLink(run.prUrl, t)));

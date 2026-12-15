@@ -71,15 +71,36 @@ const SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const HELPER_REASON =
 	"You are a read-only helper: you keep only read-only tools, and bash cannot change files. Report what you found; the orchestrator delegates changes.";
 
+const AGENTS_DIR = path.join(PKG_DIR, "agents");
+/** What a subagent is told after a /reload restarts it at a safe break, continuing its session. */
+const REFRESH_NOTE = "Your skills, agent instructions or project context were updated. Carry on from where you were.";
+
+/** A packaged agent's prompt: its file without the frontmatter. */
+function readAgent(name: string): string {
+	return fs.readFileSync(path.join(AGENTS_DIR, `${name}.md`), "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
+}
+
 function loadAgents(): Map<string, string> {
 	const agents = new Map<string, string>();
-	const dir = path.join(PKG_DIR, "agents");
-	for (const file of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
-		if (!file.endsWith(".md")) continue;
-		const body = fs.readFileSync(path.join(dir, file), "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
-		agents.set(file.slice(0, -3), body.trim());
+	for (const file of fs.existsSync(AGENTS_DIR) ? fs.readdirSync(AGENTS_DIR) : []) {
+		if (file.endsWith(".md")) agents.set(file.slice(0, -3), readAgent(file.slice(0, -3)));
 	}
 	return agents;
+}
+
+/**
+ * An own typed run's prompt as its agent file says now, for a refresh. A file gone or unreadable keeps the run's prompt
+ * (undefined), with a warning in the log.
+ */
+function agentSource(id: string, name: string, link: PiLink | undefined): () => string | undefined {
+	return () => {
+		try {
+			return readAgent(name);
+		} catch (error) {
+			link?.log(`pstack: run ${id} keeps its ${name} prompt; its agent file could not be read again: ${errorText(error)}`);
+			return undefined;
+		}
+	};
 }
 
 function modelRules(): { file: string; text: string } | undefined {
@@ -424,6 +445,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				env: record.readonlyHelper ? { PSTACK_READONLY_HELPER: "1" } : undefined,
 				background: true,
 				agentPrompt: general ? undefined : agents.get(record.agent),
+				agentSource: general ? undefined : agentSource(record.id, record.agent, made.link),
 				worktree,
 				depth,
 				sandbox,
@@ -550,6 +572,25 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		return made;
 	};
 
+	/**
+	 * Marks the core's running subagents to restart at their next safe break, each continuing its own session, and says
+	 * how many. A run the isolation policy refuses now is not marked; the policy is asked again at the break. A core made
+	 * by an older pstack (kept across the /reload) that cannot refresh, or cannot ask the policy, refreshes nothing.
+	 */
+	const refreshRuns = (made: Core): void => {
+		const { manager: m, orchestrator: o } = made;
+		if (typeof m.refreshAll !== "function" || typeof o.relaunchProblem !== "function") return;
+		const count = m.refreshAll(REFRESH_NOTE, (run, sandbox) => o.relaunchProblem(run, sandbox));
+		if (count === 0) return;
+		let restart = "";
+		try {
+			if (typeof o.imageOutdated === "function" && o.imageOutdated()) restart = " Extension and Pi changes apply after you restart Pi.";
+		} catch (error) {
+			made.link.log(`pstack could not compare the agent image with the running container's: ${errorText(error)}`);
+		}
+		ui?.notify(`Refreshing ${count} subagents at their next safe break.${restart}`, "info");
+	};
+
 	pi.on("session_start", async (event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;
 		for (const entry of ctx.sessionManager.getEntries()) {
@@ -573,8 +614,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const sessionId = ctx.sessionManager.getSessionId();
 			if (found) {
 				found.orchestrator.adopt(ctx);
-				// An in-process /resume opens an earlier conversation: its own cut-off runs are offered. A /reload offers nothing.
+				// An in-process /resume opens an earlier conversation: its own cut-off runs are offered. A /reload offers nothing,
+				// and restarts the running subagents at their next safe break, so they read the files it reloaded.
 				if (event.reason === "resume" && found.resume) found.resuming = found.resume.offer(ui, sessionId, { roles: false, own: true });
+				if (event.reason === "reload") refreshRuns(found);
 			} else {
 				const resume = live.resume;
 				// A new run never takes a recorded id; the epic's running lists seed it too (sessionStart). An unreadable record
@@ -894,6 +937,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					env: restricted ? { PSTACK_READONLY_HELPER: "1" } : undefined,
 					background,
 					agentPrompt: general ? undefined : agents.get(type),
+					agentSource: general ? undefined : agentSource(id, type, core?.link),
 					worktree,
 					depth,
 					sandbox,
@@ -1085,6 +1129,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerCommand("isolation", {
 			description: "Check the container engine again and show how agents are isolated: the status, the engine and what named it",
 			handler: async (_args, ctx) => orchestrator().isolationCommand(ctx),
+		});
+		pi.registerCommand("refresh", {
+			description: "Reload skills, agent files and project context, as /reload does; running subagents restart at their next safe break with them",
+			handler: async (_args, ctx) => ctx.reload(),
 		});
 		pi.registerCommand("resume-agents", {
 			description: "Offer the subagents a restart cut off again: continue, dismiss or keep each for later",

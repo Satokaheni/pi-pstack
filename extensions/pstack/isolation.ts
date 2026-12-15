@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { type ContainerConfig, ContainerSandbox, execArgs, imageDirs, PROVIDER_KEYS, repoHash, sandboxEnv } from "./container.ts";
 import type { OrchestratorDeps } from "./effects.ts";
 import { defaultExec, type Engine, type ExecLike, type Mention, readIsolation, resolveEngine } from "./engine.ts";
-import { buildContext, ensureImage, piVersion } from "./image.ts";
+import { buildContext, ensureImage, type ImageInputs, imageTag, piVersion } from "./image.ts";
 import type { CommandResult, ToolOutput } from "./mechanics.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "./probe.ts";
 import { type PiLaunch, PlainSandbox, type Sandbox, type SandboxMode, SandboxPaused, type Tree } from "./sandbox.ts";
@@ -162,6 +162,17 @@ export async function reapDeadContainers(o: {
 	return removed;
 }
 
+/** What the agent image is built from: Pi's version, the packages in Pi's settings.json, pi-pstack and the base. */
+function imageInputs(home: string, pkgDir: string, base: string | undefined): ImageInputs {
+	const settingsDir = join(home, ".pi", "agent");
+	return { piVersion: piVersion(), packages: settingsPackages(settingsDir), pkgDir, settingsDir, base };
+}
+
+/** The agent image tag chooseSandbox would build now, from the files as they are; nothing is written. */
+export function agentImageTag(home: string, pkgDir: string, base: string | undefined): string {
+	return imageTag(imageInputs(home, pkgDir, base));
+}
+
 /**
  * resolveEngine, ensureImage, ensureStarted, writeCanary, probe. Any failure or probe hit gives PlainSandbox with the reason as status.
  * `generation` counts the choices of a session, so each gets a fresh container that no run has used.
@@ -194,7 +205,7 @@ export async function chooseSandbox(o: {
 		if ((o.generation ?? 1) === 1) await reapDeadContainers({ enginePath, home: o.home, mainRoot: o.mainRoot, run: o.run ?? defaultExec, alive: o.alive, log: o.log });
 		const settingsDir = join(o.home, ".pi", "agent");
 		const base = o.config.isolation.image;
-		const context = buildContext(o.home, { piVersion: piVersion(), packages: settingsPackages(settingsDir), pkgDir: o.pkgDir, settingsDir, base });
+		const context = buildContext(o.home, imageInputs(o.home, o.pkgDir, base));
 		skipped = context.skipped;
 		await ensureImage(engine, enginePath, context, base, o.run);
 

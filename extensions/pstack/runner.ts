@@ -111,6 +111,15 @@ export interface SpawnOptions {
 	record?: SpawnRecord;
 }
 
+/** Why a run may not be launched again now, under the isolation policy as it is: undefined when it may. */
+export type RelaunchCheck = (run: SubagentRun, sandbox: Sandbox) => string | undefined;
+
+/** A refresh's note, and the policy check its relaunch must still pass. */
+interface Refresh {
+	note: string;
+	canRelaunch?: RelaunchCheck;
+}
+
 export interface AssistantUsage {
 	provider: string;
 	model: string;
@@ -295,10 +304,10 @@ export class SubagentManager {
 	private readonly processes = new Map<string, { child?: ChildProcess; sandbox: Sandbox; options: SpawnOptions; env: NodeJS.ProcessEnv }>();
 	/** Runs asked to stop, and why: an explicit stop, or Pi quitting. */
 	private readonly stopped = new Map<string, "stopped" | "quit">();
-	/** Runs marked by refreshAll, with the note they continue with, until their next safe break. */
-	private readonly refreshNotes = new Map<string, string>();
-	/** Runs stopped at a safe break to be launched again: the note, and the sandbox's stop, which the relaunch waits for. */
-	private readonly refreshing = new Map<string, { note: string; stopping: Promise<void> }>();
+	/** Runs marked by refreshAll, with the note they continue with and the policy check, until their next safe break. */
+	private readonly refreshNotes = new Map<string, Refresh>();
+	/** Runs stopped at a safe break to be launched again: the refresh, and the sandbox's stop, which the relaunch waits for. */
+	private readonly refreshing = new Map<string, Refresh & { stopping: Promise<void> }>();
 	/** When the journal last heard of each run's activity. */
 	private readonly lastActivity = new Map<string, number>();
 	private readonly listeners = new Set<() => void>();
@@ -566,7 +575,7 @@ export class SubagentManager {
 				if (withTools) {
 					// The run went on after a reply (a queued message): that reply was not its last.
 					finalReply = false;
-					refreshStopSent = this.stopForRefresh(id, child, options.sandbox) || refreshStopSent;
+					refreshStopSent = this.stopForRefresh(run, child, options.sandbox) || refreshStopSent;
 				} else if (events.stopReason !== "aborted" && events.stopReason !== "error") {
 					finalReply = true;
 					this.refreshing.delete(id);
@@ -616,15 +625,24 @@ export class SubagentManager {
 		child.on("close", (code) => finish(code));
 	}
 
-	/** At a safe break of a run marked by refreshAll: stops its process, and its exit launches it again. True if it sent the stop. */
-	private stopForRefresh(id: string, child: ChildProcess, sandbox: Sandbox): boolean {
-		const note = this.refreshNotes.get(id);
-		if (note === undefined || this.stopped.has(id) || !child.pid) return false;
+	/**
+	 * At a safe break of a run marked by refreshAll: stops its process, and its exit launches it again. True if it sent the
+	 * stop. A run whose sandbox is lost by now, or that the isolation policy now refuses, is not stopped: it goes on as it is.
+	 */
+	private stopForRefresh(run: SubagentRun, child: ChildProcess, sandbox: Sandbox): boolean {
+		const { id } = run;
+		const refresh = this.refreshNotes.get(id);
+		if (refresh === undefined || this.stopped.has(id) || !child.pid) return false;
 		this.refreshNotes.delete(id);
+		if (sandbox.lost || refusal(refresh.canRelaunch, run, sandbox) !== undefined) {
+			run.refreshPending = false;
+			this.changedSafely();
+			return false;
+		}
 		const stopping = Promise.resolve()
 			.then(() => sandbox.stopRun(id, child.pid, () => child.exitCode !== null || child.signalCode !== null))
 			.catch(() => {});
-		this.refreshing.set(id, { note, stopping });
+		this.refreshing.set(id, { ...refresh, stopping });
 		return true;
 	}
 
@@ -633,13 +651,16 @@ export class SubagentManager {
 		run: SubagentRun,
 		old: SpawnOptions,
 		env: NodeJS.ProcessEnv,
-		refresh: { note: string; stopping: Promise<void> },
+		refresh: Refresh & { stopping: Promise<void> },
 		resolveDone: (run: SubagentRun) => void,
 	): Promise<void> {
 		// The sandbox's stop may still be clearing the run's processes under this id.
 		await refresh.stopping;
 		this.refreshing.delete(run.id);
 		if (this.stopped.has(run.id)) return this.end(run, old, resolveDone, "stopped");
+		// The policy changed while the stop landed: the run is never started again against it.
+		const refused = refusal(refresh.canRelaunch, run, old.sandbox);
+		if (refused !== undefined) return this.end(run, old, resolveDone, "failed", restartError(new Error(refused)));
 		let options: SpawnOptions;
 		try {
 			options = { ...old, continueNote: refresh.note, agentPrompt: old.agentSource?.() ?? old.agentPrompt };
@@ -652,22 +673,32 @@ export class SubagentManager {
 	/**
 	 * Marks each running run that saves its session to restart at its next safe break, continuing with `note`, so it picks
 	 * up new skills and agent files. Skips a run its sandbox could not launch again: lost or paused, or one `canRelaunch`
-	 * refuses (it returns why). Returns how many are marked.
+	 * refuses (it returns why), and unmarks such a run if an earlier call marked it. `canRelaunch` is asked again at the
+	 * break and before the relaunch, so a run is never started again against a policy that refuses it by then. Returns
+	 * how many are marked.
 	 */
-	refreshAll(note: string, canRelaunch?: (run: SubagentRun) => string | undefined): number {
+	refreshAll(note: string, canRelaunch?: RelaunchCheck): number {
 		let marked = 0;
+		let changed = false;
 		for (const run of this.running()) {
 			const live = this.processes.get(run.id);
-			if (!live?.options.sessionFile || live.sandbox.lost || this.stopped.has(run.id)) continue;
-			if (canRelaunch?.(run) !== undefined) continue;
-			// Already stopped for a refresh: its relaunch has not read its files yet.
+			if (!live?.options.sessionFile || this.stopped.has(run.id)) continue;
 			const inFlight = this.refreshing.get(run.id);
-			if (inFlight) inFlight.note = note;
-			else this.refreshNotes.set(run.id, note);
+			if (live.sandbox.lost || refusal(canRelaunch, run, live.sandbox) !== undefined) {
+				// Marked by an earlier refresh and not at its break yet: unmarked, it goes on as it is. One already stopped is checked again before its relaunch.
+				if (!inFlight && this.refreshNotes.delete(run.id) && run.refreshPending) {
+					run.refreshPending = false;
+					changed = true;
+				}
+				continue;
+			}
+			// Already stopped for a refresh: its relaunch has not read its files yet.
+			if (inFlight) Object.assign(inFlight, { note, canRelaunch });
+			else this.refreshNotes.set(run.id, { note, canRelaunch });
 			run.refreshPending = true;
 			marked++;
 		}
-		if (marked > 0) this.changed();
+		if (marked > 0 || changed) this.changed();
 		return marked;
 	}
 
@@ -691,6 +722,15 @@ export class SubagentManager {
 	/** Stops every live run. `quit`: Pi is quitting, so each run ends with endReason "quit", not "stopped". */
 	stopAll(reason: "stopped" | "quit" = "stopped"): void {
 		for (const id of [...this.processes.keys()]) this.stop(id, reason);
+	}
+}
+
+/** What `check` says of the run: a check that throws refuses it, with its error. */
+function refusal(check: RelaunchCheck | undefined, run: SubagentRun, sandbox: Sandbox): string | undefined {
+	try {
+		return check?.(run, sandbox);
+	} catch (error) {
+		return (error as Error)?.message ?? String(error);
 	}
 }
 

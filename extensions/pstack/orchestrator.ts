@@ -32,6 +32,7 @@ import {
 	type StoryState,
 } from "./epic.ts";
 import {
+	agentImageTag,
 	CHECKING,
 	type Chosen,
 	epicSandboxProblem,
@@ -57,7 +58,7 @@ import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKind
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 import { type RunRecord, savesRuns } from "./runs.ts";
 import { checkoutRoot, ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
-import { DEFAULT_WORKFLOW, EPIC_PAUSED, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
+import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
 
 export interface RoleTaskParams {
 	role: string;
@@ -270,6 +271,30 @@ export class Orchestrator {
 		this.noticeLost();
 		if (!this.epic) return undefined;
 		return epicSandboxProblem(this.epic.isolation ?? "plain", this.chosen, this.config.requireIsolation, this.epic.engine);
+	}
+
+	/**
+	 * Why a run of this window may not start again now, for a refresh, if it may not: what a new run of its kind would be
+	 * refused for. A role run asks the epic's policy, an own run or a duck the session's; under requireIsolation a run
+	 * on the host is refused whatever its kind. It starts again only in its own sandbox, so never on the host from a container.
+	 */
+	relaunchProblem(run: SubagentRun, sandbox: Sandbox): string | undefined {
+		this.noticeLost();
+		const role = run.role !== undefined && run.stage !== DUCK_STAGE;
+		const problem = role ? this.sandboxProblem() : sessionSandboxProblem(this.chosen, this.config.requireIsolation);
+		if (problem) return problem;
+		if (this.config.requireIsolation && sandbox.mode !== "container") return "requireIsolation is on in workflow.json and this run is on the host.";
+		return undefined;
+	}
+
+	/**
+	 * True when the session's container runs another agent image than pstack, Pi and Pi's packages would build now: their
+	 * changes reach agents there only after a restart. False with no container. Hashes the files; builds nothing.
+	 */
+	imageOutdated(): boolean {
+		const running = (this.chosen.sandbox as { image?: unknown }).image;
+		if (typeof running !== "string") return false;
+		return agentImageTag(this.deps.home, this.pkgDir, this.config.isolation.image) !== running;
 	}
 
 	/** The chosen container's engine stopped answering: the session falls back to the host, and container epics pause. */
@@ -892,6 +917,7 @@ export class Orchestrator {
 			readonly: role.readonly,
 			background,
 			agentPrompt: brief.agentPrompt,
+			agentSource: this.roleSource(id, role.name, state, root, stage, story, sandbox),
 			worktree: worktree && { branch: worktree.branch, dir: worktree.dir },
 			depth: 0,
 			env: brief.env,
@@ -957,6 +983,25 @@ export class Orchestrator {
 		};
 	}
 
+	/**
+	 * A role run's prompt as its role file says now, for a refresh: the role file read again through loadRoles, and the
+	 * prompt rebuilt by roleBrief; nothing else changes. A file gone or malformed keeps the run's prompt (undefined), with
+	 * a warning in the log.
+	 */
+	private roleSource(id: string, name: string, state: EpicState, root: string, stage: string, story: string | undefined, sandbox: Sandbox): () => string | undefined {
+		return () => {
+			try {
+				const roles = loadRoles(configDirs(root, this.deps.home, this.pkgDir));
+				const role = roles.get(name);
+				if (!role) throw new Error(`no role file defines ${name}`);
+				return this.roleBrief(role, state, this.config, roles, root, stage, story, sandbox).agentPrompt;
+			} catch (error) {
+				this.link.log(`pstack: run ${id} keeps its ${name} prompt; its role file could not be read again: ${errorText(error)}`);
+				return undefined;
+			}
+		};
+	}
+
 	// ---- cut-off roles ----
 
 	/**
@@ -1018,6 +1063,7 @@ export class Orchestrator {
 				readonly: record.readonly,
 				background: true,
 				agentPrompt: brief.agentPrompt,
+				agentSource: this.roleSource(record.id, role.name, state, root, stage, story, sandbox),
 				worktree: record.worktree && record.branch ? { branch: record.branch, dir: record.worktree } : undefined,
 				depth: 0,
 				env: brief.env,
