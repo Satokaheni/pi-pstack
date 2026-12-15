@@ -14,6 +14,7 @@ import {
 	createReadToolDefinition,
 	type ExtensionAPI,
 	type ExtensionContext,
+	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -28,6 +29,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink, processOwner } from "./core.ts";
+import { SESSION } from "./container.ts";
 import { HerdrBlocked, isHerdrBlocked } from "./herdr.ts";
 import { workflowBrief } from "./briefs.ts";
 import { historyLine, listHistory, undoEdit } from "./curator-history.ts";
@@ -45,7 +47,7 @@ import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
-import { finishedReport, limitedTools, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
+import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -53,7 +55,7 @@ import { type RunRecord, savesRuns } from "./runs.ts";
 import { isSandboxPaused, notBroughtBack, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
 import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
-import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
+import { checkoutRoot, ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -415,6 +417,22 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		// A read-only role run (the rubber duck) keeps its submit_result.
 		helperTools = new Set([...ORCHESTRATOR_TOOLS, "report_step", ...(resultKind ? ["submit_result"] : [])]);
 	}
+	// A helper that reads pages: a page may try to have it read a secret here and put it in a web address.
+	const readsWeb = helperType !== undefined && WEB_TOOLS.some((name) => helperTools?.has(name));
+	if (readsWeb) cloneLinksAsFiles(process.env);
+	const readPlaces = (cwd: string): ReadPlaces => {
+		// In the container a linked worktree's .git names a host folder, so git can tell neither checkout there.
+		const inSandbox = process.env.PSTACK_IN_SANDBOX === "1";
+		return {
+			cwd,
+			checkout: checkoutRoot(cwd) ?? (inSandbox ? SESSION : undefined),
+			main: mainCheckoutRoot(cwd) ?? (inSandbox ? "/src" : cwd),
+			pkgDir: PKG_DIR,
+			tmp: os.tmpdir(),
+			home: deps.home,
+			agentDirs: [path.join(deps.home, ".pi", "agent"), getAgentDir()],
+		};
+	};
 	/** The environment that limits a helper's process: an agent with its own tool list always has one, another only when `restricted`. */
 	const helperEnv = (agent: string, restricted: boolean): Record<string, string> | undefined => {
 		if (agents.get(agent)?.tools) return { PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: agent };
@@ -761,7 +779,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		if (helperTools) {
 			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
-			return toolBlocked(event.toolName, command, helperTools) ? { block: true, reason: helperReason } : undefined;
+			if (toolBlocked(event.toolName, command, helperTools)) return { block: true, reason: helperReason };
+			const given = readsWeb ? localPaths(event.toolName, event.input) : [];
+			if (given.length === 0) return undefined;
+			const places = readPlaces(ctx?.cwd ?? process.cwd());
+			const refused = given.map((each) => readRefusal(each, places)).find((reason) => reason !== undefined);
+			return refused ? { block: true, reason: refused } : undefined;
 		}
 		const blocked = core?.orchestrator.toolCall(event);
 		if (blocked) return blocked;

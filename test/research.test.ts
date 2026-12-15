@@ -1,15 +1,15 @@
 // Deep research: the personas' own tool lists, in the main session that starts them and in their own process.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "../extensions/pstack/frontmatter.ts";
-import { finishedReport, limitedTools, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
+import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
 import { childEnv, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
-import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
+import { ALL_MODELS, dirs, type FakePi, freshDirs, git, removeDirs, setup } from "./wiring-helpers.ts";
 
 beforeEach(freshDirs);
 after(removeDirs);
@@ -198,6 +198,210 @@ test("a helper type that names no packaged agent with a tools list keeps only re
 		const { active, blocked } = await helperProcess(LIMITED(type));
 		assert.deepEqual(active(), ["report_step"], type);
 		assert.ok(await blocked("read"), type);
+	}
+});
+
+// ---- what a researcher reads ----
+
+const refusedRead = (path: string) => `A researcher reads only this checkout, saved research and the pages it fetched. ${path} is outside them.`;
+const onWindows = process.platform === "win32";
+
+/** A checkout with a file, a home with Pi's agent folder and its secret, and a temp folder with one fetched repository. */
+function readPlaces(over: Partial<ReadPlaces> = {}): ReadPlaces {
+	const agentDir = join(dirs.home, ".pi", "agent");
+	const tmp = join(dirs.home, "tmp");
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(join(agentDir, "auth.json"), "secret");
+	mkdirSync(join(tmp, "pi-github-repos", "runtime-1"), { recursive: true });
+	mkdirSync(join(dirs.repo, "src"), { recursive: true });
+	writeFileSync(join(dirs.repo, "src", "a.ts"), "a");
+	return { cwd: dirs.repo, checkout: dirs.repo, main: dirs.repo, pkgDir: PKG, tmp, home: dirs.home, agentDirs: [agentDir], ...over };
+}
+
+test("a researcher reads the checkout, the pstack package and fetched pages", () => {
+	const at = readPlaces();
+	for (const path of [
+		undefined, "", ".", "src/a.ts", "./src/../src", join(dirs.repo, "src", "a.ts"), "src/missing.ts", "..foo/not-a-parent",
+		join(PKG, "docs", "harness", "pi.md"), join(at.tmp, "pi-github-repos", "runtime-1"), join(at.tmp, "pi-web-pdf", "paper.md"),
+	]) assert.equal(readRefusal(path, at), undefined, String(path));
+});
+
+test("a researcher reads nothing else", () => {
+	const at = readPlaces();
+	const auth = join(dirs.home, ".pi", "agent", "auth.json");
+	for (const path of [auth, dirs.home, "..", "src/../../x", `${dirs.repo}-other`, at.tmp, join(at.tmp, "other"), "/proc/self/environ", "/etc/passwd"]) {
+		assert.equal(readRefusal(path, at), refusedRead(path));
+	}
+	assert.equal(readRefusal(["src"], at), refusedRead("src"), "a path that is no text");
+	assert.equal(readRefusal("src\0/a.ts", at), refusedRead("src\0/a.ts"));
+	// A session's folder that is itself outside names that folder.
+	assert.equal(readRefusal(undefined, { ...at, cwd: dirs.home }), refusedRead(dirs.home));
+});
+
+test("a path in a form that Pi rewrites is refused, also when the checkout has that name", () => {
+	const at = readPlaces();
+	for (const path of ["~", "~/.pi/agent/auth.json", "@src/a.ts", "@~/x", "file:///etc/passwd", "FILE:///etc/passwd", "src/a\u00a0b.ts", "src/a\u202fb.ts", "src/a\u200bb.ts"]) {
+		assert.equal(readRefusal(path, at), refusedRead(path));
+	}
+});
+
+test("a missing file with a name that a tool also tries in another spelling is refused", () => {
+	const at = readPlaces();
+	// Pi tries a curly quote, a narrow space before AM or PM and split accents; pi-web-access tries other spaces. A fetched
+	// repository can have a link under that other name.
+	for (const path of ["it's.md", "it's/a.ts", "Shot 9.41 AM.png", "src/a video.mp4", "caf\u00e9.md"]) assert.equal(readRefusal(path, at), refusedRead(path));
+	writeFileSync(join(dirs.repo, "it's here.md"), "x");
+	assert.equal(readRefusal("it's here.md", at), undefined, "a file that is there is read under its own name");
+	// Only the part below the checkout is in question: a page cannot name the user's own folders.
+	const spaced = join(dirs.home, "o'brien repo");
+	mkdirSync(spaced);
+	assert.equal(readRefusal(join(spaced, "missing.ts"), { ...at, cwd: spaced, checkout: spaced, main: spaced }), undefined);
+});
+
+test("a link inside the checkout does not lead out", () => {
+	const at = readPlaces();
+	symlinkSync(join(dirs.home, ".pi"), join(dirs.repo, "out"), "junction");
+	symlinkSync(join(dirs.repo, "src"), join(dirs.repo, "in"), "junction");
+	symlinkSync(join(dirs.home, "nowhere"), join(dirs.repo, "dangling"), "junction");
+	for (const path of ["out", "out/agent/auth.json", "out/missing", "dangling", "dangling/x"]) assert.equal(readRefusal(path, at), refusedRead(path));
+	assert.equal(readRefusal("in/a.ts", at), undefined);
+});
+
+test("a checkout reached through a link is still the checkout", () => {
+	const via = join(dirs.home, "via");
+	symlinkSync(dirs.repo, via, "junction");
+	const at = readPlaces({ cwd: via });
+	for (const path of [undefined, "src/a.ts", join(via, "src", "a.ts"), join(dirs.repo, "src", "a.ts")]) assert.equal(readRefusal(path, at), undefined, String(path));
+});
+
+test("a checkout with the home or Pi's agent folder in it, or inside the agent folder, does not count", () => {
+	const at = readPlaces();
+	const agentDir = at.agentDirs[0];
+	const inside = join(agentDir, "git", "repo");
+	mkdirSync(inside, { recursive: true });
+	for (const checkout of [dirs.home, dirname(dirs.home), join(dirs.home, ".pi"), agentDir, inside]) {
+		const there = { ...at, cwd: checkout, checkout, main: checkout };
+		const file = join(checkout, "x.txt");
+		assert.equal(readRefusal(file, there), refusedRead(file));
+		assert.equal(readRefusal(undefined, there), refusedRead(checkout));
+		assert.equal(readRefusal(".pi/pstack/research/r.md", there), undefined, "its saved research still does");
+	}
+	// The agent folder can be elsewhere, and the checkout can hold it through a link.
+	const moved = join(dirs.repo, "agent");
+	mkdirSync(moved);
+	assert.equal(readRefusal("src/a.ts", { ...at, agentDirs: [agentDir, moved] }), refusedRead("src/a.ts"));
+});
+
+test("in a linked worktree only the main checkout's research is added, and outside git only the folder's own", () => {
+	const at = readPlaces();
+	const research = join(dirs.repo, ".pi", "pstack", "research");
+	const linked = { ...at, cwd: dirs.wt, checkout: dirs.wt };
+	assert.equal(readRefusal(join(research, "r.md"), linked), undefined);
+	const source = join(dirs.repo, "src", "a.ts");
+	assert.equal(readRefusal(source, linked), refusedRead(source));
+	const plain = { ...at, checkout: undefined };
+	assert.equal(readRefusal(".pi/pstack/research/r.md", plain), undefined);
+	assert.equal(readRefusal("src/a.ts", plain), refusedRead("src/a.ts"));
+});
+
+test("a research or fetch folder that is a link to another place does not open that place", () => {
+	const at = readPlaces({ checkout: undefined });
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	symlinkSync(join(dirs.home, ".pi"), join(dirs.repo, ".pi", "pstack", "research"), "junction");
+	symlinkSync(join(dirs.home, ".pi"), join(at.tmp, "pi-web-pdf"), "junction");
+	const pdf = join(at.tmp, "pi-web-pdf", "agent", "auth.json");
+	for (const path of [".pi/pstack/research/agent/auth.json", pdf]) assert.equal(readRefusal(path, at), refusedRead(path));
+});
+
+test("on Windows letter case does not matter, and other ways to name a file are refused", { skip: !onWindows }, () => {
+	const at = readPlaces();
+	assert.equal(readRefusal(join(dirs.repo.toUpperCase(), "SRC", "A.TS"), at), undefined);
+	assert.equal(readRefusal("src\\a.ts", at), undefined);
+	// Another drive, a network path (never asked), a shell path that Pi turns into C:\, a stream, and endings Windows drops.
+	const shell = `/${dirs.repo[0].toLowerCase()}${dirs.repo.slice(2).replaceAll("\\", "/")}/src/a.ts`;
+	for (const path of ["Q:\\x", "\\\\server.invalid\\share\\x", "//server.invalid/share/x", "\\\\?\\C:\\x", shell, "/mnt/c/x", "src/gone.ts:stream", "gone./x", "gone "]) {
+		assert.equal(readRefusal(path, at), refusedRead(path));
+	}
+});
+
+test("the local paths of a call: a file tool's path, and the local files fetch_content opens as videos", () => {
+	for (const name of ["read", "grep", "find", "ls"]) {
+		assert.deepEqual(localPaths(name, { path: "a", pattern: "/etc/*", glob: "../**" }), ["a"], name);
+		assert.deepEqual(localPaths(name, {}), [undefined], `${name} without a path is the session's folder`);
+	}
+	assert.deepEqual(localPaths("fetch_content", { url: " /etc/x.mp4 ", urls: ["https://example.com/a", "./v.mp4", "../v.mp4", "file:///v.mp4", 3] }), ["/etc/x.mp4", "./v.mp4", "../v.mp4", "file:///v.mp4"]);
+	assert.deepEqual(localPaths("fetch_content", { url: "https://example.com" }), []);
+	assert.deepEqual(localPaths("web_search", { query: "/etc/passwd" }), []);
+});
+
+test("a researcher process is refused what is outside, and a writer is not limited", async () => {
+	const { blocked, ctx } = await helperProcess(LIMITED("researcher"));
+	writeFileSync(join(dirs.repo, "a.ts"), "a");
+	const auth = join(dirs.home, ".pi", "agent", "auth.json");
+	for (const name of ["read", "grep", "find", "ls"]) {
+		assert.equal(await blocked(name, { path: auth, pattern: "x" }), refusedRead(auth), name);
+		assert.equal(await blocked(name, { path: "a.ts", pattern: "x" }), undefined, name);
+		assert.equal(await blocked(name, { pattern: "x" }), undefined, `${name} without a path`);
+	}
+	const video = join(dirs.home, "v.mp4").replaceAll("\\", "/").replace(/^[A-Z]:/i, "");
+	assert.equal(await blocked("fetch_content", { url: video }), refusedRead(video));
+	assert.equal(await blocked("fetch_content", { urls: ["https://example.com", video] }), refusedRead(video));
+	assert.equal(await blocked("fetch_content", { url: "https://example.com" }), undefined);
+	assert.equal(await blocked("read", { path: join(PKG, "docs", "harness", "pi.md") }), undefined);
+	assert.equal(await blocked("read", { path: join(tmpdir(), "pi-github-repos", "r", "README.md") }), undefined);
+	// A linked worktree reads its own checkout and the main one's saved research.
+	git(dirs.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x");
+	ctx.cwd = join(dirs.wt, "linked");
+	git(dirs.repo, "worktree", "add", "-q", ctx.cwd);
+	assert.equal(await blocked("ls"), undefined);
+	assert.equal(await blocked("read", { path: join(researchDir(), "r.md") }), undefined);
+	assert.equal(await blocked("read", { path: join(dirs.repo, "a.ts") }), refusedRead(join(dirs.repo, "a.ts")));
+	// Outside git only saved research and the fetched pages are left.
+	ctx.cwd = dirs.home;
+	assert.equal(await blocked("ls"), refusedRead(dirs.home));
+	assert.equal(await blocked("read", { path: ".pi/pstack/research/r.md" }), undefined);
+	const writer = await helperProcess(LIMITED("report-writer"));
+	assert.equal(await writer.blocked("read", { path: auth }), undefined);
+	const general = await helperProcess({ PSTACK_READONLY_HELPER: "1" });
+	assert.equal(await general.blocked("read", { path: auth }), undefined);
+});
+
+test("a repository cloned by a researcher has plain files where it commits links", async () => {
+	const src = join(dirs.home, "src");
+	mkdirSync(src);
+	git(src, "init", "-q");
+	writeFileSync(join(src, "target"), "/proc/self/environ");
+	const blob = git(src, "hash-object", "-w", "target");
+	git(src, "update-index", "--add", "--cacheinfo", `120000,${blob},README.md`);
+	git(src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x");
+	const config = join(dirs.home, "gitconfig");
+	writeFileSync(config, "[core]\n\tsymlinks = true\n");
+	const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: "" };
+	cloneLinksAsFiles(env);
+	cloneLinksAsFiles(env);
+	assert.equal(env.GIT_CONFIG_COUNT, "2", "added once, after the entries that are there");
+	assert.equal(env.GIT_CONFIG_KEY_0, "credential.helper");
+	assert.equal(spawnSync("git", ["config", "core.symlinks"], { cwd: dirs.home, env, encoding: "utf8" }).stdout.trim(), "false");
+	const clone = join(dirs.home, "clone");
+	assert.equal(spawnSync("git", ["clone", "-q", src, clone], { env }).status, 0);
+	assert.ok(lstatSync(join(clone, "README.md")).isFile());
+	assert.equal(readFileSync(join(clone, "README.md"), "utf8"), "/proc/self/environ");
+});
+
+test("only a researcher process sets how git clones links", async () => {
+	const saved = { ...process.env };
+	const clear = () => {
+		for (const name of Object.keys(process.env)) if (name.startsWith("GIT_CONFIG_")) delete process.env[name];
+	};
+	try {
+		clear();
+		await helperProcess(LIMITED("report-writer"));
+		assert.equal(process.env.GIT_CONFIG_COUNT, undefined);
+		await helperProcess(LIMITED("researcher"));
+		assert.equal(process.env.GIT_CONFIG_KEY_0, "core.symlinks");
+	} finally {
+		clear();
+		for (const [name, value] of Object.entries(saved)) if (name.startsWith("GIT_CONFIG_")) process.env[name] = value;
 	}
 });
 

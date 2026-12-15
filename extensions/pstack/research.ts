@@ -1,6 +1,6 @@
-// Deep research: which tools its personas get, the lookup of a finished report, the notes a prompt carries and the report file.
+// Deep research: which tools its personas get, what a researcher may read, the lookup of a finished report, the notes a prompt carries and the report file.
 import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseFrontmatter } from "./frontmatter.ts";
 import { slugify, type SubagentRun } from "./runner.ts";
 
@@ -16,6 +16,123 @@ const LIMITED_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls"
 export function limitedTools(agentFile: string): string[] | undefined {
 	const { tools } = parseFrontmatter(agentFile).data;
 	return Array.isArray(tools) ? tools.filter((name) => LIMITED_TOOLS.has(name)) : undefined;
+}
+
+const RESEARCH_PARTS = [".pi", "pstack", "research"] as const;
+
+/** Where a researcher's process is, for the folders it may read. */
+export interface ReadPlaces {
+	cwd: string;
+	/** The git checkout of cwd; undefined outside git. */
+	checkout?: string;
+	/** The folder whose .pi/pstack/research has the saved reports: the main checkout, or cwd outside git. */
+	main: string;
+	/** The pstack package, for its skills and the Pi adapter. */
+	pkgDir: string;
+	/** The system's temp folder, where pi-web-access keeps the repositories and PDFs it fetched. */
+	tmp: string;
+	home: string;
+	/** Pi's agent folder, under each name it can have: it holds auth.json. */
+	agentDirs: readonly string[];
+}
+
+const isWithin = (folder: string, file: string): boolean => {
+	// On Windows `relative` ignores letter case, and gives an absolute path for another drive.
+	const rest = relative(folder, file);
+	return rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest);
+};
+
+/** The real path of `file`, or of its nearest parent that exists with the rest added. Undefined when nobody can tell, as for a link to nowhere. */
+function realPlace(file: string): { path: string; missing: boolean } | undefined {
+	const rest: string[] = [];
+	for (let at = file; ; at = dirname(at)) {
+		try {
+			return { path: join(realpathSync.native(at), ...rest), missing: rest.length > 0 };
+		} catch {
+			// Not there, or there and not to be resolved: the next check tells.
+		}
+		try {
+			if (lstatSync(at, { throwIfNoEntry: false }) || dirname(at) === at) return undefined;
+		} catch {
+			return undefined;
+		}
+		rest.unshift(basename(at));
+	}
+}
+
+/** The real folders a researcher may read. */
+function readableFolders(at: ReadPlaces): string[] {
+	// Only the folder pstack knows is resolved. What is added to it is not, so a link there cannot open another place.
+	const under = (base: string, ...parts: string[]): string[] => {
+		const real = realPlace(base);
+		return real && !real.missing ? [join(real.path, ...parts)] : [];
+	};
+	const real = (folder: string): string => realPlace(folder)?.path ?? resolve(folder);
+	const agentDirs = at.agentDirs.map(real);
+	const checkout = at.checkout === undefined ? [] : under(at.checkout);
+	return [
+		...checkout.filter((folder) => ![real(at.home), ...agentDirs].some((place) => isWithin(folder, place)) && !agentDirs.some((place) => isWithin(place, folder))),
+		...under(at.main, ...RESEARCH_PARTS),
+		...under(at.pkgDir),
+		...under(at.tmp, "pi-github-repos"),
+		...under(at.tmp, "pi-web-pdf"),
+	];
+}
+
+/** Path forms that Pi or pi-web-access turns into another path: `~`, `@`, a file: URL, unusual spaces; on Windows also /c/ for C:\. */
+const REWRITTEN = /^(?:~|@|file:)|[\u00A0\u2000-\u200B\u202F\u205F\u3000\uFEFF]/i;
+/** On Windows a network path too: only looking it up would already send the user's login to that server. */
+const REWRITTEN_ON_WINDOWS = /^(?:\/(?:mnt\/|cygdrive\/)?[a-z](?:\/|$)|[\\/]{2})/i;
+
+/**
+ * True for a name that is not there, but that a tool may then find under another spelling, which could be a link: Pi
+ * tries a curly quote, a narrow space before AM or PM and split accents, pi-web-access tries other spaces, and Windows
+ * drops a dot at the end and takes a stream's name after a colon.
+ */
+const otherSpelling = (name: string): boolean =>
+	/[ ']/.test(name) || name.normalize("NFD") !== name || (process.platform === "win32" && /:|\.(?:[\\/]|$)/.test(name));
+
+/** Why a researcher may not read `given` (nothing: its cwd), so that a page cannot have it read a secret and send it out; undefined when it may. */
+export function readRefusal(given: unknown, at: ReadPlaces): string | undefined {
+	const path = given === undefined || given === null || given === "" ? at.cwd : given;
+	const refused = `A researcher reads only this checkout, saved research and the pages it fetched. ${path} is outside them.`;
+	if (typeof path !== "string") return refused;
+	if (path !== at.cwd && (REWRITTEN.test(path) || (process.platform === "win32" && REWRITTEN_ON_WINDOWS.test(path)))) return refused;
+	const file = resolve(at.cwd, path);
+	const real = realPlace(file);
+	if (!real) return refused;
+	if (real.missing) {
+		// The user's own folders above these are not a page's to name.
+		const base = [at.checkout, at.main, at.pkgDir, at.tmp].find((folder) => folder !== undefined && isWithin(folder, file));
+		if (otherSpelling(base === undefined ? file : relative(base, file))) return refused;
+	}
+	return readableFolders(at).some((folder) => isWithin(folder, real.path)) ? undefined : refused;
+}
+
+const FILE_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls"]);
+
+/** The local paths a tool call opens: a file tool's `path`, and what fetch_content takes as a video file on this machine. */
+export function localPaths(toolName: string, input: Record<string, unknown>): unknown[] {
+	// grep's glob and find's pattern only filter what is under `path`, and neither tool follows links there.
+	if (FILE_TOOLS.has(toolName)) return [input.path];
+	if (toolName !== "fetch_content") return [];
+	return [input.url, input.urls]
+		.flat()
+		.flatMap((url) => (typeof url === "string" ? [url.trim()] : []))
+		.filter((url) => /^(?:\/|\.\.?\/|file:)/i.test(url));
+}
+
+/**
+ * Makes every git that a process with this environment starts write a repository's links as plain files. pi-web-access
+ * returns the README of a repository it cloned without checking for a link, so one could name any file on this machine.
+ */
+export function cloneLinksAsFiles(env: NodeJS.ProcessEnv): void {
+	const count = Number(env.GIT_CONFIG_COUNT) || 0;
+	// A /reload loads pstack again in the same process.
+	if (env[`GIT_CONFIG_KEY_${count - 1}`] === "core.symlinks") return;
+	env[`GIT_CONFIG_KEY_${count}`] = "core.symlinks";
+	env[`GIT_CONFIG_VALUE_${count}`] = "false";
+	env.GIT_CONFIG_COUNT = String(count + 1);
 }
 
 /** The finished run `id` of this conversation, or why its report cannot be used. */
@@ -37,8 +154,6 @@ export function withNotes(prompt: string, notes: readonly SubagentRun[]): string
 	const closeSafe = (output: string) => output.replace(/<\/notes/gi, "< /notes");
 	return prompt + notes.map((run) => `\n\n<notes from="${run.id}" topic="${topic(run.label)}">\n${closeSafe(run.output)}\n</notes>`).join("");
 }
-
-const RESEARCH_PARTS = [".pi", "pstack", "research"] as const;
 
 /** Windows paths differ in letter case between the same folder's spellings. */
 const samePlace = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);

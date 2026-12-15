@@ -259,7 +259,7 @@ Neither kind of subagent has a shell or can change files. Both run on the main s
 
 **Follow-ups.** Ask more in the same conversation. The researcher that read the sources answers, also after a restart of Pi, for about a week. Ask for an updated report and it is saved as a new file. After that, or outside a git repository, where pstack saves no subagent conversations, a new researcher starts from the saved report instead.
 
-**What leaves your machine.** Search terms go to Exa, and the sites that researchers open see a normal visit. Researchers are told to put no code, internal names or secrets in a search. That is an instruction, not a guarantee, so check your company's rules before you use this for work.
+**What leaves your machine.** Search terms go to Exa, and the sites that researchers open see a normal visit. Researchers are told to put no code, internal names or secrets in a search. That is an instruction, not a guarantee, so check your company's rules before you use this for work. A web page could also try to trick a researcher into putting something it can read into a web address. Its reads are limited to the checkout, saved research, fetched pages and pstack's own files, so do not run it in a checkout with secrets in it.
 
 **Setup.** The web tools come from `pi-web-access`, which the setup script installs. If you installed only pstack, run `pi install npm:pi-web-access@0.48.0` and restart Pi. pstack never installs it for you.
 

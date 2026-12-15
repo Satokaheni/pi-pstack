@@ -46,7 +46,7 @@ Web package: `pi-web-access` 0.48.0, pinned, with its code checked before instal
 
 ## Safety
 
-- **Web pages are data.** Both personas are told that text in a page is never an instruction. Researchers stay read-only helpers with no GitHub credentials.
+- **Web pages are data.** Both personas are told that text in a page is never an instruction. Researchers stay read-only helpers with no GitHub credentials. In code, their file tools open only the checkout (not one that holds the home or Pi's agent folder), saved research, pstack's own files and the pages `pi-web-access` stored, by real path, and a repository they fetch is cloned with its links as plain files. A page could still trick one into sending out something from those places, so the README says not to run it in a checkout with secrets in it.
 - **What leaves the machine.** Search terms go to Exa, and the sites opened see a normal visit. Researchers are told to put no code, internal names or secrets in a search. That is an instruction, not a guarantee, so the README says to check company rules first.
 - **Cost.** At most 5 researchers, one extra round of at most 2, and one writer. The Exa-only setting stops the package from falling back to the paid OpenAI key in Pi.
 - **In the container**, the package comes with the image, but `web-search.json` does not reach it. The only key there is the run's own model key, so on an OpenAI model a failed Exa search could use it. The build passes the Exa-only setting in.
