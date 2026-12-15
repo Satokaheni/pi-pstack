@@ -784,6 +784,8 @@ class FakeContainer implements Sandbox {
 	readonly mode = "container";
 	readonly calls: string[] = [];
 	lost = false;
+	/** finishInPlace throws SandboxPaused, as a ContainerSandbox does when the engine stops answering while it makes the patch. */
+	finishPaused = false;
 	constructor(
 		private readonly dies?: Dies,
 		/** removePaused: removeWorktree throws SandboxPaused with `lost` still false. seedError: seedEpic fails as a command does. */
@@ -823,6 +825,15 @@ class FakeContainer implements Sandbox {
 	}
 	async launchPi(): Promise<PiLaunch> {
 		throw new Error("FakeManager launches nothing");
+	}
+	async startInPlace(_mainRoot: string, _cwd: string, id: string): Promise<string> {
+		this.calls.push(`start in place ${id}`);
+		return `/work/runs/${id}`;
+	}
+	async finishInPlace(_mainRoot: string, id: string): Promise<string[]> {
+		this.calls.push(`finish in place ${id}`);
+		if (this.finishPaused) throw new SandboxPaused(`the docker engine stopped answering (gone). Run ${id}'s changes were not applied; they are in the volume at /work/runs/${id}.`);
+		return [`Applied run ${id}'s changes to the checkout (1 file).`];
 	}
 	async stopRun(): Promise<void> {}
 	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
@@ -1094,7 +1105,7 @@ test("/isolation starts a fresh container and retires the old one without touchi
 				outbox: join(pstackDir, "outbox", name),
 				briefs: join(pstackDir, "briefs", name),
 				readOnly: [],
-				keys: {},
+				keys: { ANTHROPIC_API_KEY: "sk-ant-test" },
 				outside: [],
 			},
 			async (_file, args) => (engineCalls.push(args), { code: 0, stdout: "" }),
@@ -1106,7 +1117,8 @@ test("/isolation starts a fresh container and retires the old one without touchi
 		if (o.generation === 1) return DOCKER(container("pstack-x-1"));
 		return new Promise((resolve) => (answer = resolve));
 	};
-	const { start, tool, command, calls, manager, emit, ctx } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: chooser as never } });
+	// The session's provider has an API key: a container takes no other.
+	const { start, tool, command, calls, manager, emit, ctx } = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: chooser as never } });
 	await start();
 	await new Promise((resolve) => setImmediate(resolve));
 	// A run is busy in the first container.
@@ -1436,4 +1448,101 @@ test("a core made before a /reload, which cannot say where its tools run, refuse
 	await command("orchestrator", "off");
 	assert.equal(await tool("read", { path: "README.md" }), README, "orchestrator mode off keeps the host's tools");
 	assert.deepEqual(box.calls, []);
+});
+
+// ---- own-session runs in an isolated session ----
+
+test("a worktree run's branch is exported to the host when it finishes", async () => {
+	const container = new FakeContainer();
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(container) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	assert.match(await w.tool("task", { description: "fix it", prompt: "p", worktree: true }), /^Started subagent a1 .* in worktree \/work\/trees\/s1-a1 on branch pstack\/s1-a1\./);
+	let report = w.nextMessage();
+	w.manager.finish("a1", undefined);
+	let text = await report;
+	assert.ok(text.endsWith("Branch pstack/s1-a1 is in the host repo."), text);
+	assert.deepEqual(container.calls, ["worktree a1", "git rev-parse HEAD", "export pstack/s1-a1"]);
+
+	// A stopped run's branch comes out too.
+	await w.tool("task", { description: "fix more", prompt: "p", worktree: true });
+	report = w.nextMessage();
+	w.manager.stop("a2");
+	assert.ok((await report).endsWith("Branch pstack/s1-a2 is in the host repo."));
+	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+
+	// An export the engine cuts short is reported, with where the branch is.
+	const dying = new FakeContainer("export");
+	const d = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(dying) } });
+	await d.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await d.command("orchestrator", "off");
+	await d.tool("task", { description: "fix it", prompt: "p", worktree: true });
+	report = d.nextMessage();
+	d.manager.finish("a1", undefined);
+	text = await report;
+	assert.ok(
+		text.endsWith("the docker engine stopped answering (docker exited 125: Cannot connect to the Docker daemon). Branch pstack/s1-a1 was not brought to the host repo; it is in the container's volume at /work/trees/s1-a1."),
+		text,
+	);
+});
+
+test("an in-place run starts in the container and its changes come back when it ends or stops", async () => {
+	const container = new FakeContainer();
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(container) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	assert.match(await w.tool("task", { description: "edit it", prompt: "p" }), /^Started subagent a1 /);
+	const key = w.manager.started[0].cwd.slice("/work/runs/".length);
+	assert.match(key, /^a1-[0-9a-f]{8}$/, "a run id of its own in the volume, which outlives the session's ids");
+	let report = w.nextMessage();
+	w.manager.finish("a1", undefined);
+	assert.ok((await report).endsWith(`Applied run ${key}'s changes to the checkout (1 file).`));
+	assert.deepEqual(container.calls, [`start in place ${key}`, `finish in place ${key}`]);
+
+	await w.tool("task", { description: "edit more", prompt: "p" });
+	report = w.nextMessage();
+	w.manager.stop("a2");
+	assert.match(await report, /Applied run a2-[0-9a-f]{8}'s changes to the checkout \(1 file\)\.$/);
+
+	// The engine stops answering while the patch is made: the report gives the pause text, and nothing was applied.
+	container.finishPaused = true;
+	await w.tool("task", { description: "edit again", prompt: "p" });
+	report = w.nextMessage();
+	w.manager.finish("a3", undefined);
+	const text = await report;
+	assert.match(text, /the docker engine stopped answering \(gone\)\. Run a3-[0-9a-f]{8}'s changes were not applied; they are in the volume at \/work\/runs\/a3-[0-9a-f]{8}\.$/);
+	assert.doesNotMatch(text, /Applied/);
+});
+
+test("a read-only helper runs at /src", async () => {
+	mkdirSync(join(dirs.repo, "pkg"));
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	// In orchestrator mode a task without role is a read-only helper.
+	assert.match(await w.tool("task", { description: "look around", prompt: "p" }), /Started subagent/);
+	await w.command("orchestrator", "off");
+	assert.match(await w.tool("task", { description: "look in pkg", prompt: "p", readonly: true, cwd: "pkg" }), /Started subagent/);
+	assert.deepEqual(w.manager.started.map((o) => [o.cwd, o.worktree]), [["/src", undefined], ["/src/pkg", undefined]]);
+	assert.deepEqual(box.commands, [], "no tree was made and nothing ran in the container");
+	assert.equal(await w.tool("task", { description: "look outside", prompt: "p", readonly: true, cwd: dirs.home }), `Could not start the task in the container: ${dirs.home} is outside the sandbox`);
+});
+
+test("in a container session the duck and own tasks on a provider with no API key are refused, never run on the host", async () => {
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	const refusal = "openai has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off";
+	// The session runs on anthropic, so the duck is from the other family.
+	assert.equal(await w.tool("task", { role: "rubber-duck", description: "second opinion", prompt: "p" }), refusal);
+	assert.equal(await w.tool("task", { description: "look around", prompt: "p", model: "openai/gpt-6-sol" }), refusal);
+	await w.command("orchestrator", "off");
+	assert.equal(await w.tool("task", { description: "edit it", prompt: "p", model: "openai/gpt-6-sol", worktree: true }), refusal);
+	assert.equal(w.manager.started.length, 0);
+	assert.deepEqual(box.commands, []);
 });

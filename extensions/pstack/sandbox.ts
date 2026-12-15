@@ -57,6 +57,12 @@ export interface Sandbox {
 	syncEpic(mainRoot: string, slug: string): Promise<string[]>;
 	/** The path an agent sees for a host path; the host path itself in plain mode. Throws for a path outside the mounts. */
 	toSandboxPath(hostPath: string): string;
+	/** A container's own: the checkout's state copied into a run tree of its own, for a run that edits in place. Returns its dir. */
+	startInPlace?(mainRoot: string, cwd: string, id: string): Promise<string>;
+	/** A container's own: that run's changes applied to the checkout as a patch. Returns report lines. */
+	finishInPlace?(mainRoot: string, id: string): Promise<string[]>;
+	/** A container's own: why a run on `model` cannot start in it, for want of an API key. */
+	keyProblem?(model?: string): string | undefined;
 }
 
 function piInvocation(args: string[]): { command: string; args: string[] } {

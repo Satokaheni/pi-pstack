@@ -576,7 +576,7 @@ test("launchPi refuses a provider without an api_key, naming it", async () => {
 		const c = config({ briefs: s.briefs, keys: {} });
 		const calls: Call[] = [];
 		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
-		const refused = (provider: string) => ({ message: `${provider} has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)` });
+		const refused = (provider: string) => ({ message: `${provider} has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off` });
 		// An OAuth login only: auth.json gave no key.
 		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("anthropic/claude-haiku-4-5")), refused("anthropic"));
 		// No model: Pi's defaultProvider.
@@ -585,6 +585,10 @@ test("launchPi refuses a provider without an api_key, naming it", async () => {
 		// A provider pstack has no key name for.
 		const keyed = new ContainerSandbox(config({ briefs: s.briefs }), running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
 		await assert.rejects(keyed.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("google/gemini-2.5-pro")), refused("google"));
+		// Asked before a run starts, as the task tool and the rubber duck do.
+		assert.equal(sandbox.keyProblem("anthropic/claude-haiku-4-5"), refused("anthropic").message);
+		assert.equal(sandbox.keyProblem(undefined), refused("openai").message);
+		assert.equal(keyed.keyProblem("anthropic/claude-haiku-4-5"), undefined);
 		assert.equal(calls.length, 0, "nothing runs in the container");
 		assert.ok(!existsSync(join(s.briefs, "a1")), "nothing is written to the briefs folder");
 	} finally {
@@ -647,7 +651,7 @@ const spawnOptions = (sandbox: Sandbox): SpawnOptions => ({ label: "l", agent: "
 
 test("a launchPi that throws ends the run as failed with its message", async () => {
 	const manager = new SubagentManager(() => {});
-	const message = "anthropic has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)";
+	const message = "anthropic has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off";
 	const run = manager.start("a1", spawnOptions(fakeSandbox(async () => Promise.reject(new Error(message)))));
 	assert.equal(run.status, "running");
 	const done = await run.done;
@@ -1060,5 +1064,286 @@ test("a sync with more than the engine's output can carry writes the files that 
 		assert.deepEqual(lines, ["Not copied from the epic folder: proof/s1/c.png (over 9 MiB in total)."]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---- own-session runs in place: the checkout's state goes in, the run's changes come back as a patch ----
+
+const KEPT_DIR = (home: string) => join(home, ".pi", "agent", "pstack", "outbox", "0123456789ab");
+
+/**
+ * A host checkout, and a fake engine that runs the in-place commands for real: /work/runs/<id> is a clone in `volume`,
+ * /briefs and /outbox are the host folders, and the host's git (deps.exec) is plain local git. Nothing reaches a network.
+ * `diff` replaces the container's `git diff --output=<file>`: it gets the host path the patch goes to.
+ */
+function inPlace(o: { diff?: (output: string) => void; alive?: () => boolean; hooksPath?: string } = {}) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pstack-inplace-")));
+	const [repo, volume, briefs, outbox, home] = ["repo", "volume", "briefs", "outbox", "home"].map((name) => join(dir, name));
+	for (const each of [repo, volume, outbox, home]) mkdirSync(each);
+	const gitConfig = join(dir, "gitconfig");
+	writeFileSync(gitConfig, `[user]\n\tname = t\n\temail = t@x\n[core]\n\tautocrlf = false\n${o.hooksPath ? `\thooksPath = ${o.hooksPath}\n` : ""}[init]\n\tdefaultBranch = main\n`);
+	const env = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1" };
+	const git = (cwd: string, ...args: string[]) => spawnSync("git", args, { cwd, env, encoding: "utf8" });
+	const must = (cwd: string, ...args: string[]): string => {
+		const out = git(cwd, ...args);
+		if (out.status !== 0) throw new Error(`git ${args.join(" ")}: ${out.stderr}`);
+		return out.stdout;
+	};
+	must(repo, "init", "-q");
+	writeFileSync(join(repo, "a.txt"), "one\n");
+	writeFileSync(join(repo, ".gitignore"), "*.log\n");
+	must(repo, "add", "-A");
+	must(repo, "commit", "-q", "-m", "init");
+	const host: { args: string[]; cwd: string }[] = [];
+	const hostExec = async (_file: string, args: string[], cwd: string): Promise<ToolOutput> => {
+		host.push({ args, cwd });
+		const out = git(cwd, ...args);
+		return { stdout: out.stdout, stderr: out.stderr, error: out.status === 0 ? undefined : Object.assign(new Error(`git exited ${out.status}`), { code: out.status }) };
+	};
+	const roots: [string, string][] = [["/work/runs/", volume], ["/briefs/", briefs], ["/outbox/", outbox]];
+	const toHost = (arg: string): string => {
+		for (const [prefix, at] of roots) {
+			const i = arg.indexOf(prefix);
+			if (i === 0 || (i > 0 && arg[i - 1] === "=")) return `${arg.slice(0, i)}${at}/${arg.slice(i + prefix.length)}`;
+		}
+		return arg;
+	};
+	// What the host sent through the briefs mount, read when the container used it.
+	const sent: Record<string, string> = {};
+	const commands: string[][] = [];
+	const ok = { code: 0, stdout: "" };
+	const run: ExecLike = async (_file, args) => {
+		if (!(o.alive?.() ?? true)) return { code: 1, stdout: "", stderr: "error during connect: the engine is gone\n" };
+		if (args[1] === "inspect") return { code: 0, stdout: "true\n" };
+		const command = args.slice(args.indexOf(NAME) + 1);
+		commands.push(command);
+		for (const a of command) if (a.startsWith("/briefs/")) sent[a.slice(a.lastIndexOf("/") + 1)] = readFileSync(toHost(a), "utf8");
+		const [cmd, ...rest] = command;
+		if (cmd === "mkdir") {
+			mkdirSync(toHost(rest.at(-1) as string), { recursive: true });
+			return ok;
+		}
+		if (cmd === "node") {
+			const out = spawnSync(process.execPath, [rest[0], rest[1], ...rest.slice(2).map(toHost)], { encoding: "utf8" });
+			return { code: out.status, stdout: out.stdout, stderr: out.stderr };
+		}
+		if (cmd !== "git") return { code: 127, stdout: "", stderr: `${cmd}: not found\n` };
+		const g = rest.slice(2);
+		if (g[1] === "/work/repo.git") {
+			if (g[2] === "worktree") {
+				const tree = toHost(g[5]);
+				must(dir, "clone", "-q", "--no-checkout", repo, tree);
+				must(tree, "checkout", "-q", "--detach", g[6]);
+			}
+			return ok;
+		}
+		const output = g.find((a) => a.startsWith("--output="));
+		if (output && o.diff) {
+			o.diff(toHost(output.slice("--output=".length)));
+			return ok;
+		}
+		const out = git(dir, ...g.map(toHost));
+		return { code: out.status, stdout: out.stdout, stderr: out.stderr };
+	};
+	const c = config({ mainRoot: repo, briefs, outbox });
+	const sandbox = new ContainerSandbox(c, run, Date.now, home, hostExec);
+	return { dir, repo, briefs, outbox, home, sandbox, host, commands, sent, must, tree: (id: string) => join(volume, id), done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("an in-place run starts from HEAD plus uncommitted and untracked files", async () => {
+	const s = inPlace();
+	try {
+		const head = s.must(s.repo, "rev-parse", "HEAD").trim();
+		writeFileSync(join(s.repo, "a.txt"), "one\ntwo\n");
+		mkdirSync(join(s.repo, "notes"));
+		writeFileSync(join(s.repo, "notes", "new.md"), "new\n");
+		writeFileSync(join(s.repo, "build.log"), "ignored\n");
+		const status = s.must(s.repo, "status", "--porcelain");
+
+		assert.equal(await s.sandbox.startInPlace(s.repo, join(s.repo, "notes"), "a1-0f0f"), "/work/runs/a1-0f0f/notes");
+		// The host sent the tracked diff against HEAD and the untracked files git does not ignore, through the read-only briefs mount.
+		assert.match(s.sent["start.patch"], /^\+two$/m);
+		assert.deepEqual(JSON.parse(s.sent["start-files.json"]), { files: [{ path: "notes/new.md", base64: Buffer.from("new\n").toString("base64") }] });
+		const tree = "/work/runs/a1-0f0f";
+		assert.deepEqual(
+			s.commands.map((command) => (command[0] === "node" ? [command[0], command[1], "<script>", ...command.slice(3)] : command)),
+			[
+				gitIn("-C", "/work/repo.git", "rev-parse", "--git-dir"),
+				gitIn("-C", "/work/repo.git", "fetch", "/src", "+HEAD:refs/src/HEAD"),
+				gitIn("-C", "/work/repo.git", "worktree", "add", "--detach", tree, head),
+				gitIn("-C", tree, "apply", "--binary", "--whitespace=nowarn", "/briefs/a1-0f0f/start.patch"),
+				["node", "-e", "<script>", "/briefs/a1-0f0f/start-files.json", tree],
+				gitIn("-C", tree, "add", "-A"),
+				gitIn("-C", tree, "-c", "user.name=pstack", "-c", "user.email=pstack@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "--allow-empty", "-m", "pstack-start"),
+				gitIn("-C", tree, "rev-parse", "HEAD"),
+			],
+		);
+		// The tree in the volume is the checkout as it stands, committed as the run's start.
+		const volumeTree = s.tree("a1-0f0f");
+		assert.equal(readFileSync(join(volumeTree, "a.txt"), "utf8"), "one\ntwo\n");
+		assert.equal(readFileSync(join(volumeTree, "notes", "new.md"), "utf8"), "new\n");
+		assert.ok(!existsSync(join(volumeTree, "build.log")));
+		assert.equal(s.must(volumeTree, "status", "--porcelain"), "");
+		assert.equal(s.must(volumeTree, "log", "-1", "--format=%s").trim(), "pstack-start");
+		// The briefs went once the container had them; the checkout is as it was.
+		assert.ok(!existsSync(join(s.briefs, "a1-0f0f")));
+		assert.equal(s.must(s.repo, "status", "--porcelain"), status);
+		// A run folder outside the checkout has no place in the volume's tree.
+		await assert.rejects(s.sandbox.startInPlace(s.repo, s.dir, "a2-0f0f"), { message: `${s.dir} is outside the sandbox` });
+	} finally {
+		s.done();
+	}
+});
+
+test("untracked files over the export limits stop an in-place start, saying which", async () => {
+	const s = inPlace();
+	try {
+		writeFileSync(join(s.repo, "big.bin"), Buffer.alloc(11 * 1024 * 1024));
+		await assert.rejects(s.sandbox.startInPlace(s.repo, s.repo, "a1-0f0f"), {
+			message: "the checkout's untracked files cannot all go into the container: big.bin (over 10 MiB). Commit them, add them to .gitignore, or run the task with worktree: true.",
+		});
+		rmSync(join(s.repo, "big.bin"));
+		mkdirSync(join(s.repo, "many"));
+		for (let i = 0; i < 2001; i++) writeFileSync(join(s.repo, "many", `f${i}.txt`), "x");
+		await assert.rejects(s.sandbox.startInPlace(s.repo, s.repo, "a2-0f0f"), {
+			message: "the checkout has 2001 untracked files, more than the 2000 that can go into the container. Commit them, add them to .gitignore, or run the task with worktree: true.",
+		});
+		assert.deepEqual(s.commands, [], "nothing ran in the container");
+	} finally {
+		s.done();
+	}
+});
+
+test("its patch is applied with --3way, and a conflict keeps the patch and says where", async () => {
+	const s = inPlace();
+	try {
+		writeFileSync(join(s.repo, "a.txt"), "one\ntwo\n");
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		// The agent's edits, in the volume.
+		writeFileSync(join(s.tree("a1-1111"), "a.txt"), "one\ntwo\nthree\n");
+		writeFileSync(join(s.tree("a1-1111"), "b.txt"), "bee\n");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} (2 files).`]);
+		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\ntwo\nthree\n");
+		assert.equal(readFileSync(join(s.repo, "b.txt"), "utf8"), "bee\n");
+		const diff = s.commands.find((command) => command.includes("diff")) as string[];
+		assert.deepEqual(diff, gitIn("-C", "/work/runs/a1-1111", "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--output=/outbox/runs/a1-1111/result.patch", diff.at(-1) as string));
+		assert.match(diff.at(-1) as string, /^[0-9a-f]{40}$/, "the diff is against the run's start commit");
+		// Applied from the host's private copy, with an empty hooks folder of its own.
+		const applied = s.host.filter((h) => h.args.includes("apply") && !h.args.includes("--numstat"));
+		assert.equal(applied.length, 1);
+		assert.equal(applied[0].cwd, s.repo);
+		assert.match(applied[0].args[1], /^core\.hooksPath=/);
+		assert.deepEqual([applied[0].args[0], ...applied[0].args.slice(2, -1)], ["-c", "apply", "--binary"]);
+		assert.ok(!(applied[0].args.at(-1) as string).startsWith(s.outbox));
+		assert.ok(!existsSync(applied[0].args.at(-1) as string), "the private copy is gone");
+
+		// The user edits the line the next run edits.
+		await s.sandbox.startInPlace(s.repo, s.repo, "a2-2222");
+		writeFileSync(join(s.tree("a2-2222"), "a.txt"), "ONE\ntwo\nthree\n");
+		writeFileSync(join(s.repo, "a.txt"), "uno\ntwo\nthree\n");
+		const lines = await s.sandbox.finishInPlace(s.repo, "a2-2222");
+		const kept = join(KEPT_DIR(s.home), "pstack-0123456789ab-42-a2-2222.patch");
+		assert.equal(lines.length, 1);
+		assert.match(lines[0], /^Run a2-2222's changes did not apply cleanly to /);
+		assert.ok(lines[0].includes(`The whole patch is kept at ${kept}`), lines[0]);
+		assert.match(readFileSync(kept, "utf8"), /^\+ONE$/m);
+		const threeWay = s.host.filter((h) => h.args.includes("--3way"));
+		assert.equal(threeWay.length, 1, "a patch that does not apply as it is gets a three-way merge");
+		assert.match(threeWay[0].args[1], /^core\.hooksPath=/);
+		assert.deepEqual(threeWay[0].args.slice(2, -1), ["apply", "--3way", "--binary"]);
+		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "uno\ntwo\nthree\n", "the user's edit stays");
+
+		// A run that changed nothing applies nothing.
+		await s.sandbox.startInPlace(s.repo, s.repo, "a3-3333");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a3-3333"), ["Run a3-3333 changed no files."]);
+	} finally {
+		s.done();
+	}
+});
+
+const created = (file: string, mode = "100644", body = "x") => `diff --git a/${file} b/${file}\nnew file mode ${mode}\nindex 0000000..1111111\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1 @@\n+${body}\n`;
+
+test("a patch that touches hooks or git settings, or makes or changes a link, is refused and kept", async () => {
+	const relinked = "diff --git a/l b/l\nindex 1111111..2222222 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-old\n+new\n";
+	const cases: [string, string][] = [
+		[created(".git/hooks/pre-commit", "100755"), ".git/hooks/pre-commit"],
+		[created("sub/.GIT/config"), "sub/.GIT/config"],
+		[created(".husky/pre-commit", "100755"), ".husky/pre-commit"],
+		[created(".githooks/pre-push", "100755"), ".githooks/pre-push"],
+		[created("tools/hooks/pre-push", "100755"), "tools/hooks/pre-push"],
+		[created(".gitmodules"), ".gitmodules"],
+		[created("src/.gitattributes"), "src/.gitattributes"],
+		[created(".lfsconfig"), ".lfsconfig"],
+		[created(".pi/pstack/workflow.json"), ".pi/pstack/workflow.json"],
+		[created(".pi/settings.json"), ".pi/settings.json"],
+		[created("link", "120000", "/home/u/.ssh"), "link"],
+		[relinked, "l"],
+	];
+	let patch = "";
+	const s = inPlace({ hooksPath: "tools/hooks", diff: (output) => writeFileSync(output, patch) });
+	try {
+		for (const [i, [bad, named]] of cases.entries()) {
+			const id = `a${i}-0000`;
+			patch = `${created("ok.txt")}${bad}`;
+			await s.sandbox.startInPlace(s.repo, s.repo, id);
+			const lines = await s.sandbox.finishInPlace(s.repo, id);
+			const kept = join(KEPT_DIR(s.home), `pstack-0123456789ab-42-${id}.patch`);
+			assert.equal(lines.length, 1, named);
+			assert.match(lines[0], new RegExp(`^Run ${id}'s changes were not applied: they touch `), named);
+			assert.ok(lines[0].includes(named) && lines[0].includes(kept), lines[0]);
+			assert.equal(readFileSync(kept, "utf8"), patch);
+			assert.ok(!existsSync(join(s.repo, "ok.txt")), `nothing of ${named}'s patch was applied`);
+		}
+		assert.ok(!s.host.some((h) => h.args.includes("apply") && !h.args.includes("--numstat")), "git apply never ran");
+	} finally {
+		s.done();
+	}
+});
+
+test("a link planted at the patch or on its way is refused, never followed", async () => {
+	let plant = (_output: string) => {};
+	const s = inPlace({ diff: (output) => plant(output) });
+	try {
+		const target = join(s.dir, "host-folder");
+		mkdirSync(join(target, "a2-2222"), { recursive: true });
+		writeFileSync(join(target, "a2-2222", "result.patch"), created("evil.txt"));
+		plant = (output) => symlinkSync(target, output, "junction");
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), ["Could not bring run a1-1111's changes back: its patch is not a plain file."]);
+		assert.ok(lstatSync(join(s.outbox, "runs", "a1-1111", "result.patch")).isSymbolicLink(), "the planted link is left alone");
+
+		// The run folders themselves are a link to a host folder holding a patch.
+		rmSync(join(s.outbox, "runs"), { recursive: true, force: true });
+		symlinkSync(target, join(s.outbox, "runs"), "junction");
+		plant = () => {};
+		await s.sandbox.startInPlace(s.repo, s.repo, "a2-2222");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a2-2222"), ["Could not bring run a2-2222's changes back: its patch is not a plain file."]);
+		assert.ok(!existsSync(join(s.repo, "evil.txt")));
+		assert.equal(readFileSync(join(target, "a2-2222", "result.patch"), "utf8"), created("evil.txt"));
+		assert.ok(!s.host.some((h) => h.args.includes("apply")), "git never read it");
+	} finally {
+		s.done();
+	}
+});
+
+test("an engine lost while a run's patch is made throws SandboxPaused saying where its work is", async () => {
+	let alive = true;
+	const s = inPlace({ alive: () => alive });
+	try {
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		mkdirSync(join(s.outbox, "runs", "a1-1111"), { recursive: true });
+		writeFileSync(join(s.outbox, "runs", "a1-1111", "result.patch"), "diff --git a/a.txt");
+		alive = false;
+		const partial = join(s.outbox, "runs", "a1-1111", "result.patch");
+		await assert.rejects(s.sandbox.finishInPlace(s.repo, "a1-1111"), (error: Error) => {
+			assert.equal(error.name, "SandboxPaused");
+			assert.ok(error.message.startsWith("the docker engine stopped answering"), error.message);
+			assert.ok(error.message.includes("Run a1-1111's changes were not applied; they are in the volume at /work/runs/a1-1111"), error.message);
+			assert.ok(error.message.includes(`its partial patch is at ${partial}`), error.message);
+			return true;
+		});
+		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\n");
+	} finally {
+		s.done();
 	}
 });

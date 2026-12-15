@@ -158,6 +158,9 @@ export class Ducks {
 
 		const sandbox = await this.deps.sandbox();
 		if (typeof sandbox === "string") return sandbox;
+		// A container passes in only an API key: an OAuth-only provider is refused, never run on the host instead.
+		const keyless = sandbox.keyProblem?.(choice.model);
+		if (keyless) return keyless;
 		const { manager, link, report } = this.deps;
 		const id = manager.reserveId();
 		const model = choice.model ?? role.model;

@@ -1,15 +1,15 @@
 // Container isolation: one hardened container per Pi session, and every agent-facing command is an `exec` into it.
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
-import { pathProblem } from "../../sandbox/export-files.mjs";
+import { CAPS, exportFiles, pathProblem } from "../../sandbox/export-files.mjs";
 import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
 import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT, type StreamExecLike, streamExec } from "./engine.ts";
 import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
 import { slugify } from "./runner.ts";
-import { killLocal, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
+import { isSandboxPaused, killLocal, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
 import { epicDir } from "./store.ts";
 
 export interface ContainerConfig {
@@ -36,6 +36,30 @@ const RUN_AGENT = "/opt/pstack/sandbox/run-agent.sh";
 const EXPORT_FILES = "/opt/pstack/sandbox/export-files.mjs";
 const REPO = "/work/repo.git";
 const TREES = "/work/trees";
+/** In-place runs' trees: the checkout's state at the run's start, committed, and the run's edits on top. */
+const RUNS = "/work/runs";
+/** The most a run's result patch may be: the export limit for a whole folder. */
+const PATCH_MAX = CAPS.total;
+const NOT_COPIED = "Commit them, add them to .gitignore, or run the task with worktree: true.";
+/**
+ * Writes start-files.json's files into a run's tree in the container: node -e <this> <json> <tree>. The host made the list
+ * from its checkout; still, no path leaves the tree, goes through a link or replaces a file.
+ */
+const WRITE_FILES = [
+	'const fs = require("node:fs"), path = require("node:path");',
+	"const [list, root] = process.argv.slice(1);",
+	'for (const { path: rel, base64 } of JSON.parse(fs.readFileSync(list, "utf8")).files) {',
+	'\tconst parts = rel.split("/");',
+	'\tif (parts.some((p) => p === "" || p === "." || p === ".." || p.toLowerCase() === ".git")) throw new Error(`${rel} is not a path in the tree`);',
+	"\tlet at = root;",
+	"\tfor (const part of parts.slice(0, -1)) {",
+	"\t\tat = path.join(at, part);",
+	"\t\tif (!fs.existsSync(at)) fs.mkdirSync(at);",
+	"\t\telse if (!fs.lstatSync(at).isDirectory()) throw new Error(`${rel}: ${part} is not a folder`);",
+	"\t}",
+	'\tfs.writeFileSync(path.join(root, rel), Buffer.from(base64, "base64"), { flag: "wx" });',
+	"}",
+].join("\n");
 /**
  * What syncEpic copies out of /work/epics/<slug>: the spec, the plans and the proof (spec section 4). Everything else in
  * the host epic folder is the host's own: state.json, and curator/, which holds the edits the user is asked to review.
@@ -180,9 +204,10 @@ function linkOnTheWay(root: string, dest: string): string | undefined {
 
 /**
  * Copies a regular, single-link file to a new file `dest`, never through a link: checked by lstat, then the open file must
- * be the one checked. In chunks, so a huge file does not fill memory. False when `file` is not such a file.
+ * be the one checked. In chunks, so a huge file does not fill memory. False when `file` is not such a file; throws when it
+ * holds more than `limit` bytes.
  */
-function copyPlainFile(file: string, dest: string): boolean {
+function copyPlainFile(file: string, dest: string, limit = Number.POSITIVE_INFINITY): boolean {
 	const seen = lstatSync(file);
 	if (!seen.isFile() || seen.nlink !== 1) return false;
 	const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -192,7 +217,13 @@ function copyPlainFile(file: string, dest: string): boolean {
 		const out = openSync(dest, "wx", 0o600);
 		try {
 			const chunk = Buffer.allocUnsafe(1024 * 1024);
-			for (let n = readSync(fd, chunk, 0, chunk.length, null); n > 0; n = readSync(fd, chunk, 0, chunk.length, null)) writeSync(out, chunk, 0, n);
+			let copied = 0;
+			for (let n = readSync(fd, chunk, 0, chunk.length, null); n > 0; n = readSync(fd, chunk, 0, chunk.length, null)) {
+				copied += n;
+				// Counted as read, so a file that grows after the stat still stops at the limit.
+				if (copied > limit) throw new Error(`over ${limit} bytes`);
+				writeSync(out, chunk, 0, n);
+			}
 		} finally {
 			closeSync(out);
 		}
@@ -200,6 +231,59 @@ function copyPlainFile(file: string, dest: string): boolean {
 	} finally {
 		closeSync(fd);
 	}
+}
+
+// The id names a folder on the host and a file or tree in the container.
+function checkRunId(id: string): string {
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) throw new Error(`${id} is not a valid run id`);
+	return id;
+}
+
+/** The paths `git apply --numstat -z` lists, a rename's or copy's both, and how many files it names. */
+function numstatPaths(listing: string): { paths: string[]; files: number } {
+	const tokens = listing.split("\0");
+	const paths: string[] = [];
+	let files = 0;
+	for (let i = 0; i < tokens.length; i++) {
+		const entry = /^(?:\d+|-)\t(?:\d+|-)\t([\s\S]*)$/.exec(tokens[i]);
+		if (!entry) continue;
+		files++;
+		if (entry[1]) paths.push(entry[1]);
+		else paths.push(tokens[++i] ?? "", tokens[++i] ?? "");
+	}
+	return { paths, files };
+}
+
+/**
+ * The files a patch makes into a link or changes while it is one: a header mode git reads as a link. git reads the mode
+ * as octal after any spaces and a +, and a link is any mode with the link type bits.
+ */
+function linksIn(patch: string): string[] {
+	const links: string[] = [];
+	let file = "a file";
+	for (const line of patch.split("\n")) {
+		const header = /^diff --git .* b\/(.*?)\r?$/.exec(line);
+		if (header) file = header[1];
+		const mode = /^(?:new file mode|new mode|old mode|index [0-9a-fA-F]+\.\.[0-9a-fA-F]+) (.*)$/.exec(line);
+		const value = mode && /^\s*\+?([0-7]+)/.exec(mode[1]);
+		if (value && (Number.parseInt(value[1], 8) & 0o170000) === 0o120000 && !links.includes(file)) links.push(file);
+	}
+	return links;
+}
+
+/**
+ * Whether a patch path, under the checkout, holds git's own files, hooks or settings, or pstack's and Pi's (.pi decides
+ * the test commands, the roles and the extensions Pi loads): `hooks` is core.hooksPath inside the checkout.
+ */
+function gitControlled(rel: string, hooks: string | undefined): boolean {
+	// Windows ignores case and trailing dots and spaces, and knows .git by its short name too.
+	const parts = rel.toLowerCase().split(/[\\/]/).map((part) => part.replace(/[. ]+$/, ""));
+	if (parts.some((part) => part === ".git" || part === "git~1" || part === ".husky" || part === ".githooks")) return true;
+	// .lfsconfig points git-lfs, which runs on checkout with the user's credentials, at another server.
+	if ([".gitmodules", ".gitattributes", ".lfsconfig"].includes(parts.at(-1) ?? "") || parts[0] === ".pi") return true;
+	const joined = parts.join("/");
+	// A hooks folder that is the checkout itself makes any file a hook.
+	return hooks !== undefined && (hooks === "" || joined === hooks || joined.startsWith(`${hooks}/`));
 }
 
 export class ContainerSandbox implements Sandbox {
@@ -212,6 +296,8 @@ export class ContainerSandbox implements Sandbox {
 	private closed = false;
 	/** Why the engine stopped answering, once it did. */
 	private lostWhy: string | undefined;
+	/** Each in-place run's start commit in its tree, by run id. */
+	private readonly starts = new Map<string, string>();
 
 	constructor(
 		private readonly c: ContainerConfig,
@@ -563,11 +649,182 @@ export class ContainerSandbox implements Sandbox {
 		}
 	}
 
+	/**
+	 * Copies the checkout's HEAD, tracked diff and non-ignored untracked files into /work/runs/<id>, commits them as the
+	 * start. Returns the tree dir: cwd's place in it. The host sends the diff and the files through the read-only briefs
+	 * mount, never the outbox, and removes them once the container has them.
+	 */
+	async startInPlace(mainRoot: string, cwd: string, id: string): Promise<string> {
+		checkRunId(id);
+		const inSrc = this.toSandboxPath(cwd);
+		if (inSrc !== "/src" && !inSrc.startsWith("/src/")) throw new Error(`${cwd} is not in the checkout`);
+		if (pathUnder(this.c.mainRoot, "/src", mainRoot) !== "/src") throw new Error(`${mainRoot} is not the checkout this container mounts at /src`);
+		const head = (await this.hostGit(["rev-parse", "--verify", "HEAD"], mainRoot)).trim();
+		if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new Error(`the checkout's HEAD is ${head || "missing"}, not a commit`);
+		const files = await this.untrackedFiles(mainRoot);
+		const dir = `${RUNS}/${id}`;
+		await this.ready();
+		await this.ensureCloned();
+		mkdirSync(this.c.briefs, { recursive: true });
+		const briefDir = path.join(this.c.briefs, id);
+		// As in launchPi: a leftover folder goes (rmSync does not follow a final link), and nothing is opened that exists.
+		rmSync(briefDir, { recursive: true, force: true });
+		mkdirSync(briefDir);
+		try {
+			const patch = path.join(briefDir, "start.patch");
+			// git writes the patch itself, so its bytes stay as they are whatever the files' encoding.
+			await this.hostGit(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=all", `--output=${patch}`, head], mainRoot);
+			writeFileSync(path.join(briefDir, "start-files.json"), JSON.stringify({ files }), { encoding: "utf8", mode: 0o644, flag: "wx" });
+			// The clone gets /src's HEAD now; the tree starts at the commit the diff was made against.
+			await this.mustGit(["-C", REPO, "fetch", "/src", "+HEAD:refs/src/HEAD"], "/work");
+			await this.mustGit(["-C", REPO, "worktree", "add", "--detach", dir, head], "/work");
+			if (statSync(patch).size > 0) await this.mustGit(["-C", dir, "apply", "--binary", "--whitespace=nowarn", `/briefs/${id}/start.patch`], dir);
+			if (files.length > 0) await this.mustRun(["node", "-e", WRITE_FILES, `/briefs/${id}/start-files.json`, dir]);
+			await this.mustGit(["-C", dir, "add", "-A"], dir);
+			await this.mustGit(["-C", dir, "-c", "user.name=pstack", "-c", "user.email=pstack@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "--allow-empty", "-m", "pstack-start"], dir);
+			this.starts.set(id, (await this.mustGit(["-C", dir, "rev-parse", "HEAD"], dir)).trim());
+		} finally {
+			try {
+				rmSync(briefDir, { recursive: true, force: true });
+			} catch {
+				// A briefs folder left behind is harmless: the container cannot write it.
+			}
+		}
+		return `${dir}${inSrc.slice("/src".length)}`;
+	}
+
+	/**
+	 * Writes the run's changes since its start as <outbox>/runs/<id>/result.patch and applies it to the checkout with git
+	 * apply through deps.exec: as it is, else with --3way. Returns report lines; on a conflict, or paths that could run a
+	 * command with the user's credentials, says so and names the kept patch. Throws SandboxPaused, saying where the run's
+	 * work is, when the engine stops answering.
+	 */
+	async finishInPlace(mainRoot: string, id: string): Promise<string[]> {
+		checkRunId(id);
+		const dir = `${RUNS}/${id}`;
+		const start = this.starts.get(id);
+		if (!start) return [`Could not bring run ${id}'s changes back: its start is not recorded in this session. Its work is in the volume at ${dir}.`];
+		const runs = path.join(this.c.outbox, "runs");
+		const runDir = path.join(runs, id);
+		const file = path.join(runDir, "result.patch");
+		// The host reads the outbox only through folders the container made, never through a link it planted.
+		const plainFolders = () => [runs, runDir].every((folder) => lstatSync(folder).isDirectory());
+		try {
+			await this.ready();
+			await this.mustGit(["-C", dir, "add", "-A"], dir);
+			await this.mustRun(["mkdir", "-p", `/outbox/runs/${id}`]);
+			await this.mustGit(["-C", dir, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", `--output=/outbox/runs/${id}/result.patch`, start], dir);
+		} catch (error) {
+			if (!isSandboxPaused(error)) throw error;
+			let partial = false;
+			try {
+				partial = plainFolders() && lstatSync(file).isFile();
+			} catch {
+				// No patch was written.
+			}
+			throw new SandboxPaused(`${error.message}. Run ${id}'s changes were not applied; they are in the volume at ${dir}${partial ? `, and its partial patch is at ${file}` : ""}.`);
+		}
+		const tmp = mkdtempSync(path.join(tmpdir(), "pstack-patch-"));
+		try {
+			// The host's private copy: the container can change the outbox's at any time.
+			const copy = path.join(tmp, "result.patch");
+			let why: string | undefined;
+			try {
+				if (!plainFolders() || !copyPlainFile(file, copy, PATCH_MAX)) why = "its patch is not a plain file";
+			} catch (error) {
+				why = (error as NodeJS.ErrnoException).code === "ENOENT" ? "the container wrote no patch" : `its patch is ${(error as Error).message}`;
+			}
+			if (why) return [`Could not bring run ${id}'s changes back: ${why}.`];
+			if (statSync(copy).size === 0) return [`Run ${id} changed no files.`];
+			const checked = await this.patchProblem(mainRoot, copy);
+			if ("problem" in checked) return [`Run ${id}'s changes were not applied: ${checked.problem} The patch is kept at ${this.keep(copy, id)}; check it before you apply it yourself.`];
+			// An empty hooks folder of the host's own: no hook in the checkout runs, whatever the patch holds.
+			const hooks = path.join(tmp, "hooks").replace(/\\/g, "/");
+			mkdirSync(hooks);
+			const apply = (how: string[]) => this.hostExec("git", ["-c", `core.hooksPath=${hooks}`, "apply", ...how, "--binary", copy], mainRoot);
+			const count = `${checked.files} file${checked.files === 1 ? "" : "s"}`;
+			if (!(await apply([])).error) return [`Applied run ${id}'s changes to ${mainRoot} (${count}).`];
+			// The user changed the same files meanwhile: git merges what it can with the blobs it has.
+			const merged = await apply(["--3way"]);
+			if (!merged.error) return [`Applied run ${id}'s changes to ${mainRoot} with a three-way merge (${count}).`];
+			return [
+				`Run ${id}'s changes did not apply cleanly to ${mainRoot}; git apply --3way said: ${outputOf(merged).slice(-2000)}. Files it merged with conflicts have conflict markers. The whole patch is kept at ${this.keep(copy, id)}.`,
+			];
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	}
+
+	/** A git command on the host through deps.exec (hooks off, the repo's config checked): its stdout, else throws with its output. */
+	private async hostGit(args: string[], cwd: string): Promise<string> {
+		const out = await this.hostExec("git", args, cwd);
+		if (out.error) throw new Error(`git ${args[0]} failed in ${cwd}: ${outputOf(out)}`);
+		return out.stdout;
+	}
+
+	/**
+	 * The checkout's untracked files git does not ignore, read as export-files.mjs reads a folder: regular files within its
+	 * limits, by names any host can hold. Throws, listing the ones that cannot go in.
+	 */
+	private async untrackedFiles(mainRoot: string): Promise<{ path: string; base64: string }[]> {
+		const listed = (await this.hostGit(["ls-files", "--others", "--exclude-standard", "-z"], mainRoot)).split("\0").filter(Boolean);
+		if (listed.length > EPIC_MAX_FILES) throw new Error(`the checkout has ${listed.length} untracked files, more than the ${EPIC_MAX_FILES} that can go into the container. ${NOT_COPIED}`);
+		// A nested repository is listed as its folder: its files belong to its own repository.
+		const nested = listed.filter((rel) => rel.endsWith("/"));
+		const { files, skipped } = exportFiles(mainRoot, listed.filter((rel) => !rel.endsWith("/")));
+		const refused = [
+			...nested.map((rel) => `${rel} (a nested git repository)`),
+			// One removed since the listing has nothing to copy.
+			...skipped.filter((entry: { why: string }) => entry.why !== "missing").map((entry: { path: string; why: string }) => `${entry.path} (${entry.why})`),
+		];
+		if (refused.length > 0) {
+			const more = refused.length > LISTED_SKIPS ? ` and ${refused.length - LISTED_SKIPS} more` : "";
+			throw new Error(`the checkout's untracked files cannot all go into the container: ${refused.slice(0, LISTED_SKIPS).join(", ")}${more}. ${NOT_COPIED}`);
+		}
+		return files;
+	}
+
+	/**
+	 * Why a run's patch must not be applied on the host, or how many files it changes. Applied in the checkout, a hook, git
+	 * setting or link would run, or reach, something with the user's credentials at pstack's next git call.
+	 */
+	private async patchProblem(mainRoot: string, copy: string): Promise<{ problem: string } | { files: number }> {
+		const listing = await this.hostExec("git", ["apply", "--numstat", "-z", copy], mainRoot);
+		if (listing.error) return { problem: `git apply cannot read the patch: ${outputOf(listing).slice(-2000)}.` };
+		const { paths, files } = numstatPaths(listing.stdout);
+		// The hooks folder git config names for this checkout (pstack's own -c value has scope command).
+		const config = await this.hostExec("git", ["config", "--show-scope", "--get-all", "core.hooksPath"], mainRoot);
+		const unset = (config.error as { code?: unknown } | undefined)?.code === 1 && !`${config.stderr}${config.stdout}`.trim();
+		if (config.error && !unset) return { problem: `pstack could not read core.hooksPath: ${outputOf(config)}.` };
+		// git uses the last value; each line is "<scope>\t<value>".
+		const value = config.stdout
+			.split("\n")
+			.filter((line) => line.includes("\t") && !line.startsWith("command\t"))
+			.map((line) => line.slice(line.indexOf("\t") + 1).trim())
+			.at(-1);
+		let hooks: string | undefined;
+		if (value) {
+			const inside = path.relative(mainRoot, path.resolve(mainRoot, value.replace(/^~(?=[\\/])/, this.home)));
+			if (inside !== ".." && !inside.startsWith(`..${path.sep}`) && !path.isAbsolute(inside)) hooks = inside.split(path.sep).join("/").toLowerCase();
+		}
+		const touched = [...new Set([...paths.filter((rel) => gitControlled(rel, hooks)), ...linksIn(readFileSync(copy, "latin1"))])];
+		if (touched.length > 0) return { problem: `they touch ${touched.slice(0, LISTED_SKIPS).join(", ")}: git hooks, git, Pi or pstack settings, or links, which could run a command with your credentials on the host.` };
+		return { files };
+	}
+
+	/** Keeps a patch the host did not apply where no container reaches it: ~/.pi/agent/pstack/outbox/<repo-hash>/. Returns its path. */
+	private keep(copy: string, id: string): string {
+		const dir = path.join(this.home, ".pi", "agent", "pstack", "outbox", this.c.repoHash);
+		mkdirSync(dir, { recursive: true });
+		const kept = path.join(dir, `${this.c.name}-${id}.patch`);
+		copyFileSync(copy, kept, constants.COPYFILE_EXCL);
+		return kept;
+	}
+
 	/** Writes `files` to the run's briefs folder and runs Pi by exec, through run-agent.sh so stopRun can stop it. */
 	async launchPi(runId: string, files: Record<string, string>, cwd: string, env: NodeJS.ProcessEnv, args: (paths: Record<string, string>) => string[]): Promise<PiLaunch> {
 		await this.ready();
-		// The id names a folder on the host and a file in the container.
-		if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runId)) throw new Error(`${runId} is not a valid run id`);
+		checkRunId(runId);
 		const paths = Object.fromEntries(Object.keys(files).map((name) => [name, `/briefs/${runId}/${name}`]));
 		const { piArgs, key } = this.modelAndKey(args(paths));
 		const dir = this.sandboxDir(cwd);
@@ -623,8 +880,18 @@ export class ContainerSandbox implements Sandbox {
 		const provider = model?.includes("/") ? model.slice(0, model.indexOf("/")) : settings.defaultProvider;
 		if (!provider) throw new Error("the run names no model and ~/.pi/agent/settings.json has no defaultProvider, so pstack can't tell which API key to pass into the container");
 		const name = Object.hasOwn(PROVIDER_KEYS, provider) ? PROVIDER_KEYS[provider] : undefined;
-		if (!name || !this.c.keys[name]) throw new Error(`${provider} has no API key in ~/.pi/agent/auth.json (an OAuth login cannot be passed into the container)`);
+		if (!name || !this.c.keys[name]) throw new Error(`${provider} has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off`);
 		return { piArgs, key: { [name]: this.c.keys[name] } };
+	}
+
+	/** Why a run on `model` (provider/id, or none for Pi's default) cannot start here: no API key for its provider. Never the host instead. */
+	keyProblem(model?: string): string | undefined {
+		try {
+			this.modelAndKey(model ? ["--model", model] : []);
+			return undefined;
+		} catch (error) {
+			return (error as Error).message;
+		}
 	}
 
 	private piSettings(): { defaultProvider?: string; defaultModel?: string } {

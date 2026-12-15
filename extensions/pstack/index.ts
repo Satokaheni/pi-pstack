@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -43,7 +44,7 @@ import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
-import { PlainSandbox, type Sandbox } from "./sandbox.ts";
+import { isSandboxPaused, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
 import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
@@ -62,6 +63,8 @@ const ROLE_HELPER_REASON =
 	"A role subagent's task starts only a read-only helper, in this worktree, on the role's own model: it takes no model, role or worktree. Do the writing yourself.";
 const POWERSHELL_REASON = "use bash: in an isolated session the shell runs in a Linux container";
 const OLD_CORE_REASON = "this session's orchestrator was made by an older pstack that cannot say where its tools run; restart Pi to use them";
+const OLD_SANDBOX_REASON = "this session's container was made by an older pstack that cannot run a task in place; restart Pi, or give the task worktree: true";
+const SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const HELPER_REASON =
 	"You are a read-only helper: you keep only read-only tools, and bash cannot change files. Report what you found; the orchestrator delegates changes.";
 
@@ -101,6 +104,28 @@ function report(run: SubagentRun): string {
 }
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * For a worktree run in a container: when it ends, its branch is fetched into the host repo as pstack/<name>, through the
+ * bundle flow. Returns what that adds to the run's report.
+ */
+async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree): Promise<() => Promise<string[]>> {
+	// From the commit the tree started at, which the host has: the bundle holds only the run's own commits.
+	const head = await sandbox.git(["rev-parse", "HEAD"], tree.dir).catch(() => undefined);
+	const since = head && !head.error && SHA.test(head.stdout.trim()) ? head.stdout.trim() : undefined;
+	return async () => {
+		try {
+			await sandbox.exportBranch(mainRoot, tree, since);
+			return [`Branch ${tree.branch} is in the host repo.`];
+		} catch (error) {
+			const where = `it is in the container's volume at ${tree.dir}`;
+			if (isSandboxPaused(error)) return [`${error.message}. Branch ${tree.branch} was not brought to the host repo; ${where}.`];
+			return [`Could not bring branch ${tree.branch} to the host repo: ${errorText(error)}. ${where[0].toUpperCase()}${where.slice(1)}.`];
+		}
+	};
+}
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
 
@@ -563,27 +588,59 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const sandbox = core ? await ownSandbox(core.orchestrator) : plain;
 				if (typeof sandbox === "string") return text(sandbox);
 
+				const forcedThinking = process.env.PSTACK_FORCE_THINKING;
+				const choice: ReturnType<typeof resolveModel> = forcedModel
+					? { model: forcedModel, thinking: isEffort(forcedThinking) ? forcedThinking : undefined }
+					: resolveModel(forcedModel === undefined ? params.model : undefined, ctx);
+				// A container passes in only an API key: an OAuth-only provider is refused, never run on the host instead.
+				const keyless = sandbox.keyProblem?.(choice.model);
+				if (keyless) return text(keyless);
+
 				const id = manager.reserveId();
 				const cwd = path.resolve(ctx.cwd, params.cwd ?? ".");
 				let worktree: { branch: string; dir: string } | undefined;
+				// Where the run works, and in a container what brings its work to the host when it ends: report lines.
+				let runCwd = cwd;
+				let bringBack: (() => Promise<string[]>) | undefined;
 				if (params.worktree) {
 					try {
 						worktree = await sandbox.createWorktree(cwd, params.description, id, params.base_branch);
 					} catch (error) {
 						return text(`Could not create a worktree in ${cwd}: ${(error as Error).message}`);
 					}
+					if (sandbox.mode === "container") bringBack = await exportOnEnd(sandbox, mainCheckoutRoot(cwd) ?? cwd, worktree);
+				} else if (sandbox.mode === "container") {
+					try {
+						// A read-only helper reads the checkout through /src and writes nothing back.
+						if (restricted || params.readonly) runCwd = sandbox.toSandboxPath(cwd);
+						else {
+							const start = sandbox.startInPlace?.bind(sandbox);
+							const finish = sandbox.finishInPlace?.bind(sandbox);
+							if (!start || !finish) return text(OLD_SANDBOX_REASON);
+							const root = mainCheckoutRoot(cwd) ?? cwd;
+							// An id of its own in the volume, which outlives this session and its run ids.
+							const runId = `${id}-${randomBytes(4).toString("hex")}`;
+							runCwd = await start(root, cwd, runId);
+							bringBack = async () => {
+								try {
+									return await finish(root, runId);
+								} catch (error) {
+									if (isSandboxPaused(error)) return [error.message];
+									return [`Could not bring run ${runId}'s changes back: ${errorText(error)}. Its work is in the volume at /work/runs/${runId}.`];
+								}
+							};
+						}
+					} catch (error) {
+						return text(`Could not start the task in the container: ${errorText(error)}`);
+					}
 				}
 
-				const forcedThinking = process.env.PSTACK_FORCE_THINKING;
-				const choice: ReturnType<typeof resolveModel> = forcedModel
-					? { model: forcedModel, thinking: isEffort(forcedThinking) ? forcedThinking : undefined }
-					: resolveModel(forcedModel === undefined ? params.model : undefined, ctx);
 				const background = (params.run_in_background ?? true) && ctx.hasUI && depth === 0;
 				const run = manager.start(id, {
 					label: params.description,
 					agent: general ? "general" : type,
 					prompt: params.prompt,
-					cwd,
+					cwd: runCwd,
 					model: choice.model,
 					thinking: choice.thinking,
 					modelNote: choice.note,
@@ -596,18 +653,21 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					sandbox,
 				});
 
+				// The report, with what came back to the host once the run ended (done, failed or stopped).
+				const reportOf = async (finished: SubagentRun): Promise<string> => [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");
 				if (background) {
 					// Background runs exist only in the main session: the report goes to whichever session is live then.
 					const link = core?.link;
-					run.done.then((finished) => {
+					run.done.then(reportOf).then((content) => {
 						link?.call("a subagent report", (live) =>
-							live.sendMessage(
-								{ customType: "pstack-subagent", content: report(finished), display: true, details: { id: finished.id } },
-								{ triggerTurn: true, deliverAs: "followUp" },
-							),
+							live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id } }, { triggerTurn: true, deliverAs: "followUp" }),
 						);
 					});
-					const where = worktree ? ` in worktree ${worktree.dir} on branch ${worktree.branch}` : "";
+					const where = worktree
+						? ` in worktree ${worktree.dir} on branch ${worktree.branch}`
+						: bringBack
+							? " in a copy of the checkout in the container; its edits come back to the checkout as a patch when it ends"
+							: "";
 					const note = choice.note ? ` ${choice.note}` : "";
 					return text(
 						`Started subagent ${id} "${params.description}" on ${shortModel(choice.model, choice.thinking) || "the default model"}${where}.${note} Its report arrives as a message when it finishes.`,
@@ -618,7 +678,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				signal?.addEventListener("abort", onAbort, { once: true });
 				const finished = await run.done;
 				signal?.removeEventListener("abort", onAbort);
-				return text(report(finished));
+				return text(await reportOf(finished));
 			},
 		});
 

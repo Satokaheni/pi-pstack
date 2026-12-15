@@ -96,6 +96,18 @@ test("making a story worktree runs no post-checkout hook from the repo", () => {
 	assert.ok(!existsSync(marker), "pstack's worktree add ran the repo's hook");
 });
 
+test("a credentialed git call runs no hook the checkout holds, such as one an applied patch could have put there", async () => {
+	const root = repo();
+	const marker = join(dir, "commit-hook-ran");
+	for (const name of ["pre-commit", "commit-msg", "post-commit"]) hook(root, name, marker);
+	writeFileSync(join(root, "f.txt"), "x\n");
+	assert.equal((await runTool("git", ["add", "f.txt"], root)).error, undefined);
+	assert.equal((await runTool("git", ["commit", "-q", "-m", "x"], root)).error, undefined);
+	assert.ok(!existsSync(marker), "a hook ran with the user's credentials");
+	execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "y"], { cwd: root, stdio: "ignore" });
+	assert.ok(existsSync(marker), "the hooks run for plain git on this machine");
+});
+
 test("a repo whose local config names a command is refused for every call; a helper or target only for network calls", async () => {
 	for (const [key, value, local] of [
 		["core.fsmonitor", "./fsm.sh", true],
