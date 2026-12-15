@@ -50,7 +50,7 @@ import type { ExtraPrs } from "./pr-state.ts";
 import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts";
 import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
-import { choicesFor, placeProblem, restartNote } from "./resume.ts";
+import { choicesFor, cutOffIds, placeProblem, restartNote } from "./resume.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
 import { isSandboxPaused, PlainSandbox, type Sandbox, SandboxPaused } from "./sandbox.ts";
 import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
@@ -100,8 +100,8 @@ const WAKE_GRACE_MS = 45_000;
 
 /** What the run record tells the orchestrator about cut-off roles, and how it offers them (set by the core). */
 export interface ResumeHooks {
-	/** The epic's role runs the record says were cut off: they keep waiting for the user's choice. */
-	cutOffRoles(slug: string): ReadonlySet<string>;
+	/** The epic's role runs the record says were cut off: they keep waiting for the user's choice. "unknown": the record cannot be read now. */
+	cutOffRoles(slug: string): ReadonlySet<string> | "unknown";
 	/** These cut-off roles were dismissed without asking (no UI, or auto mode): their records say so. */
 	dismissed(ids: string[]): void;
 	/** Offers the epic's cut-off roles, as at startup. */
@@ -110,9 +110,6 @@ export interface ResumeHooks {
 
 /** Every run id an epic lists as running, its stories' included. */
 const runningIds = (state: EpicState): string[] => [...state.running, ...Object.values(state.stories).flatMap((s) => s.running)];
-
-/** The ids a recovered epic still waits on. */
-const cutOffIds = (state: EpicState): string[] => [...(state.cutOff ?? []), ...Object.values(state.stories).flatMap((s) => s.cutOff ?? [])];
 
 /** The refusal a window gives for every epic write while another window drives the epic. */
 export const drivenElsewhere = (epic: { name: string }): string => `epic ${epic.name} is driven by another Pi window`;
@@ -500,10 +497,13 @@ export class Orchestrator {
 	/**
 	 * After a restart or a takeover: the roles the record says were cut off keep waiting for the user's choice, and every
 	 * other run the epic lists is dropped. Without a UI to ask, or in auto mode, those roles are dismissed too, so the epic
-	 * keeps moving; `dismissed` names them.
+	 * keeps moving; `dismissed` names them. While the record cannot be read, every run the epic lists waits, and none is
+	 * dismissed: /resume-agents offers them once it can be.
 	 */
 	private recoverRoles(epic: EpicState): { state: EpicState; dismissed: string[] } {
-		const recovered = recoverAfterRestart(epic, this.resumeHooks?.cutOffRoles(epic.slug) ?? new Set());
+		const cut = this.resumeHooks?.cutOffRoles(epic.slug) ?? new Set<string>();
+		if (cut === "unknown") return { state: recoverAfterRestart(epic, new Set(runningIds(epic))), dismissed: [] };
+		const recovered = recoverAfterRestart(epic, cut);
 		if (this.ui && !this.auto()) return { state: recovered, dismissed: [] };
 		return { state: dismissAllCutOff(recovered), dismissed: cutOffIds(recovered) };
 	}
@@ -549,8 +549,9 @@ export class Orchestrator {
 			state = approve(state, this.config);
 			notes.push(`Auto mode approved the plan; the epic is now at ${state.phase}.`);
 		}
-		this.epic = state;
+		// Written first: a save that throws leaves the epic in memory as state.json still has it.
 		saveEpic(this.mainRoot as string, state);
+		this.epic = state;
 		this.changed();
 		return { notes, saved: true };
 	}
@@ -964,7 +965,7 @@ export class Orchestrator {
 	 * for the choice under way), a run recorded in the place the epic's agents run now, an API key in a container. `claim`
 	 * takes the record for this window, after every check. Undefined on success, else why not.
 	 */
-	async continueRole(record: RunRecord, claim: () => boolean = () => true): Promise<string | undefined> {
+	async continueRole(record: RunRecord, claim: () => boolean): Promise<string | undefined> {
 		const why = (reason: string) => `Cannot continue ${record.id}: ${reason.replace(/\.$/, "")}.`;
 		const root = this.mainRoot;
 		const stage = record.stage;
@@ -1032,10 +1033,16 @@ export class Orchestrator {
 			return why(errorText(error));
 		}
 		this.roleRuns.set(record.id, { role: role.name, stage, story });
-		const recorded = this.save(resolveCutOff(state, record.id, "continue"));
+		let recorded: { notes: string[]; saved: boolean };
+		try {
+			recorded = this.save(resolveCutOff(state, record.id, "continue"));
+		} catch (error) {
+			recorded = { notes: [`could not save the epic: ${errorText(error)}`], saved: false };
+		}
 		if (!recorded.saved) {
+			// The epic still waits on it: stopped as a quit, its record stays cut off, to be offered again.
 			this.roleRuns.delete(record.id);
-			this.manager.stop(record.id);
+			this.manager.stop(record.id, "quit");
 			return why(recorded.notes.join(" "));
 		}
 		void run.done.then((finished) => this.followUp(this.onExit(finished), this.report(finished)));

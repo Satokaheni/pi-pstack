@@ -577,12 +577,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				if (event.reason === "resume" && found.resume) found.resuming = found.resume.offer(ui, sessionId, { roles: false, own: true });
 			} else {
 				const resume = live.resume;
-				try {
-					// A new run never takes a recorded id; the epic's running lists seed it too (sessionStart).
-					if (resume) manager.seedIds(resume.load().map((r) => r.id));
-				} catch (error) {
-					live.link.log(`pstack could not read runs.json: ${errorText(error)}`);
-				}
+				// A new run never takes a recorded id; the epic's running lists seed it too (sessionStart). An unreadable record
+				// seeds nothing here; the offer below warns about it.
+				if (resume) manager.seedIds(resume.ids());
 				const dismissed = await live.orchestrator.sessionStart(ctx);
 				live.orchestrator.resumeHooks?.dismissed(dismissed);
 				// In the background, once the session's sandbox is chosen: Pi's startup does not wait on the user's answers.

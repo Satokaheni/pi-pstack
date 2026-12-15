@@ -8,7 +8,7 @@ import type { EpicState } from "./epic.ts";
 import type { ToolOutput } from "./mechanics.ts";
 import { type Owner, ownerAlive, pidAlive } from "./owners.ts";
 import type { RunJournal, SpawnOptions, SubagentRun } from "./runner.ts";
-import { claimRun, cutOff, loadRuns, prune, type RecordState, type RunRecord, SANDBOX_SESSIONS_DIR, updateRuns } from "./runs.ts";
+import { claimRun, cutOff, loadRuns, prune, type RecordState, type RunRecord, SANDBOX_SESSIONS_DIR, unreadableRuns, updateReadableRuns } from "./runs.ts";
 import type { Sandbox } from "./sandbox.ts";
 
 export type Choice = "continue" | "dismiss" | "later";
@@ -82,10 +82,12 @@ const endState = (run: SubagentRun): RecordState => (run.endReason === "quit" ? 
 
 /**
  * Keeps each saved run's record in `<mainRoot>/.pi/pstack/runs.json`: added when it starts, its last tool as it works,
- * and its state when it ends. `knownAgents` is read at each write: a record of an agent it does not name is dropped.
+ * and its state when it ends. `knownAgents` is read at each write: a record of an agent it does not name is dropped. A
+ * runs.json that is there and cannot be read is never written over (the write throws, and the runner logs it), so the
+ * cut-off records it holds are not lost.
  */
 export function recordJournal(mainRoot: string, owner: Owner, knownAgents: () => Set<string>, now: () => number = Date.now): RunJournal {
-	const change = (id: string, edit: (r: RunRecord) => RunRecord) => updateRuns(mainRoot, knownAgents(), (runs) => runs.map((r) => (r.id === id ? edit(r) : r)));
+	const change = (id: string, edit: (r: RunRecord) => RunRecord) => updateReadableRuns(mainRoot, knownAgents(), (runs) => runs.map((r) => (r.id === id ? edit(r) : r)));
 	return {
 		started(run: SubagentRun, options: SpawnOptions): void {
 			const given = options.record;
@@ -117,7 +119,7 @@ export function recordJournal(mainRoot: string, owner: Owner, knownAgents: () =>
 				checkout: given.checkout,
 			};
 			for (const key of Object.keys(fresh) as (keyof RunRecord)[]) if (fresh[key] === undefined) delete fresh[key];
-			updateRuns(mainRoot, knownAgents(), (runs) => {
+			updateReadableRuns(mainRoot, knownAgents(), (runs) => {
 				// A continued run keeps its first start and what its new start does not say.
 				const earlier = runs.find((r) => r.id === run.id);
 				const { endedAt: _ended, ...kept } = earlier ?? ({} as Partial<RunRecord>);
@@ -237,34 +239,54 @@ export class Resume {
 		this.alive = deps.alive ?? ((o) => ownerAlive(deps.mainRoot, o, this.now(), pidAlive));
 	}
 
-	/** The records as runs.json has them now; one that does not load is logged and left out. */
-	load(): RunRecord[] {
-		const { runs, dropped } = loadRuns(this.deps.mainRoot, this.deps.knownAgents());
-		if (dropped.length > 0) this.deps.log(`pstack left these runs.json entries out: ${dropped.join(", ")}`);
-		return runs;
-	}
-
-	/** The epic's role runs that a restart (or a window that stopped) cut off: they wait for the user's choice. */
-	cutOffRoles(slug: string): Set<string> {
+	/**
+	 * The records as runs.json has them now (an entry that does not load is logged and left out), or why they cannot be
+	 * read: runs.json is there and unreadable, or a role file is malformed. Then nothing may be dismissed, since a run the
+	 * record cannot show is not a finished run.
+	 */
+	private read(): { runs: RunRecord[] } | { problem: string } {
+		let known: Set<string>;
 		try {
-			return new Set(cutOff(this.load(), this.alive).filter((r) => r.kind === "role" && r.epic === slug).map((r) => r.id));
+			known = this.deps.knownAgents();
 		} catch (error) {
-			this.deps.log(`pstack could not read runs.json: ${errorText(error)}`);
-			return new Set();
+			return { problem: errorText(error) };
 		}
+		const { runs, dropped } = loadRuns(this.deps.mainRoot, known);
+		if (dropped.includes("runs.json")) return { problem: unreadableRuns(this.deps.mainRoot) };
+		if (dropped.length > 0) this.deps.log(`pstack left these runs.json entries out: ${dropped.join(", ")}`);
+		return { runs };
 	}
 
-	/** Marks these runs dismissed. */
+	/** Every recorded run id, so a new run never takes one; none while the record cannot be read. */
+	ids(): string[] {
+		const read = this.read();
+		return "runs" in read ? read.runs.map((r) => r.id) : [];
+	}
+
+	/**
+	 * The epic's role runs that a restart (or a window that stopped) cut off: they wait for the user's choice. "unknown"
+	 * when the record cannot be read: the epic then keeps every run it lists waiting, until the record can say.
+	 */
+	cutOffRoles(slug: string): Set<string> | "unknown" {
+		const read = this.read();
+		if ("problem" in read) return "unknown";
+		return new Set(cutOff(read.runs, this.alive).filter((r) => r.kind === "role" && r.epic === slug).map((r) => r.id));
+	}
+
+	/**
+	 * Marks these runs dismissed: only those still cut off, checked under the runs lock, so a run another window has taken
+	 * meanwhile keeps its record. Throws, writing nothing, when the record cannot be read.
+	 */
 	markDismissed(ids: string[]): void {
 		if (ids.length === 0) return;
 		const at = this.now();
-		updateRuns(this.deps.mainRoot, this.deps.knownAgents(), (runs) =>
-			runs.map((r) => (ids.includes(r.id) ? { ...r, state: "dismissed", endedAt: r.endedAt ?? at } : r)),
+		updateReadableRuns(this.deps.mainRoot, this.deps.knownAgents(), (runs) =>
+			runs.map((r) => (ids.includes(r.id) && cutOff([r], this.alive).length > 0 ? { ...r, state: "dismissed", endedAt: r.endedAt ?? at } : r)),
 		);
 	}
 
 	/** The first session start of the process: once the session's sandbox is chosen, prunes the record, then offers. */
-	startup(ui: Ui | undefined, sessionId: string): Promise<number> {
+	startup(ui: Ui | undefined, sessionId: string): Promise<number | undefined> {
 		return this.serial(async () => {
 			const sandbox = await this.deps.ownSandbox();
 			await this.prune(typeof sandbox === "string" ? undefined : sandbox);
@@ -272,13 +294,16 @@ export class Resume {
 		});
 	}
 
-	/** Offers the cut-off runs in `scope`: /resume-agents, a /resume to an earlier conversation, a takeover. Resolves to how many were asked about. */
-	offer(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number> {
+	/**
+	 * Offers the cut-off runs in `scope`: /resume-agents, a /resume to an earlier conversation, a takeover. Resolves to how
+	 * many were asked about, or undefined when the record could not be read (the offer said so).
+	 */
+	offer(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number | undefined> {
 		return this.serial(() => this.offerNow(ui, sessionId, scope));
 	}
 
 	/** Runs one offer after the one under way. Never rejects: a failure is logged, and counts as none asked. */
-	private serial(work: () => Promise<number>): Promise<number> {
+	private serial(work: () => Promise<number | undefined>): Promise<number | undefined> {
 		const next = this.queue.then(work).catch((error) => {
 			this.deps.log(`pstack could not offer the cut-off subagents: ${errorText(error)}`);
 			return 0;
@@ -293,7 +318,10 @@ export class Resume {
 	 */
 	private async prune(sandbox: Sandbox | undefined): Promise<void> {
 		const { mainRoot } = this.deps;
-		const { remove } = prune(this.load(), this.now(), (slug) => epicDone(mainRoot, slug));
+		const read = this.read();
+		// An unreadable record prunes nothing; the offer says why.
+		if ("problem" in read) return;
+		const { remove } = prune(read.runs, this.now(), (slug) => epicDone(mainRoot, slug));
 		const gone: string[] = [];
 		for (const run of remove) {
 			try {
@@ -312,17 +340,34 @@ export class Resume {
 				this.deps.log(`pstack could not prune run ${run.id}: ${errorText(error)}`);
 			}
 		}
-		if (gone.length > 0) updateRuns(mainRoot, this.deps.knownAgents(), (runs) => runs.filter((r) => !gone.includes(r.id)));
+		if (gone.length > 0) updateReadableRuns(mainRoot, this.deps.knownAgents(), (runs) => runs.filter((r) => !gone.includes(r.id)));
 	}
 
-	private async offerNow(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number> {
+	private async offerNow(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number | undefined> {
 		const { roles } = this.deps;
-		let cut = cutOff(this.load(), this.alive);
+		const read = this.read();
+		if ("problem" in read) {
+			// Fail closed: nothing is dismissed or pruned, and the epic keeps waiting on the runs it lists.
+			const warning = `pstack could not read the run record: ${read.problem.replace(/\.$/, "")}. Cut-off subagents keep waiting and nothing is dismissed; run /resume-agents once it is fixed.`;
+			this.deps.log(warning);
+			ui?.notify(warning, "warning");
+			return undefined;
+		}
+		let cut = cutOff(read.runs, this.alive);
 		// A duck's question is gone with the process that asked it: it is dismissed, never offered.
 		const notes: string[] = [];
 		const stale = cut.filter((r) => r.kind === "duck").map((r) => r.id);
 		const owns = roles.ownsEpic();
 		const epic = roles.epic && roles.epic.phase !== "done" ? roles.epic : undefined;
+		if (scope.roles && owns && epic) {
+			// Runs the epic kept waiting while the record could not be read, and that the record does not have: none can be
+			// continued, so their steps are freed.
+			const live = new Set(read.runs.filter((r) => r.state === "cut-off" || r.state === "running").map((r) => r.id));
+			const orphans = cutOffIds(epic).filter((id) => !live.has(id));
+			if (orphans.length > 0 && roles.dismissRoles(orphans).saved) {
+				for (const id of orphans) ui?.notify(`pstack dismissed the cut-off run ${id}: runs.json has no record of it, so it cannot be continued.`, "warning");
+			}
+		}
 		if (scope.roles) {
 			for (const r of cut) {
 				const why = r.kind === "role" ? unknownRole(r, epic, owns) : undefined;
@@ -383,6 +428,9 @@ export class Resume {
 		this.markDismissed([run.id]);
 	}
 }
+
+/** The ids an epic waits on for the user's choice, its stories' included. */
+export const cutOffIds = (state: EpicState): string[] => [...(state.cutOff ?? []), ...Object.values(state.stories).flatMap((s) => s.cutOff ?? [])];
 
 /** True when the epic is done, or gone: its roles' records go. */
 function epicDone(mainRoot: string, slug: string): boolean {

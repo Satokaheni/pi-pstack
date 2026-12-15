@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { type Owner, withLock, writeJsonAtomic } from "./owners.ts";
+import { type Owner, withLock, withRetry, writeJsonAtomic } from "./owners.ts";
 
 export type RecordState = "running" | "finished" | "cut-off" | "dismissed";
 export type RunKind = "role" | "duck" | "own";
@@ -53,7 +53,10 @@ const NUMBERS = ["startedAt", "lastActivity"] as const;
 const SAFE_ID = /^[A-Za-z0-9._-]+$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 
-const runsFile = (mainRoot: string): string => path.join(mainRoot, ".pi", "pstack", "runs.json");
+export const runsFile = (mainRoot: string): string => path.join(mainRoot, ".pi", "pstack", "runs.json");
+
+/** Why the record cannot be used now: runs.json is there, and is not a list of runs or cannot be read. */
+export const unreadableRuns = (mainRoot: string): string => `${runsFile(mainRoot)} could not be read as a list of runs`;
 
 /**
  * True in the main session's own Pi, whose runs save their sessions and get records. A helper a subagent starts (depth
@@ -130,15 +133,16 @@ function withValidSandboxFields(e: Record<string, unknown>): RunRecord {
  * Reads runs.json as untrusted data: an agent in the user's checkout could have edited it.
  * An entry with a wrong field, an unknown agent, state or kind, an id that is not a plain token,
  * or a session file other than `<id>.jsonl` directly inside a sessions folder is left out and named in `dropped` (its id, or `#<index>` when it has none).
- * A file that is not a JSON array gives no runs and `dropped: ["runs.json"]`. A bad `sandboxRunId`, `sandboxStart` or
+ * A file that is not a JSON array, or that is there and cannot be read (after the short retry other reads get), gives no
+ * runs and `dropped: ["runs.json"]`; a missing file gives no runs and drops nothing. A bad `sandboxRunId`, `sandboxStart` or
  * `checkout` is left out of its record, which is kept. Never writes.
  */
 export function loadRuns(mainRoot: string, knownAgents: Set<string>): { runs: RunRecord[]; dropped: string[] } {
 	let text: string;
 	try {
-		text = readFileSync(runsFile(mainRoot), "utf8");
-	} catch {
-		return { runs: [], dropped: [] };
+		text = withRetry(() => readFileSync(runsFile(mainRoot), "utf8"));
+	} catch (error) {
+		return { runs: [], dropped: (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : ["runs.json"] };
 	}
 	let entries: unknown;
 	try {
@@ -165,6 +169,20 @@ export function updateRuns(
 ): RunRecord[] {
 	return withLock(mainRoot, () => {
 		const next = change(loadRuns(mainRoot, knownAgents).runs);
+		writeJsonAtomic(runsFile(mainRoot), next);
+		return next;
+	});
+}
+
+/**
+ * As updateRuns, except that a runs.json that is there and cannot be read is left alone: it throws instead of writing over
+ * the records it holds.
+ */
+export function updateReadableRuns(mainRoot: string, knownAgents: Set<string>, change: (runs: RunRecord[]) => RunRecord[]): RunRecord[] {
+	return withLock(mainRoot, () => {
+		const { runs, dropped } = loadRuns(mainRoot, knownAgents);
+		if (dropped.includes("runs.json")) throw new Error(unreadableRuns(mainRoot));
+		const next = change(runs);
 		writeJsonAtomic(runsFile(mainRoot), next);
 		return next;
 	});

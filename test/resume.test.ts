@@ -1,11 +1,11 @@
 // After a restart: which cut-off subagents are offered, what continue, dismiss and later do, and the run record's journal.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { cores, processOwner } from "../extensions/pstack/core.ts";
 import type { Owner } from "../extensions/pstack/owners.ts";
-import { askResume, choicesFor, offerable, recordJournal, restartNote } from "../extensions/pstack/resume.ts";
+import { askResume, choicesFor, offerable, recordJournal, restartNote, Resume } from "../extensions/pstack/resume.ts";
 import { childEnv, SubagentManager } from "../extensions/pstack/runner.ts";
 import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
 import type { RunRecord } from "../extensions/pstack/runs.ts";
@@ -402,4 +402,88 @@ test("the task tool's own runs are journaled through the manager", async () => {
 	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
 	assert.equal(recordOf("a2")?.state, "cut-off", "a quit cuts the run off");
 	void (w.manager as FakeManager);
+});
+
+// ---- a record or roles that cannot be read: nothing is dismissed ----
+
+test("a malformed role file at startup keeps the cut-off role waiting, and once it is fixed /resume-agents offers it", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	saveSession("a3");
+	const broken = join(dirs.repo, ".pi", "pstack", "agents", "broken.md");
+	mkdirSync(dirname(broken), { recursive: true });
+	writeFileSync(broken, "---\nkind: author\n---\nno name\n");
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), undefined) } });
+	await w.start();
+	await offered(w.manager);
+	assert.deepEqual(asked, []);
+	const saved = readState(state.slug).stories.s1;
+	assert.deepEqual(saved.running, ["a3"]);
+	assert.deepEqual(saved.cutOff, ["a3"], "the story waits on the user's choice");
+	assert.equal(recordOf("a3")?.state, "running", "the record is untouched");
+	assert.ok(w.calls.notes.some((n) => n.includes("broken.md")), w.calls.notes.join("\n"));
+	rmSync(broken);
+	await w.command("resume-agents", "");
+	assert.equal(asked.length, 1);
+	assert.match(asked[0], /^code-writer · s1 · /);
+	assert.equal(recordOf("a3")?.state, "running");
+});
+
+test("an unreadable runs.json keeps the cut-off role waiting and is left as it is", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	mkdirSync(dirname(runsPath()), { recursive: true });
+	writeFileSync(runsPath(), "[{not json");
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), undefined) } });
+	await w.start();
+	await offered(w.manager);
+	assert.deepEqual(asked, []);
+	assert.deepEqual(readState(state.slug).stories.s1.cutOff, ["a3"]);
+	assert.equal(readFileSync(runsPath(), "utf8"), "[{not json");
+	assert.ok(w.calls.notes.some((n) => n.includes("runs.json")), w.calls.notes.join("\n"));
+	// Readable again, but with no record of a3: it cannot be continued, so the story stops waiting on it.
+	writeRuns([]);
+	await w.command("resume-agents", "");
+	assert.deepEqual(asked, []);
+	assert.equal(readState(state.slug).stories.s1.cutOff, undefined);
+	assert.ok(w.calls.notes.some((n) => /a3/.test(n) && /no record/.test(n)), w.calls.notes.join("\n"));
+});
+
+test("when the epic cannot be saved after a continue starts, the run is stopped and stays cut off, to be offered again", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	saveSession("a3");
+	const asked: string[] = [];
+	const answers = ["Continue", "Later", undefined];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), answers.shift()) } });
+	const file = join(dirs.repo, ".pi", "pstack", "epics", state.slug, "state.json");
+	const kept = readFileSync(file, "utf8");
+	const start = w.manager.start.bind(w.manager);
+	w.manager.start = (id, options) => {
+		// state.json becomes a folder: the save after the start fails.
+		rmSync(file);
+		mkdirSync(file);
+		return start(id, options);
+	};
+	await w.start();
+	await offered(w.manager);
+	assert.equal(w.manager.started.length, 1);
+	assert.equal(recordOf("a3")?.state, "cut-off", "stopped as a quit, not dismissed");
+	assert.match(asked[1] ?? "", /^Cannot continue a3: /);
+	rmSync(file, { recursive: true });
+	writeFileSync(file, kept);
+	w.manager.start = start;
+	await w.command("resume-agents", "");
+	assert.equal(asked.length, 3);
+	assert.match(asked[2], /^code-writer · s1 · /);
+});
+
+test("markDismissed leaves a record another window has claimed", () => {
+	writeRuns([record({ id: "a1", owner: LIVE }), record({ id: "a2" }), record({ id: "a3", state: "cut-off", owner: LIVE })]);
+	const resume = new Resume({ mainRoot: dirs.repo, owner: LIVE, knownAgents: () => new Set(["general"]), alive, log: () => {} } as never);
+	resume.markDismissed(["a1", "a2", "a3"]);
+	assert.equal(recordOf("a1")?.state, "running", "a live window's run");
+	assert.equal(recordOf("a2")?.state, "dismissed");
+	assert.equal(recordOf("a3")?.state, "dismissed");
 });
