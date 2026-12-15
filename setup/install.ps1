@@ -33,12 +33,22 @@ Invoke-Step 'Install pi-pstack (skills, subagents, Chat/Agents dashboard)' { pi 
 Invoke-Step 'Install pi-tuck 1.18.1 (model-free compaction)' { pi install 'npm:pi-tuck@1.18.1' }
 Invoke-Step 'Install pi-codegraph 0.10.0 (per-worktree CodeGraph)' { pi install 'npm:@henryqw/pi-codegraph@0.10.0' }
 Invoke-Step 'Install pi-web-access 0.48.0 (web search and page fetch for deep research)' { pi install 'npm:pi-web-access@0.48.0' }
-# Only Exa may be used. A new web-search.json would hide an older one at ~\.pi, so write one only when neither exists.
+# Only Exa may be used. This looks for web-search.json where pi-web-access 0.48.0 does (PI_CODING_AGENT_DIR and nowhere
+# else; or XDG_CONFIG_HOME\pi, then ~\.pi; or ~\.pi\agent, then ~\.pi) and writes one only when it would find none.
 # web-search: begin
-$agentDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $env:USERPROFILE '.pi\agent' }
-if (-not (Test-Path (Join-Path $agentDir 'web-search.json')) -and -not (Test-Path (Join-Path $env:USERPROFILE '.pi\web-search.json'))) {
-	New-Item -ItemType Directory -Force $agentDir | Out-Null
-	[IO.File]::WriteAllText((Join-Path $agentDir 'web-search.json'), '{"webSearch": {"allowedProviders": ["exa"]}}' + "`n")
+$older = Join-Path $env:USERPROFILE '.pi\web-search.json'
+if ($env:PI_CODING_AGENT_DIR) {
+	$searchDir = $env:PI_CODING_AGENT_DIR
+	$older = $null
+} elseif ($env:XDG_CONFIG_HOME) {
+	$searchDir = Join-Path $env:XDG_CONFIG_HOME 'pi'
+} else {
+	$searchDir = Join-Path $env:USERPROFILE '.pi\agent'
+}
+$searchFile = Join-Path $searchDir 'web-search.json'
+if (-not (Test-Path -LiteralPath $searchFile) -and -not ($older -and (Test-Path -LiteralPath $older))) {
+	New-Item -ItemType Directory -Force $searchDir | Out-Null
+	[IO.File]::WriteAllText($searchFile, '{"webSearch": {"allowedProviders": ["exa"]}}' + "`n")
 }
 # web-search: end
 Invoke-Step 'Connect agentmemory 0.9.35 to Pi (local, no API key)' { npx -y '@agentmemory/agentmemory@0.9.35' connect pi }

@@ -263,7 +263,7 @@ Neither kind of subagent has a shell or can change files. Both run on the main s
 
 **Setup.** The web tools come from `pi-web-access`, which the setup script installs. If you installed only pstack, run `pi install npm:pi-web-access@0.48.0` and restart Pi. pstack never installs it for you.
 
-**Search providers.** `~/.pi/agent/web-search.json` says which providers may be used. The setup script writes one that allows only Exa, unless you have one:
+**Search providers.** `~/.pi/agent/web-search.json` says which providers may be used; with `PI_CODING_AGENT_DIR` set it is in that folder instead, and with only `XDG_CONFIG_HOME` set it is in `$XDG_CONFIG_HOME/pi`. The setup script writes one that allows only Exa, unless you have one:
 
 ```json
 {"webSearch": {"allowedProviders": ["exa"]}}

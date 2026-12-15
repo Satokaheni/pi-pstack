@@ -475,7 +475,7 @@ for (const name of ["install.ps1", "install.sh"]) {
 		assert.ok(part.includes('{"webSearch": {"allowedProviders": ["exa"]}}'), "the exact content");
 		assert.ok(part.includes("PI_CODING_AGENT_DIR"), "Pi's agent folder");
 		assert.match(part, /web-search\.json/);
-		assert.match(part, name.endsWith(".sh") ? /\.pi\/web-search\.json/ : /\.pi\\web-search\.json/, "also looks for the older file");
+		assert.ok(part.includes("XDG_CONFIG_HOME"), "and the config folder pi-web-access also looks in");
 	});
 }
 
@@ -491,62 +491,65 @@ test("install.ps1 parses and has no byte order mark", { skip: !hasPowerShell }, 
 	assert.notDeepEqual([...readFileSync(file).subarray(0, 3)], [0xef, 0xbb, 0xbf]);
 });
 
-type Home = { dir: string; home: string; agent: string; env: Record<string, string> };
-function tempHome(agentDir?: "custom"): Home {
-	const dir = mkdtempSync(join(tmpdir(), "pstack web search "));
-	const home = join(dir, "home");
-	mkdirSync(home);
-	const agent = agentDir ? join(dir, "elsewhere") : join(home, ".pi", "agent");
-	const env: Record<string, string> = { HOME: home, USERPROFILE: home };
-	if (agentDir) env.PI_CODING_AGENT_DIR = agent;
-	return { dir, home, agent, env };
+/** One setup run in a throwaway home. Folders are paths under it. */
+interface SearchCase {
+	name: string;
+	/** The only ones set of the variables pi-web-access reads. */
+	vars?: Partial<Record<"PI_CODING_AGENT_DIR" | "XDG_CONFIG_HOME", string>>;
+	/** The folders that already have a file. */
+	have?: string[];
+	/** The folder that gets the Exa-only file; undefined when pi-web-access would find one, so nothing is written. */
+	writes?: string;
 }
-const cleanEnv = (extra: Record<string, string>) => {
-	const env = { ...process.env, ...extra };
-	if (!extra.PI_CODING_AGENT_DIR) delete env.PI_CODING_AGENT_DIR;
-	return env;
-};
-function runWriter(kind: "sh" | "ps1", h: Home): void {
-	const part = writerPart(setupScript(kind === "sh" ? "install.sh" : "install.ps1"));
-	assert.ok(part, "the marked part exists");
-	const file = join(h.dir, kind === "sh" ? "writer.sh" : "writer.ps1");
-	writeFileSync(file, kind === "sh" ? `set -eu\n${part}` : `$ErrorActionPreference = 'Stop'\n${part}`);
-	const r = kind === "sh"
-		? spawnSync("sh", [file], { env: cleanEnv(h.env), encoding: "utf8" })
-		: spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file], { env: cleanEnv(h.env), encoding: "utf8" });
-	assert.equal(r.status, 0, r.stderr + r.stdout);
-}
+
+// Where pi-web-access 0.48.0 looks (utils.ts getWebSearchConfigDir), and where it ends up when it finds no file.
+const SEARCH_CASES: SearchCase[] = [
+	{ name: "no file anywhere", writes: ".pi/agent" },
+	{ name: "a file in the agent folder", have: [".pi/agent"] },
+	{ name: "an older file in ~/.pi", have: [".pi"] },
+	{ name: "PI_CODING_AGENT_DIR, no file", vars: { PI_CODING_AGENT_DIR: "else where" }, writes: "else where" },
+	{ name: "PI_CODING_AGENT_DIR with a file", vars: { PI_CODING_AGENT_DIR: "else where" }, have: ["else where"] },
+	{ name: "PI_CODING_AGENT_DIR looks nowhere else", vars: { PI_CODING_AGENT_DIR: "else where", XDG_CONFIG_HOME: "cfg" }, have: [".pi", ".pi/agent", "cfg/pi"], writes: "else where" },
+	{ name: "XDG_CONFIG_HOME, no file", vars: { XDG_CONFIG_HOME: "cfg" }, writes: "cfg/pi" },
+	{ name: "XDG_CONFIG_HOME with a file", vars: { XDG_CONFIG_HOME: "cfg" }, have: ["cfg/pi"] },
+	{ name: "XDG_CONFIG_HOME and an older file in ~/.pi", vars: { XDG_CONFIG_HOME: "cfg" }, have: [".pi"] },
+	{ name: "XDG_CONFIG_HOME never looks in ~/.pi/agent", vars: { XDG_CONFIG_HOME: "cfg" }, have: [".pi/agent"], writes: "cfg/pi" },
+	{ name: "empty variables count as unset", vars: { PI_CODING_AGENT_DIR: "", XDG_CONFIG_HOME: "" }, writes: ".pi/agent" },
+];
 
 for (const [kind, skip] of [["sh", !hasSh], ["ps1", !hasPowerShell]] as const) {
-	test(`the ${kind} part that writes web-search.json: new file, kept files, the older file, a custom agent folder`, { skip }, () => {
-		const made: string[] = [];
-		const fresh = (custom?: "custom") => { const h = tempHome(custom); made.push(h.dir); return h; };
-		try {
-			const none = fresh();
-			runWriter(kind, none);
-			runWriter(kind, none);
-			assert.equal(readFileSync(join(none.agent, "web-search.json"), "utf8"), SEARCH_JSON);
-			assert.notDeepEqual([...readFileSync(join(none.agent, "web-search.json")).subarray(0, 3)], [0xef, 0xbb, 0xbf]);
-
-			const kept = fresh();
-			mkdirSync(kept.agent, { recursive: true });
-			writeFileSync(join(kept.agent, "web-search.json"), '{"mine":1}');
-			runWriter(kind, kept);
-			assert.equal(readFileSync(join(kept.agent, "web-search.json"), "utf8"), '{"mine":1}');
-
-			const older = fresh();
-			mkdirSync(join(older.home, ".pi"), { recursive: true });
-			writeFileSync(join(older.home, ".pi", "web-search.json"), '{"old":1}');
-			runWriter(kind, older);
-			assert.equal(existsSync(join(older.agent, "web-search.json")), false);
-			assert.equal(readFileSync(join(older.home, ".pi", "web-search.json"), "utf8"), '{"old":1}');
-
-			const custom = fresh("custom");
-			runWriter(kind, custom);
-			assert.equal(readFileSync(join(custom.agent, "web-search.json"), "utf8"), SEARCH_JSON);
-			assert.equal(existsSync(join(custom.home, ".pi", "agent", "web-search.json")), false);
-		} finally {
-			for (const d of made) rmSync(d, { recursive: true, force: true });
-		}
-	});
+	for (const { name, vars = {}, have = [], writes } of SEARCH_CASES) {
+		test(`install.${kind} keeps search on Exa where pi-web-access looks: ${name}`, { skip }, () => {
+			const dir = mkdtempSync(join(tmpdir(), "pstack web search "));
+			try {
+				const home = join(dir, "home");
+				mkdirSync(home);
+				const at = (folder: string) => join(home, folder, "web-search.json");
+				for (const folder of have) {
+					mkdirSync(join(home, folder), { recursive: true });
+					writeFileSync(at(folder), '{"mine":1}');
+				}
+				const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home };
+				delete env.PI_CODING_AGENT_DIR;
+				delete env.XDG_CONFIG_HOME;
+				for (const [key, value] of Object.entries(vars)) env[key] = value && join(home, value);
+				const part = writerPart(setupScript(`install.${kind}`));
+				assert.ok(part, "the marked part exists");
+				const file = join(dir, `writer.${kind}`);
+				writeFileSync(file, kind === "sh" ? `set -eu\n${part}` : `$ErrorActionPreference = 'Stop'\n${part}`);
+				const [command, args] = kind === "sh" ? ["sh", [file]] : ["powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file]];
+				// Twice: the second run finds the file that the first one wrote.
+				for (let i = 0; i < 2; i++) {
+					const r = spawnSync(command, args, { env, encoding: "utf8" });
+					assert.equal(r.status, 0, r.stderr + r.stdout);
+				}
+				for (const folder of [".pi", ".pi/agent", "else where", "cfg/pi"]) {
+					const found = existsSync(at(folder)) ? readFileSync(at(folder), "utf8") : undefined;
+					assert.equal(found, folder === writes ? SEARCH_JSON : have.includes(folder) ? '{"mine":1}' : undefined, folder);
+				}
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+	}
 }
