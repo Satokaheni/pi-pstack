@@ -1021,7 +1021,7 @@ export class ContainerSandbox implements Sandbox {
 		const provider = model?.includes("/") ? model.slice(0, model.indexOf("/")) : settings.defaultProvider;
 		if (!provider) throw new Error("the run names no model and ~/.pi/agent/settings.json has no defaultProvider, so pstack can't tell which API key to pass into the container");
 		const name = Object.hasOwn(PROVIDER_KEYS, provider) ? PROVIDER_KEYS[provider] : undefined;
-		if (!name || !this.c.keys[name]) throw new Error(`${provider} has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off`);
+		if (!name || !this.c.keys[name]) throw new Error(`${provider} has no API key, and isolated agents need one: add an api_key for it in auth.json, or stop the container engine to run agents on the host`);
 		return { piArgs, key: { [name]: this.c.keys[name] } };
 	}
 

@@ -606,7 +606,7 @@ test("launchPi refuses a provider without an api_key, naming it", async () => {
 		const c = config({ briefs: s.briefs, keys: {} });
 		const calls: Call[] = [];
 		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: "" }), calls), Date.now, s.home);
-		const refused = (provider: string) => ({ message: `${provider} has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off` });
+		const refused = (provider: string) => ({ message: `${provider} has no API key, and isolated agents need one: add an api_key for it in auth.json, or stop the container engine to run agents on the host` });
 		// An OAuth login only: auth.json gave no key.
 		await assert.rejects(sandbox.launchPi("a1", { "task.md": "t" }, "/work", {}, piArgs("anthropic/claude-haiku-4-5")), refused("anthropic"));
 		// No model: Pi's defaultProvider.
@@ -681,7 +681,7 @@ const spawnOptions = (sandbox: Sandbox): SpawnOptions => ({ label: "l", agent: "
 
 test("a launchPi that throws ends the run as failed with its message", async () => {
 	const manager = new SubagentManager(() => {});
-	const message = "anthropic has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off";
+	const message = "anthropic has no API key, and isolated agents need one: add an api_key for it in auth.json, or stop the container engine to run agents on the host";
 	const run = manager.start("a1", spawnOptions(fakeSandbox(async () => Promise.reject(new Error(message)))));
 	assert.equal(run.status, "running");
 	const done = await run.done;

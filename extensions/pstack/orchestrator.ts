@@ -648,6 +648,9 @@ export class Orchestrator {
 		const again = checkSpawn(this.epic, config, stage, story, this.auto());
 		const problem = this.sandboxProblem() ?? (again.ok ? spawnProblem(this.board(), stage, story, role.name) : again.reason);
 		if (problem) return giveUp(problem);
+		// A container passes in only an API key: without one the run could only fail, a no-result round each time.
+		const keyless = sandbox.keyProblem?.(choice.model);
+		if (keyless) return giveUp(keyless);
 
 		const state = recordSpawn(this.epic, stage, story, id);
 		if (story !== undefined && worktree) {

@@ -789,6 +789,8 @@ class FakeContainer implements Sandbox {
 	porcelain = "";
 	/** finishInPlace throws SandboxPaused, as a ContainerSandbox does when the engine stops answering while it makes the patch. */
 	finishPaused = false;
+	/** What keyProblem answers for every model: a provider with no API key. */
+	keyless: string | undefined;
 	constructor(
 		private readonly dies?: Dies,
 		/** removePaused: removeWorktree throws SandboxPaused with `lost` still false. seedError: seedEpic fails as a command does. */
@@ -802,6 +804,9 @@ class FakeContainer implements Sandbox {
 	}
 	status(): string {
 		return "isolated: docker";
+	}
+	keyProblem(): string | undefined {
+		return this.keyless;
 	}
 	async runCommand(command: string, dir: string): Promise<CommandResult> {
 		this.calls.push(`run ${command} in ${dir}`);
@@ -1189,6 +1194,22 @@ test("a review whose rerun loses the engine records nothing and downgrades no bl
 	assert.deepEqual(saved.running ?? [], []);
 });
 
+test("a role on a provider with no API key in a container epic gives up once, with the key's reason, and counts no round", async () => {
+	const keyless = "openai has no API key, and isolated agents need one: add an api_key for it in auth.json, or stop the container engine to run agents on the host";
+	const state = saveSmall({ stage: "code", noResults: 1, ...CONTAINER_STORY }, { isolation: "container", engine: "docker" });
+	const container = new FakeContainer();
+	container.keyless = keyless;
+	const { start, tool, manager } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(container) } });
+	await start();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(await tool("task", { role: "code-writer", story: "s1", description: "write", prompt: "p" }), keyless);
+	assert.equal(manager.started.length, 0, "nothing started, on the host or in the container");
+	const saved = readState(state.slug).stories.s1;
+	assert.equal(saved.noResults, 1, "the stuck count is unchanged");
+	assert.deepEqual(saved.running ?? [], []);
+	assert.equal(saved.stage, "code");
+});
+
 test("a container epic pauses when its work is in another engine's volume", async () => {
 	const state = saveSmall({ stage: "code", ...CONTAINER_STORY }, { isolation: "container", engine: "podman" });
 	const container = new FakeContainer();
@@ -1559,7 +1580,7 @@ test("in a container session the duck and own tasks on a provider with no API ke
 	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
 	await w.start();
 	await new Promise((resolve) => setImmediate(resolve));
-	const refusal = "openai has no API key, and isolated agents need one: add an api_key for it in auth.json, or run /isolation to turn isolation off";
+	const refusal = "openai has no API key, and isolated agents need one: add an api_key for it in auth.json, or stop the container engine to run agents on the host";
 	// The session runs on anthropic, so the duck is from the other family.
 	assert.equal(await w.tool("task", { role: "rubber-duck", description: "second opinion", prompt: "p" }), refusal);
 	assert.equal(await w.tool("task", { description: "look around", prompt: "p", model: "openai/gpt-6-sol" }), refusal);
