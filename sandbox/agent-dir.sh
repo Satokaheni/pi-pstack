@@ -57,5 +57,9 @@ fs.writeFileSync(to, JSON.stringify(settings, null, 2) + "\n");
 fi
 
 # Search stays on Exa in the container too. pi-web-access reads this from the agent folder, so it is written on every
-# start, after the copy above, and wins over one from the image.
+# start, after the copy above, and wins over one from the image. A read-only copy is removed first, since the copy
+# keeps file modes and the redirect would fail under set -e.
+# web-search: begin
+rm -f "$dst/web-search.json"
 printf '%s\n' '{"webSearch": {"allowedProviders": ["exa"]}}' > "$dst/web-search.json"
+# web-search: end

@@ -493,7 +493,7 @@ test("install.ps1 parses and has no byte order mark", { skip: !hasPowerShell }, 
 
 type Home = { dir: string; home: string; agent: string; env: Record<string, string> };
 function tempHome(agentDir?: "custom"): Home {
-	const dir = mkdtempSync(join(tmpdir(), "pstack-websearch-"));
+	const dir = mkdtempSync(join(tmpdir(), "pstack web search "));
 	const home = join(dir, "home");
 	mkdirSync(home);
 	const agent = agentDir ? join(dir, "elsewhere") : join(home, ".pi", "agent");
@@ -523,6 +523,7 @@ for (const [kind, skip] of [["sh", !hasSh], ["ps1", !hasPowerShell]] as const) {
 		const fresh = (custom?: "custom") => { const h = tempHome(custom); made.push(h.dir); return h; };
 		try {
 			const none = fresh();
+			runWriter(kind, none);
 			runWriter(kind, none);
 			assert.equal(readFileSync(join(none.agent, "web-search.json"), "utf8"), SEARCH_JSON);
 			assert.notDeepEqual([...readFileSync(join(none.agent, "web-search.json")).subarray(0, 3)], [0xef, 0xbb, 0xbf]);
