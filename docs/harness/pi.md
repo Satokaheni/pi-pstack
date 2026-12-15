@@ -32,7 +32,7 @@ Each `task` call starts a separate `pi` process with its own context window. It 
 | `cloud_base_branch: <b>` | `base_branch: "<b>"` with `worktree: true`. |
 | `run_in_background: true` | Omit. Background is the default. The report arrives as a message when the subagent finishes, and it starts a turn if you are idle. Never poll with `task_control`. |
 | `run_in_background: false` | `run_in_background: false`. The call waits for the report. Subagents always run their own `task` calls this way. |
-| `resume`, a message to a running agent | Spawn a new `task` and paste the earlier report into its brief. To stop one, use `task_control` with `action: "stop"`. |
+| `resume`, a message to an agent | A finished subagent this conversation started takes a follow-up: `task` with `followUp: "<id>"` and the message as `prompt`. It continues its own conversation, and its answer arrives as a message. A running subagent can't take a message: spawn a new `task` and paste the earlier report into its brief. To stop one, use `task_control` with `action: "stop"`. |
 | `file_attachments` | List the paths in the brief. |
 
 Pi's `/resume` and `pi --continue` bring back the main session. For subagents, see "Resume and refresh" in the README: saved conversations, the restart offer, `/resume-agents` and `/refresh`.

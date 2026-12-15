@@ -94,6 +94,8 @@ export class FakeManager extends SubagentManager {
 			label: options.label,
 			agent: options.agent,
 			cwd: options.worktree?.dir ?? options.cwd,
+			branch: options.worktree?.branch,
+			worktree: options.worktree?.dir,
 			background: options.background,
 			status: "running",
 			startedAt: 0,

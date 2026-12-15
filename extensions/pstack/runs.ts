@@ -218,6 +218,67 @@ export function claimRun(
 }
 
 /**
+ * Why the main conversation `sessionId` cannot send a follow-up to run `id`, or undefined when it can: only to its own
+ * run, once that has finished. The first reason that applies, in order. With `alive`, a run still marked running under a
+ * window that is gone counts as cut off.
+ */
+export function canFollowUp(
+	record: RunRecord | undefined,
+	sessionId: string,
+	id: string = record?.id ?? "",
+	alive?: (o: Owner) => boolean,
+): string | undefined {
+	if (!record) return `no run ${id}`;
+	// A role or duck has no origin: its own reason says why.
+	if (record.origin !== sessionId && (record.kind === "own" || record.origin !== undefined)) return `${id} belongs to another conversation`;
+	if (record.kind === "role") return `${id} is an epic role; the epic drives it`;
+	if (record.kind === "duck") return `${id} is a rubber duck`;
+	const cut = cutOff([record], alive ?? (() => true)).length > 0;
+	if (record.state === "running" && !cut) return `${id} is still running`;
+	if (cut) return `${id} was cut off; use /resume-agents`;
+	if (record.state === "dismissed") return `${id} was dismissed`;
+	return undefined;
+}
+
+/**
+ * Takes a finished own run of conversation `sessionId` for a follow-up: under the runs lock it moves the record from
+ * `finished` to `running`, owned by `me`, so a second follow-up to it is refused. Returns the claimed record, or why not
+ * (nothing is written then). A runs.json that cannot be read is left alone.
+ */
+export function claimFollowUp(
+	mainRoot: string,
+	knownAgents: Set<string>,
+	id: string,
+	sessionId: string,
+	me: Owner,
+	alive?: (o: Owner) => boolean,
+): RunRecord | string {
+	return withLock(mainRoot, () => {
+		const { runs, dropped } = loadRuns(mainRoot, knownAgents);
+		if (dropped.includes("runs.json")) return unreadableRuns(mainRoot);
+		const target = runs.find((r) => r.id === id);
+		const refused = canFollowUp(target, sessionId, id, alive);
+		if (refused !== undefined || !target) return refused ?? `no run ${id}`;
+		const claimed: RunRecord = { ...target, state: "running", owner: me };
+		writeJsonAtomic(
+			runsFile(mainRoot),
+			runs.map((r) => (r === target ? claimed : r)),
+		);
+		return claimed;
+	});
+}
+
+/**
+ * Puts a follow-up's record back to `finished` when its run could not start: the earlier answer still stands. Only a
+ * record this window still holds as running is changed.
+ */
+export function releaseFollowUp(mainRoot: string, knownAgents: Set<string>, id: string, me: Owner): void {
+	updateReadableRuns(mainRoot, knownAgents, (runs) =>
+		runs.map((r) => (r.id === id && r.state === "running" && r.owner.instance === me.instance && r.owner.pid === me.pid ? { ...r, state: "finished", endedAt: r.endedAt ?? Date.now() } : r)),
+	);
+}
+
+/**
  * Splits runs into those to keep and those to remove. An epic's role is removed once its epic is done;
  * any other run once it is `finished` or `dismissed` and ended more than 7 days before `now`.
  * Deletes nothing: the caller removes the records and their session files.

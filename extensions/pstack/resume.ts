@@ -8,8 +8,23 @@ import type { EpicState } from "./epic.ts";
 import type { ToolOutput } from "./mechanics.ts";
 import { type Owner, ownerAlive, pidAlive } from "./owners.ts";
 import type { RunJournal, SpawnOptions, SubagentRun } from "./runner.ts";
-import { claimRun, cutOff, loadRuns, prune, type RecordState, type RunRecord, SANDBOX_SESSIONS_DIR, unreadableRuns, updateReadableRuns } from "./runs.ts";
+import {
+	canFollowUp,
+	claimFollowUp,
+	claimRun,
+	cutOff,
+	loadRuns,
+	prune,
+	type RecordState,
+	releaseFollowUp,
+	type RunRecord,
+	SANDBOX_SESSIONS_DIR,
+	unreadableRuns,
+	updateReadableRuns,
+} from "./runs.ts";
 import type { Sandbox } from "./sandbox.ts";
+
+export { canFollowUp };
 
 export type Choice = "continue" | "dismiss" | "later";
 
@@ -209,14 +224,23 @@ export interface ResumeDeps {
 	/** The sandbox for the main session's own runs, once the choice under way is made, or why there is none. */
 	ownSandbox: () => Promise<Sandbox | string>;
 	roles: RoleSide;
-	/** Starts an own run again: undefined on success, else why not. */
-	continueOwn(record: RunRecord, claim: () => boolean): Promise<string | undefined>;
+	/**
+	 * Starts an own run again: undefined on success, else why not. `claim` takes the record: true, or false or why not when
+	 * it cannot. With `followUp`, its note is the run's only prompt and its label names the run.
+	 */
+	continueOwn(record: RunRecord, claim: () => boolean | string, followUp?: FollowUp): Promise<string | undefined>;
 	/** Brings an own container run's work back to the checkout before it is dismissed: report lines. */
 	bringBackOwn(record: RunRecord): Promise<string[]>;
 	exec: (file: string, args: string[], cwd: string) => Promise<ToolOutput>;
 	log: (line: string) => void;
 	alive?: (o: Owner) => boolean;
 	now?: () => number;
+}
+
+/** A message the main session sends to its finished run, and the label the run goes on under. */
+export interface FollowUp {
+	note: string;
+	label: string;
 }
 
 type Ui = Pick<ExtensionUIContext, "select" | "notify">;
@@ -283,6 +307,45 @@ export class Resume {
 		updateReadableRuns(this.deps.mainRoot, this.deps.knownAgents(), (runs) =>
 			runs.map((r) => (ids.includes(r.id) && cutOff([r], this.alive).length > 0 ? { ...r, state: "dismissed", endedAt: r.endedAt ?? at } : r)),
 		);
+	}
+
+	/**
+	 * Sends `message` to conversation `sessionId`'s finished own run `id`: the run continues its saved session under the
+	 * same id, with the message as its only prompt, and reports as a background run does. The run passes the same checks as
+	 * a continue after a restart. `description` names it; empty keeps its earlier label. Resolves to the label, or to why
+	 * not (`Cannot follow up <id>: <reason>.`). A run that could not start is put back to finished: its answer still stands.
+	 */
+	async followUp(id: string, sessionId: string, message: string, description: string): Promise<{ label: string } | { refused: string }> {
+		const why = (reason: string) => ({ refused: `Cannot follow up ${id}: ${reason.replace(/\.$/, "")}.` });
+		const read = this.read();
+		if ("problem" in read) return why(read.problem);
+		const record = read.runs.find((r) => r.id === id);
+		const refused = canFollowUp(record, sessionId, id, this.alive);
+		if (refused !== undefined || !record) return why(refused ?? `no run ${id}`);
+		const label = description.trim() || record.label || `follow-up to ${id}`;
+		const { mainRoot, owner } = this.deps;
+		let claimed = false;
+		const claim = (): true | string => {
+			const got = claimFollowUp(mainRoot, this.deps.knownAgents(), id, sessionId, owner, this.alive);
+			if (typeof got === "string") return got;
+			claimed = true;
+			return true;
+		};
+		let failed: string | undefined;
+		try {
+			failed = await this.deps.continueOwn(record, claim, { note: message, label });
+		} catch (error) {
+			failed = why(errorText(error)).refused;
+		}
+		if (failed === undefined) return { label };
+		if (claimed) {
+			try {
+				releaseFollowUp(mainRoot, this.deps.knownAgents(), id, owner);
+			} catch (error) {
+				this.deps.log(`pstack could not put run ${id} back to finished: ${errorText(error)}`);
+			}
+		}
+		return { refused: failed };
 	}
 
 	/** The first session start of the process: once the session's sandbox is chosen, prunes the record, then offers. */

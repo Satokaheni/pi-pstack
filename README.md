@@ -205,6 +205,10 @@ With no UI, or in auto mode, epic roles are dismissed so the epic keeps moving. 
 
 If `runs.json` or a role file can't be read, pstack dismisses nothing and warns you. Repair the file or delete it, then run `/resume-agents`.
 
+### Follow-ups
+
+The main session can send a message to a subagent it started once that subagent has finished. It calls `task` with `followUp` set to the run's id and the message as `prompt`. The subagent continues its saved conversation under the same id, with the same agent, model, folder and place (host or container), and its answer arrives as a new report. A container run brings back only what changed since its last report. Only the conversation that started a run can follow it up. A running subagent can't take a follow-up, and neither can an epic role, a rubber duck, or a run that was cut off (use `/resume-agents`) or dismissed. Subagents can't send follow-ups.
+
 ### Commands
 
 | Command | What it does |

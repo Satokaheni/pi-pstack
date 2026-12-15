@@ -43,7 +43,7 @@ import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
-import { checkoutProblem, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
+import { checkoutProblem, type FollowUp, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -67,6 +67,8 @@ const ROLE_HELPER_REASON =
 	"A role subagent's task starts only a read-only helper, in this worktree, on the role's own model: it takes no model, role or worktree. Do the writing yourself.";
 const POWERSHELL_REASON = "use bash: in an isolated session the shell runs in a Linux container";
 const OLD_CORE_REASON = "this session's orchestrator was made by an older pstack that cannot say where its tools run; restart Pi to use them";
+/** The task parameters a follow-up leaves unset: the run keeps its own agent, model, flags and folder. */
+const FOLLOW_UP_UNSET = ["role", "story", "subagent_type", "model", "readonly", "worktree", "base_branch", "cwd"] as const;
 const OLD_SANDBOX_REASON = "this session's container was made by an older pstack that cannot run a task in place; restart Pi, or give the task worktree: true";
 const SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const HELPER_REASON =
@@ -215,13 +217,20 @@ async function reportWith(finished: SubagentRun, bringBack?: () => Promise<strin
 	return [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");
 }
 
+/** Background runs whose report is not made yet: until it is, a container run's work may still be coming back. */
+const reporting = new WeakSet<SubagentRun>();
+
 /** A background run's report goes to whichever session is live when it ends. */
 function reportWhenDone(link: PiLink | undefined, run: SubagentRun, bringBack?: () => Promise<string[]>): void {
-	void run.done.then((finished) => reportWith(finished, bringBack)).then((content) => {
-		link?.call("a subagent report", (live) =>
-			live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id: run.id } }, { triggerTurn: true, deliverAs: "followUp" }),
-		);
-	});
+	reporting.add(run);
+	void run.done
+		.then((finished) => reportWith(finished, bringBack))
+		.finally(() => reporting.delete(run))
+		.then((content) => {
+			link?.call("a subagent report", (live) =>
+				live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id: run.id } }, { triggerTurn: true, deliverAs: "followUp" }),
+			);
+		});
 }
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
@@ -403,15 +412,20 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => ownSandbox(orchestrator), epic: () => orchestrator.snapshot?.()?.state.slug });
 
 	/**
-	 * Continues an own run a restart cut off, from its saved session under the same id, as the task tool started it: its
-	 * agent, model and readonly flags, in the session's sandbox if it ran in that place. A container in-place run works on
-	 * in its own tree from its recorded start (never startInPlace), once its recorded checkout is checked; a container
-	 * worktree run brings its whole branch back. Its report arrives as a background run's does. Undefined on success.
+	 * Continues an own run a restart cut off, or with `followUp` one that finished, from its saved session under the same
+	 * id, as the task tool started it: its agent, model and readonly flags, in the session's sandbox if it ran in that place.
+	 * A container in-place run works on in its own tree from its recorded start (never startInPlace), once its recorded
+	 * checkout is checked; a container worktree run brings its whole branch back. Its report arrives as a background run's
+	 * does. A follow-up's message is its only prompt, and in orchestrator mode only a read-only helper takes one, as only
+	 * one would start. Undefined on success.
 	 */
-	const continueOwn = async (made: Core, root: string, record: RunRecord, claim: () => boolean): Promise<string | undefined> => {
-		const why = (reason: string) => `Cannot continue ${record.id}: ${reason.replace(/\.$/, "")}.`;
+	const continueOwn = async (made: Core, root: string, record: RunRecord, claim: () => boolean | string, followUp?: FollowUp): Promise<string | undefined> => {
+		const why = (reason: string) => `Cannot ${followUp ? "follow up" : "continue"} ${record.id}: ${reason.replace(/\.$/, "")}.`;
 		const sandbox = await ownSandbox(made.orchestrator);
 		if (typeof sandbox === "string") return why(sandbox);
+		if (followUp && made.orchestrator.mode && !record.readonlyHelper) {
+			return why("it can edit files, and in orchestrator mode a task without role is a read-only helper; ask the user to type /orchestrator off");
+		}
 		const general = record.agent === "general";
 		if (!general && !agents.has(record.agent)) return why(`no agent file defines ${record.agent}`);
 		const place = await placeProblem(record, sandbox, root);
@@ -432,11 +446,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				return why(errorText(error));
 			}
 		} else if (worktree && sandbox.mode === "container") bringBack = await exportOnEnd(sandbox, sandbox.mainRoot ?? root, worktree, false);
-		if (!claim()) return why("another Pi window took it");
+		const taken = claim();
+		if (taken !== true) return why(typeof taken === "string" ? taken : "another Pi window took it");
 		let run: SubagentRun;
 		try {
 			run = made.manager.start(record.id, {
-				label: record.label,
+				label: followUp?.label ?? record.label,
 				agent: record.agent,
 				prompt: "",
 				cwd: runCwd,
@@ -451,7 +466,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				depth,
 				sandbox,
 				sessionFile: record.sessionFile,
-				continueNote: restartNote(record.endedAt ?? record.lastActivity, record.worktree ?? record.cwd),
+				continueNote: followUp?.note ?? restartNote(record.endedAt ?? record.lastActivity, record.worktree ?? record.cwd),
 				record: {
 					kind: "own",
 					origin: record.origin,
@@ -527,7 +542,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				plain,
 				ownSandbox: () => ownSandbox(orchestrator),
 				roles: orchestrator,
-				continueOwn: (record, claim) => continueOwn(made, root, record, claim),
+				continueOwn: (record, claim, followUp) => continueOwn(made, root, record, claim, followUp),
 				bringBackOwn: (record) => bringBackOwn(made, root, record),
 				exec: deps.exec,
 				log: (line) => link.log(line),
@@ -851,6 +866,25 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	});
 
 	if (depth < MAX_DEPTH) {
+		/**
+		 * A follow-up message to a finished subagent this conversation started: only from the main session, and only with
+		 * description and prompt, since the run keeps its own agent, model and folder.
+		 */
+		const followUp = async (params: { followUp?: string; description: string; prompt: string } & Record<string, unknown>, ctx: ExtensionContext): Promise<string> => {
+			const id = params.followUp ?? "";
+			const why = (reason: string) => `Cannot follow up ${id}: ${reason}.`;
+			if (subagentId || process.env.PSTACK_IN_SANDBOX === "1") return why("follow-ups are only for the main session");
+			if (FOLLOW_UP_UNSET.some((key) => params[key] !== undefined)) return why("a follow-up keeps the run's agent, model and folder; give only followUp, description and prompt");
+			const resume = core?.resume;
+			if (!resume) return why(`no run ${id}`);
+			// Its record says finished as soon as it ends; its report, and a container run's work, may still be on the way.
+			const earlier = core?.manager.get(id);
+			if (earlier && reporting.has(earlier)) return why(`${id} is still running`);
+			const sent = await resume.followUp(id, ctx.sessionManager.getSessionId(), params.prompt, params.description);
+			if ("refused" in sent) return sent.refused;
+			return `Sent the follow-up to subagent ${id} "${sent.label}". Its answer arrives as a message when it finishes.`;
+		};
+
 		pi.registerTool({
 			name: "task",
 			label: "Task",
@@ -861,6 +895,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				"Use the task tool wherever a pstack skill says `Task`. Map its fields with the pstack Pi adapter.",
 				"After starting a background task, do not poll it with task_control. Its report arrives as a message when it finishes.",
 				"Give the task tool role (and story for story steps) to run a step of the active epic; never pass model, readonly or subagent_type with role.",
+				"To ask a finished subagent of this conversation something more, call task with followUp set to its id and the message as prompt; it keeps its own conversation, agent and model. A running subagent cannot take one.",
 				'Before every ask_user call, spawn task with role "rubber-duck" (no story) on the decision; pstack runs it on a model from the other family.',
 			],
 			parameters: Type.Object({
@@ -870,8 +905,14 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					}),
 				),
 				story: Type.Optional(Type.String({ description: "Story id, for story steps with role" })),
-				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words" }),
-				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else." }),
+				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words. With followUp it may be empty, to keep the run's earlier label." }),
+				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else. With followUp, the message to the subagent." }),
+				followUp: Type.Optional(
+					Type.String({
+						description:
+							"The id of a finished subagent this conversation started (such as a3): it continues its own conversation under that id with prompt as its only new message, and its answer arrives as a message. Give only description and prompt with it.",
+					}),
+				),
 				subagent_type: Type.Optional(
 					Type.String({ description: 'Agent persona: "generalPurpose" (default), "poteto-agent" or "comment-sicko"' }),
 				),
@@ -887,6 +928,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				run_in_background: Type.Optional(Type.Boolean({ description: "Default true. false waits for the report." })),
 			}),
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				if (params.followUp !== undefined) return text(await followUp(params, ctx));
 				if (params.role !== undefined) {
 					if (subagentId) return text("A task with role runs only from the main session, which orchestrates the epic.");
 					if (params.role === DUCK_ROLE) return text(await requireCore().ducks.spawn(params, signal, ctx));
