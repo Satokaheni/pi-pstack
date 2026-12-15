@@ -38,7 +38,7 @@ After the script finishes:
 
 To get only the pstack package: `pi install git:github.com/Satokaheni/pi-pstack`
 
-After you update pstack, restart Pi. `/reload` keeps the running session's pstack code, so a fix (a safety fix included) applies only after a restart.
+After you update pstack, restart Pi. `/reload` keeps the running session's pstack code, so a fix (a safety fix included) applies only after a restart. `/reload` still refreshes skills, agent files and project context, and running subagents pick them up: see [Resume and refresh](#resume-and-refresh).
 
 ## The dashboard
 
@@ -181,6 +181,49 @@ To change a role's model, copy its file, such as `agents/code-writer.md`, to `~/
 | story-splitter, runtime-prover, deslopper, curator | anthropic/claude-sonnet-5 | medium |
 
 Epic state and lessons live in `.pi/pstack/` in the main checkout. pstack adds that folder to `.git/info/exclude`, so it stays on your machine.
+
+## Resume and refresh
+
+pstack saves each subagent's conversation, so a restart or a reload doesn't lose its work.
+
+- **What is saved.** On the host, each conversation is `<main checkout>/.pi/pstack/sessions/<id>.jsonl`. In a container it is `/work/.pstack/sessions/`. The run record is `.pi/pstack/runs.json`.
+- **Main session.** Pi's `/resume` and `pi --continue` bring back the main conversation. pstack handles the subagents.
+
+### After Pi quits
+
+When Pi quits, a running subagent is cut off. It isn't dismissed. On the next start, pstack offers each cut-off subagent with three choices: continue, dismiss or later.
+
+- Continue starts it again from its saved conversation, with the same id, model and environment.
+- Dismiss gives it up. For an epic role, the orchestrator then starts a fresh one.
+- Later leaves it cut off. Esc means later.
+
+Nothing is continued automatically. Only the window that drives the epic is offered its roles. Your own runs (not epic roles) are offered only in the conversation that started them.
+
+A story waits on its cut-off role. Its next steps say `waiting on your choice for the cut-off <role> on <story>: run /resume-agents`.
+
+With no UI, or in auto mode, epic roles are dismissed so the epic keeps moving. Own runs stay cut off. Cut-off rubber ducks are always dismissed at startup, because their question is gone.
+
+If `runs.json` or a role file can't be read, pstack dismisses nothing and warns you. Repair the file or delete it, then run `/resume-agents`.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `/resume-agents` | Offers the cut-off subagents again, at any time. |
+| `/reload` | Refreshes running subagents (below), along with Pi's own reload. |
+| `/refresh` | Does the same as `/reload`. |
+
+### Refresh
+
+`/reload` and `/refresh` mark each running subagent. A marked subagent shows `refresh pending` on the dashboard. At its next safe break it stops and continues from its saved conversation, with the current skills, agent files and project context. A safe break is the end of a turn that ran tools. A run that finishes first isn't restarted. A long test run delays the refresh until it ends.
+
+pstack says: `Refreshing <n> subagents at their next safe break.` If the agent image is out of date, it adds: `Extension and Pi changes apply after you restart Pi.`
+
+Only skills, agent files and project context refresh. A new Pi version or extension needs a full restart of Pi. A run that the isolation policy now refuses is not refreshed. In a container, edited skills in `~/.pi/agent/skills` and `~/.agents/skills` reach runs through the read-only mounts. Package skills come from the image.
+
+### Several Pi windows
+
+Only one Pi window drives an epic. Other windows show it read-only, as `epic <name> is driven by another Pi window`, and refuse epic commands. A window takes over an epic when its owner's heartbeat is more than 120 s stale. A window that has just woken from sleep waits 45 s before it takes over.
 
 ## Workflow file
 

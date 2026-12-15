@@ -35,6 +35,8 @@ Each `task` call starts a separate `pi` process with its own context window. It 
 | `resume`, a message to a running agent | Spawn a new `task` and paste the earlier report into its brief. To stop one, use `task_control` with `action: "stop"`. |
 | `file_attachments` | List the paths in the brief. |
 
+Pi's `/resume` and `pi --continue` bring back the main session. For subagents, see "Resume and refresh" in the README: saved conversations, the restart offer, `/resume-agents` and `/refresh`.
+
 While orchestrator mode is on, a `task` without `role` runs read-only. The `role` and `story` fields are in Orchestrator.
 
 ### Progress on the dashboard
