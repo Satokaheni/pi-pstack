@@ -540,6 +540,15 @@ test("agent-dir.sh makes the agent folder runArgs points Pi at, from the image's
 	assert.match(readFileSync(join(import.meta.dirname, "..", "sandbox", "Containerfile"), "utf8"), /^ENV PI_CODING_AGENT_DIR=\/opt\/pi-agent$/m);
 });
 
+test("agent-dir.sh links Pi's skill folders to the user-skills mounts, only when they are there", () => {
+	const script = readFileSync(join(import.meta.dirname, "..", "sandbox", "agent-dir.sh"), "utf8");
+	assert.match(script, /user_skills=\/opt\/pstack\/user-skills/);
+	assert.match(script, /\[ -d "\$user_skills\/pi-agent" \]/);
+	assert.match(script, /ln -s "\$user_skills\/pi-agent" "\$dst\/skills"/);
+	assert.match(script, /\[ -d "\$user_skills\/agents" \]/);
+	assert.match(script, /ln -s "\$user_skills\/agents" \/home\/agent\/\.agents\/skills/);
+});
+
 // A temp folder for the briefs and a host home with Pi's settings.json.
 function scratch(settings?: object): { dir: string; home: string; briefs: string; done: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), "pstack-launch-"));

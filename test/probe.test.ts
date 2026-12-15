@@ -91,6 +91,24 @@ test("mountsToWalk sweeps every mount but kernel ones for sockets, and host bind
 	assert.deepEqual(mountsToWalk(mountTable("700 612 8:1 /home/x /cache rw - ext4 /dev/sda1 rw\n"))[0], { point: "/cache", root: "/home/x", credentials: true });
 });
 
+// Regression test: bind mounts are already walked with credentials, so this passed before the skills mounts existed.
+test("the probe fails when a credential file sits in a mounted skills folder", () => {
+	const info = [
+		"619 612 8:1 /home/zach/.pi/agent/skills /opt/pstack/user-skills/pi-agent ro,relatime - ext4 /dev/sda1 rw",
+		"620 612 8:1 /home/zach/.agents/skills /opt/pstack/user-skills/agents ro,relatime - ext4 /dev/sda1 rw",
+		"",
+	].join("\n");
+	const walk = mountsToWalk(mountTable(info));
+	for (const point of ["/opt/pstack/user-skills/pi-agent", "/opt/pstack/user-skills/agents"]) assert.equal(walk.find((m: { point: string }) => m.point === point)?.credentials, true, point);
+	const skills = mkdtempSync(join(base, "skills-"));
+	mkdirSync(join(skills, "deploy"), { recursive: true });
+	writeFileSync(join(skills, "deploy", "SKILL.md"), "# deploy\n");
+	writeFileSync(join(skills, ".netrc"), "machine x");
+	const found: string[] = [];
+	walkMounts([{ point: skills, root: "/home/zach/.pi/agent/skills", credentials: true }], 1000, found);
+	assert.deepEqual(found, [`${join(skills, ".netrc")} is readable`]);
+});
+
 test("only real token shapes count as a GitHub token", () => {
 	const real = `ghp_${"a1".repeat(18)}`;
 	assert.equal(real.length, 40);
