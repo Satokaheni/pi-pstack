@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFil
 import { dirname, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseFrontmatter } from "../extensions/pstack/frontmatter.ts";
 import { finishedReport, limitedTools, saveReport, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
 import { childEnv, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
 import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
@@ -11,7 +12,8 @@ import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, setup } from "./w
 beforeEach(freshDirs);
 after(removeDirs);
 
-const AGENTS = join(dirname(fileURLToPath(import.meta.url)), "..", "agents");
+const PKG = join(dirname(fileURLToPath(import.meta.url)), "..");
+const AGENTS = join(PKG, "agents");
 const agentFile = (name: string): string => readFileSync(join(AGENTS, `${name}.md`), "utf8");
 const LIMITED = (type: string) => ({ PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: type });
 const toolCall = (toolName: string, input: Record<string, unknown> = {}) => ({ type: "tool_call", toolName, toolCallId: "t", input });
@@ -429,4 +431,25 @@ test("save_report is a main-session tool, kept in orchestrator mode", async () =
 	assert.ok(w.tools.has("save_report"));
 	const helper = await helperProcess(LIMITED("report-writer"));
 	assert.equal(helper.tools.has("save_report"), false);
+});
+
+// ---- the skill ----
+
+const skillFile = (name: string): string => readFileSync(join(PKG, "skills", name, "SKILL.md"), "utf8").replace(/\r\n/g, "\n");
+
+test("the deep-research skill loads by its name, only when the user types it, and names what pstack gives it", () => {
+	const { data, body } = parseFrontmatter(skillFile("deep-research"));
+	assert.equal(data.name, "deep-research");
+	assert.equal(data["disable-model-invocation"], true);
+	assert.ok(data.description);
+	for (const name of ['subagent_type: "researcher"', 'subagent_type: "report-writer"', "notesFrom", "followUp", "save_report"]) assert.ok(body.includes(name), name);
+	assert.ok(body.trim().split("\n").length < 80, "the body is under 80 lines");
+});
+
+test("the model rule has a line for each deep-research subagent, under the name the skill reads", () => {
+	const shape = /```\n(---\n[\s\S]*?)\n```/.exec(skillFile("setup-pstack"))?.[1].split("\n") ?? [];
+	for (const role of ["deep-research researcher", "deep-research writer"]) {
+		assert.ok(shape.includes(`${role}: inherit-parent`), role);
+		assert.ok(skillFile("deep-research").includes(`\`${role}\``), role);
+	}
 });

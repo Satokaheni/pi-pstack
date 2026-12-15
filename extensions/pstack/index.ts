@@ -932,13 +932,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 
 		/**
 		 * A follow-up message to a finished subagent this conversation started: only from the main session, and only with
-		 * description and prompt, since the run keeps its own agent, model and folder.
+		 * description, prompt and notesFrom, since the run keeps its own agent, model and folder.
 		 */
 		const followUp = async (params: { followUp?: string; description: string; prompt: string; notesFrom?: string[] } & Record<string, unknown>, ctx: ExtensionContext): Promise<string> => {
 			const id = params.followUp ?? "";
 			const why = (reason: string) => `Cannot follow up ${id}: ${reason}.`;
 			if (subagentId || process.env.PSTACK_IN_SANDBOX === "1") return why("follow-ups are only for the main session");
-			if (FOLLOW_UP_UNSET.some((key) => params[key] !== undefined)) return why("a follow-up keeps the run's agent, model and folder; give only followUp, description and prompt");
+			if (FOLLOW_UP_UNSET.some((key) => params[key] !== undefined)) return why("a follow-up keeps the run's agent, model and folder; give only followUp, description, prompt and notesFrom");
 			const resume = core?.resume;
 			if (!resume) return why(`no run ${id}`);
 			const notes = notesOf(params.notesFrom, ctx);
@@ -969,7 +969,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				),
 				story: Type.Optional(Type.String({ description: "Story id, for story steps with role" })),
 				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words. With followUp it may be empty, to keep the run's earlier label." }),
-				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else. With followUp, the message to the subagent." }),
+				prompt: Type.String({ description: "The full brief. List file paths, and paste upstream reports or, without role, name finished subagents of this conversation in notesFrom; the subagent sees nothing else. With followUp, the message to the subagent." }),
 				notesFrom: Type.Optional(
 					Type.Array(Type.String(), {
 						description: 'Ids of finished subagents of this conversation, such as ["a1","a2"]. Their full reports are added to the end of prompt, so do not paste them.',
@@ -978,11 +978,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				followUp: Type.Optional(
 					Type.String({
 						description:
-							"The id of a finished subagent this conversation started (such as a3): it continues its own conversation under that id with prompt as its only new message, and its answer arrives as a message. Give only description and prompt with it.",
+							"The id of a finished subagent this conversation started (such as a3): it continues its own conversation under that id with prompt as its only new message, and its answer arrives as a message. Give only description, prompt and notesFrom with it.",
 					}),
 				),
 				subagent_type: Type.Optional(
-					Type.String({ description: 'Agent persona: "generalPurpose" (default), "poteto-agent" or "comment-sicko"' }),
+					Type.String({ description: 'Agent persona: "generalPurpose" (default), "poteto-agent" or "comment-sicko"; for the deep-research skill, "researcher" (one topic of web research) or "report-writer" (the report from the researchers\' notes)' }),
 				),
 				model: Type.Optional(
 					Type.String({

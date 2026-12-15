@@ -2,7 +2,7 @@
 
 pstack skills use Cursor names. In Pi, read this file once per session, then map each Cursor name in a skill with the tables below. `<pstack>` means the folder that holds `skills/`, `agents/` and `docs/`. The pstack extension names its absolute path in your system prompt. If a Cursor field has no row, drop it and say so. Never pass a field or value the tool schema rejects.
 
-The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user` and `todo`. It also adds `epic` in the main session only, `report_step` in subagents, and `submit_result` in role subagents only. Pi has no other subagent, question or todo tool.
+The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user` and `todo`. It also adds `epic` and `save_report` in the main session only, `report_step` in subagents, and `submit_result` in role subagents only. Pi has no other subagent, question or todo tool.
 
 ## Tools
 
@@ -22,9 +22,12 @@ Each `task` call starts a separate `pi` process with its own context window. It 
 | Cursor | Pi `task` |
 | --- | --- |
 | `description` | `description`. Keep it 3 to 5 words. It is the row label on the dashboard. |
-| `prompt` | `prompt`. The subagent sees nothing else, so paste upstream reports and list file paths. |
+| `prompt` | `prompt`. The subagent sees nothing else, so list file paths, and paste upstream reports or name their subagents in `notesFrom`. |
+| Upstream reports pasted into `prompt` | `notesFrom: ["a1", "a2"]`, the ids of finished subagents of this conversation. pstack adds each one's latest report to the end of `prompt`, whole. It works with `followUp` too, but not with `role`. A report from before a restart of Pi is no longer in memory, so it is refused. |
 | `subagent_type: generalPurpose` | Omit, or `subagent_type: "generalPurpose"`. |
 | `poteto-agent`, `comment-sicko` | `subagent_type: "poteto-agent"`, `subagent_type: "comment-sicko"`. The persona comes from `<pstack>/agents/`. |
+| None: one topic of web research | `subagent_type: "researcher"`, for the deep-research skill. It reads files and the web, and returns notes with links. It has no shell and starts no subagents, and it takes no worktree. It needs the web tools of `pi-web-access`: without them the call is refused with the install command. |
+| None: a cited report from researchers' notes | `subagent_type: "report-writer"`, for the deep-research skill, with the researchers in `notesFrom`. It reads files only. Save its report with `save_report`: `run` is its id, and `title` names the file. |
 | `readonly: true` | `readonly: true`. It removes `edit` and `write` but keeps `bash`, so the brief also says "do not edit files", and you check `git status` afterward. |
 | `readonly: false` | Omit. |
 | `environment: "cloud"` | `worktree: true`. The extension makes a git worktree beside the repository on a new `pstack/<label>-<id>` branch and runs the subagent there. The result names the path and branch. |
@@ -94,7 +97,7 @@ Agents must not merge, bypass a rule, or create, edit or delete a ruleset, and G
 | --- | --- |
 | `/approve` | Approves the reported plan. Only the user can approve. |
 | `/auto on\|off` | Auto mode for this session: skips the plan approval and the Curator's confirmation, nothing else. A Curator edit that changes a role's settings still waits for the user. The tab bar shows `AUTO`. |
-| `/orchestrator on\|off` | Orchestrator mode for this session. On keeps only `read`, `grep`, `find`, `ls`, `bash` (writes blocked), `task`, `task_control`, `epic`, `todo`, `ask_user` and the tools in `workflow.json` `orchestratorAllowTools`; a `task` without `role` is a read-only helper under the same limits. Off restores the other tools. The tab bar shows `ORCH` while it is on. |
+| `/orchestrator on\|off` | Orchestrator mode for this session. On keeps only `read`, `grep`, `find`, `ls`, `bash` (writes blocked), `task`, `task_control`, `epic`, `todo`, `ask_user`, `save_report` and the tools in `workflow.json` `orchestratorAllowTools`; a `task` without `role` is a read-only helper under the same limits. Off restores the other tools. The tab bar shows `ORCH` while it is on. |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: continue as if the loop passed, grant n more rounds (default 1), or drop it and block its dependents. `/story spec retry [n]\|pass` does the same for the spec loop. `retry` on a story at `pr` whose PR failed to open tries the PR again. |
 | `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
 

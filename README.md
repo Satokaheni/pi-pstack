@@ -25,9 +25,10 @@ The script is safe to run again. It installs:
 | Piece | What it does |
 | --- | --- |
 | [Pi](https://pi.dev) | The agent harness. Uses the official installer, which also installs Node.js 22.19+ if it's missing. |
-| pi-pstack (this repo) | 58 pstack skills plus `orchestrate`, `deslop` and `thermo-nuclear-code-quality-review`, the orchestrator and its default roles, the `task` subagent tool, `todo`, `ask_user`, and the Chat / Agents dashboard. |
+| pi-pstack (this repo) | 58 pstack skills plus `orchestrate`, `deep-research`, `deslop` and `thermo-nuclear-code-quality-review`, the orchestrator and its default roles, the `task` subagent tool, `todo`, `ask_user`, and the Chat / Agents dashboard. |
 | [pi-tuck](https://www.npmjs.com/package/pi-tuck) 1.18.1 | Compacts long sessions without calling a model. |
 | [pi-codegraph](https://www.npmjs.com/package/@henryqw/pi-codegraph) 0.10.0, with the CodeGraph CLI 1.6.7 | A code graph for each worktree, so agents find code without grepping. It asks before it indexes a repo. |
+| [pi-web-access](https://www.npmjs.com/package/pi-web-access) 0.48.0 | Searches the web (through Exa, no key needed) and reads pages, for [`deep-research`](#deep-research). Search terms leave your machine. |
 | [agentmemory](https://www.npmjs.com/package/@agentmemory/agentmemory) 0.9.35 | Local memory across sessions. Runs on localhost and needs no API key. |
 
 After the script finishes:
@@ -78,7 +79,7 @@ The default flow (a [workflow file](#workflow-file) can change it):
 | --- | --- |
 | `/approve` | Approves the reported plan, so the stories start. |
 | `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else: a Curator edit that changes a role's model, thinking, readonly, kind or skills still waits for you. The tab bar shows `AUTO`. |
-| `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. While it is on, this session's `bash` and `powershell` run without your GitHub credentials. In every mode and session, pstack refuses the commands it recognizes as merging a PR or deleting a remote branch (best effort; see below). |
+| `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`, `save_report`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. While it is on, this session's `bash` and `powershell` run without your GitHub credentials. In every mode and session, pstack refuses the commands it recognizes as merging a PR or deleting a remote branch (best effort; see below). |
 | `/curator-history` | Lists the Curator's edits to your role files, newest first: id, time, role, epic and a one-line reason. |
 | `/curator-undo <id>` | Puts a role file back as it was before that Curator edit (an edit that created your copy removes it, so the packaged role applies again). With no id it lists the last 10 edits. The undo is recorded too, so you can undo it. |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: accept it as it is, grant n more rounds (default 1), or drop it and block the stories that depend on it. |
@@ -238,6 +239,37 @@ If you run Pi in herdr, its pane shows as blocked while pstack waits on you. Tha
 ### Several Pi windows
 
 Only one Pi window drives an epic. Other windows show it read-only, as `epic <name> is driven by another Pi window`, and refuse epic commands. A window takes over an epic when its owner's heartbeat is more than 120 s old or its process has exited. For 45 s after a window wakes from sleep, a stale owner whose process is still running is not taken over.
+
+## Deep research
+
+```text
+/skill:deep-research <question>
+```
+
+pstack researches the question on the web and saves one report, with a link for every claim.
+
+1. The main session may ask you one round of questions. Then it splits the question into 2 to 5 topics, or 1 for a narrow question, shows them and goes on.
+2. One `researcher` subagent per topic searches, opens the pages it relies on, and returns notes with links. If a gap would leave the question unanswered, up to 2 more researchers start, once.
+3. One `report-writer` subagent writes the report from the notes. It has no web tools, so it adds no source of its own.
+4. You get a short summary and the file's path.
+
+Neither kind of subagent has a shell or can change files. Both run on the main session's model unless your model rule has a `deep-research researcher` or `deep-research writer` line (`/skill:setup-pstack` writes them).
+
+**Where reports go.** Each report is `<main checkout>/.pi/pstack/research/<date>-<title>.md`, or under the session's folder when you are not in a git repository. A report never replaces another. Git ignores the folder, so copy a report elsewhere if you want to commit it.
+
+**Follow-ups.** Ask more in the same conversation. The researcher that read the sources answers, also after a restart of Pi, for about a week. Ask for an updated report and it is saved as a new file. After that, or outside a git repository, where pstack saves no subagent conversations, a new researcher starts from the saved report instead.
+
+**What leaves your machine.** Search terms go to Exa, and the sites that researchers open see a normal visit. Researchers are told to put no code, internal names or secrets in a search. That is an instruction, not a guarantee, so check your company's rules before you use this for work.
+
+**Setup.** The web tools come from `pi-web-access`, which the setup script installs. If you installed only pstack, run `pi install npm:pi-web-access@0.48.0` and restart Pi. pstack never installs it for you.
+
+**Search providers.** `~/.pi/agent/web-search.json` says which providers may be used. The setup script writes one that allows only Exa, unless you have one:
+
+```json
+{"webSearch": {"allowedProviders": ["exa"]}}
+```
+
+To use others, add them to the list (see [pi-web-access](https://www.npmjs.com/package/pi-web-access)). Without this setting, a failed Exa search can go to another provider and use a paid key you have in Pi, such as OpenAI's.
 
 ## Workflow file
 
