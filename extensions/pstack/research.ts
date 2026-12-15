@@ -75,6 +75,8 @@ export function saveReport(root: string, title: string, report: string, now: num
 	const stem = `${new Date(now).toISOString().slice(0, 10)}-${slug}`;
 	for (let n = 1; ; n++) {
 		const file = join(folder, n === 1 ? `${stem}.md` : `${stem}-${n}.md`);
+		// `wx` follows a dangling link on Windows, so any entry that is there, a link too, is a taken name.
+		if (lstatSync(file, { throwIfNoEntry: false })) continue;
 		try {
 			writeFileSync(file, `${report}\n`, { flag: "wx" });
 			return file;

@@ -342,6 +342,26 @@ test("a .pi that is a link is refused before anything is created through it", ()
 	assert.deepEqual(readdirSync(other), [], "no pstack folder was made in the other place");
 });
 
+test("a dangling link at the final name counts as taken, and nothing is written through it", () => {
+	const other = join(dirs.home, "other");
+	mkdirSync(other);
+	mkdirSync(researchDir(), { recursive: true });
+	symlinkSync(join(other, "outside.txt"), join(researchDir(), "2026-12-15-t.md"), "junction");
+	assert.equal(saveReport(dirs.repo, "t", "r", Date.UTC(2026, 11, 15)), join(researchDir(), "2026-12-15-t-2.md"));
+	assert.deepEqual(readdirSync(other), []);
+});
+
+for (const [name, parts] of [[".pi", [".pi"]], [".pi/pstack", [".pi", "pstack"]], [".pi/pstack/research", [".pi", "pstack", "research"]]] as const) {
+	test(`a dangling link at ${name} is refused, and nothing is created at its target`, () => {
+		const missing = join(dirs.home, "missing");
+		const link = join(dirs.repo, ...parts);
+		mkdirSync(join(link, ".."), { recursive: true });
+		symlinkSync(missing, link, "junction");
+		assert.throws(() => saveReport(dirs.repo, "t", "r", 0), /is a link to another place, so nothing was saved\.$/);
+		assert.equal(existsSync(missing), false);
+	});
+}
+
 test("a root that is itself under a link saves normally", () => {
 	const via = join(dirs.home, "via");
 	symlinkSync(dirs.repo, via, "junction");

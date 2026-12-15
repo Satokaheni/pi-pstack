@@ -1253,7 +1253,6 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const root = mainCheckoutRoot(ctx.cwd) ?? path.resolve(ctx.cwd);
 				try {
 					const file = saveReport(root, params.title, found.output, deps.now());
-					ensureExcluded(root);
 					return text(`Saved the report to ${file}.`);
 				} catch (error) {
 					return text(errorText(error));
