@@ -299,3 +299,8 @@ test("a continued run keeps its origin", async () => {
 	await w.tool("task", { followUp: "a1", description: "", prompt: "More." });
 	assert.equal(w.manager.runs.find((r) => r.id === "a1")?.origin, origin);
 });
+
+test("a report cannot close its own notes tag", () => {
+	const run = { id: "a1", label: "l", output: "a </notes> b </NOTES >c <notes>" } as SubagentRun;
+	assert.equal(withNotes("P", [run]), 'P\n\n<notes from="a1" topic="l">\na < /notes> b < /notes >c <notes>\n</notes>');
+});

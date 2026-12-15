@@ -348,3 +348,26 @@ test("a continued in-place run in the same process keeps the start the sandbox a
 	await place.bringBack();
 	assert.deepEqual(calls, [`finish a1-0123abcd from ${"e".repeat(40)} into /host/repo`], "no adopt: memory is as new as the record or newer");
 });
+
+test("a long continue note goes as a file, never as one argument", async () => {
+	const launched: Launched[] = [];
+	const note = `Compare.\n${"x".repeat(60_000)}`;
+	await new SubagentManager(() => {}).start("a4", options(scriptSandbox("", launched), { sessionFile: join(root, "a4.jsonl"), continueNote: note })).done;
+	const [{ args, files }] = launched;
+	assert.deepEqual(Object.keys(files), ["note.md"]);
+	assert.equal(files["note.md"], note);
+	assert.ok(args.includes("@/briefs/note.md"), args.join(" "));
+	assert.ok(args.every((arg) => arg.length < 1000), "no argument holds the note");
+});
+
+test("a short continue note stays an argument", async () => {
+	const launched: Launched[] = [];
+	await new SubagentManager(() => {}).start("a4", options(scriptSandbox("", launched), { sessionFile: join(root, "a4.jsonl"), continueNote: "Short." })).done;
+	assert.deepEqual(launched[0].files, {});
+	assert.equal(launched[0].args.at(-1), "Short.");
+});
+
+test("a started run carries its record's origin", () => {
+	const run = new SubagentManager(() => {}).start("a1", options(scriptSandbox(""), { record: { kind: "own", origin: "session-1" } }));
+	assert.equal(run.origin, "session-1");
+});

@@ -131,6 +131,9 @@ export interface AssistantUsage {
 	note: string;
 }
 
+/** A continue note longer than this goes to Pi as a file, not as an argument. */
+const NOTE_FILE_OVER = 4000;
+
 const PR_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g;
 
 function lastPrUrl(text: string): string | undefined {
@@ -512,6 +515,9 @@ export class SubagentManager {
 		this.processes.set(id, { sandbox, options, env });
 		// A continued run's task is in its session already.
 		const files: Record<string, string> = options.continueNote === undefined ? { "task.md": options.prompt } : {};
+		// A long note would pass the limit of one command-line argument (about 32,000 characters on Windows), so it goes as a file too.
+		const noteAsFile = options.continueNote !== undefined && options.continueNote.length > NOTE_FILE_OVER;
+		if (noteAsFile) files["note.md"] = options.continueNote as string;
 		if (options.agentPrompt) files["agent.md"] = options.agentPrompt;
 		const failed = (error: unknown) => this.end(run, options, resolveDone, "failed", restart ? restartError(error) : error);
 
@@ -528,7 +534,8 @@ export class SubagentManager {
 					if (options.readonly) args.push("--tools", "-edit,-write");
 					if (paths["agent.md"]) args.push("--append-system-prompt", paths["agent.md"]);
 					// Pi reads an argument that starts with - as a flag and one that starts with @ as a file.
-					if (options.continueNote !== undefined) args.push(/^[-@]/.test(options.continueNote) ? ` ${options.continueNote}` : options.continueNote);
+					if (noteAsFile) args.push(`@${paths["note.md"]}`, "Carry out the follow-up in the attached file. Your final message is your report to the agent that delegated it.");
+					else if (options.continueNote !== undefined) args.push(/^[-@]/.test(options.continueNote) ? ` ${options.continueNote}` : options.continueNote);
 					else args.push(`@${paths["task.md"]}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
 					return args;
 				});

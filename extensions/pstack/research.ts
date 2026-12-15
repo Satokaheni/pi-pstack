@@ -31,5 +31,7 @@ export function finishedReport(runs: readonly SubagentRun[], id: string, origin:
 export function withNotes(prompt: string, notes: readonly SubagentRun[]): string {
 	// The label is model-written text inside an attribute: it must not close the tag or the attribute.
 	const topic = (label: string) => label.replace(/["<>\r\n]/g, " ");
-	return prompt + notes.map((run) => `\n\n<notes from="${run.id}" topic="${topic(run.label)}">\n${run.output}\n</notes>`).join("");
+	// A report may quote a web page: nothing in it may close its own tag.
+	const closeSafe = (output: string) => output.replace(/<\/notes/gi, "< /notes");
+	return prompt + notes.map((run) => `\n\n<notes from="${run.id}" topic="${topic(run.label)}">\n${closeSafe(run.output)}\n</notes>`).join("");
 }
