@@ -173,6 +173,7 @@ export function childEnv(id: string, options: SpawnOptions, base: NodeJS.Process
 		PSTACK_RESULT: undefined,
 		PSTACK_STORY: undefined,
 		PSTACK_READONLY_HELPER: undefined,
+		PSTACK_HELPER_TYPE: undefined,
 		...(options.role ? { PSTACK_FORCE_MODEL: options.model ?? "", PSTACK_FORCE_THINKING: options.thinking ?? "" } : {}),
 		...options.env,
 		PSTACK_SUBAGENT_ID: id,

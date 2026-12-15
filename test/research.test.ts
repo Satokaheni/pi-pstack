@@ -1,0 +1,156 @@
+// Deep research: the personas' own tool lists, in the main session that starts them and in their own process.
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { after, beforeEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { limitedTools, WEB_TOOLS } from "../extensions/pstack/research.ts";
+import { childEnv, type SpawnOptions } from "../extensions/pstack/runner.ts";
+import { dirs, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
+
+beforeEach(freshDirs);
+after(removeDirs);
+
+const AGENTS = join(dirname(fileURLToPath(import.meta.url)), "..", "agents");
+const agentFile = (name: string): string => readFileSync(join(AGENTS, `${name}.md`), "utf8");
+const LIMITED = (type: string) => ({ PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: type });
+const toolCall = (toolName: string, input: Record<string, unknown> = {}) => ({ type: "tool_call", toolName, toolCallId: "t", input });
+
+/** A subagent's own process, started with this environment; its Pi also has the web tools and an MCP tool. */
+async function helperProcess(env: Record<string, string>) {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"orchestratorAllowTools":["mcp_search"]}');
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a1", PSTACK_DEPTH: "1" }, env);
+	const w = setup();
+	for (const name of [...WEB_TOOLS, "mcp_search"]) (w.pi as { registerTool(t: { name: string }): void }).registerTool({ name });
+	await w.start();
+	/** Why a call of this tool is blocked; undefined when it runs. */
+	const blocked = async (name: string, input?: Record<string, unknown>): Promise<string | undefined> =>
+		((await w.emit("tool_call", toolCall(name, input), w.ctx)) as { block: boolean; reason: string } | undefined)?.reason;
+	const prompt = async (): Promise<string> => {
+		const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+		await w.emit("before_agent_start", event, w.ctx);
+		return event.systemPromptOptions.sections.pstack;
+	};
+	return { ...w, blocked, prompt };
+}
+
+// ---- the tool list of an agent file ----
+
+test("an agent file's tools list keeps only read-only and web tools", () => {
+	assert.deepEqual(limitedTools("---\nname: x\ntools: [read, web_search, bash, write, task, nonsense]\n---\nhi"), ["read", "web_search"]);
+	assert.equal(limitedTools("---\nname: x\n---\nhi"), undefined);
+	assert.deepEqual(limitedTools("---\nname: x\ntools: []\n---\nhi"), [], "an empty list is still a limit");
+});
+
+test("the packaged personas have the tools the design gives them", () => {
+	assert.deepEqual(limitedTools(agentFile("researcher")), ["read", "grep", "find", "ls", "web_search", "fetch_content", "get_search_content"]);
+	assert.deepEqual(limitedTools(agentFile("report-writer")), ["read", "grep", "find", "ls"]);
+	for (const name of ["poteto-agent", "comment-sicko"]) assert.equal(limitedTools(agentFile(name)), undefined);
+});
+
+// ---- starting one ----
+
+test("a researcher is a read-only helper in both modes", async () => {
+	const { start, tool, command, manager } = setup();
+	await start();
+	await tool("task", { description: "topic one", prompt: "p", subagent_type: "researcher" });
+	await tool("task", { description: "look", prompt: "p" });
+	await command("orchestrator", "off");
+	await tool("task", { description: "topic two", prompt: "p", subagent_type: "pstack:researcher", readonly: false });
+	await tool("task", { description: "persona", prompt: "p", subagent_type: "poteto-agent" });
+	const [first, general, second, persona] = manager.started;
+	for (const run of [first, second]) {
+		assert.equal(run.readonly, true);
+		assert.deepEqual(run.env, LIMITED("researcher"));
+	}
+	assert.deepEqual(general.env, { PSTACK_READONLY_HELPER: "1" });
+	assert.equal(persona.readonly, false);
+	assert.equal(persona.env, undefined, "an agent without a tools list runs as before");
+});
+
+test("a researcher takes no worktree", async () => {
+	const { start, tool, command, manager } = setup();
+	await start();
+	const params = { description: "topic", prompt: "p", subagent_type: "researcher", worktree: true };
+	assert.equal(await tool("task", params), "A researcher only reads, so it takes no worktree.");
+	await command("orchestrator", "off");
+	assert.equal(await tool("task", params), "A researcher only reads, so it takes no worktree.");
+	assert.equal(manager.started.length, 0);
+});
+
+test("a researcher without the web package is refused with the install command", async () => {
+	const { start, tool, manager, extraTools } = setup();
+	await start();
+	const params = { description: "topic", prompt: "p", subagent_type: "researcher" };
+	extraTools.splice(0, extraTools.length, "web_search");
+	assert.match(await tool("task", params), /needs the web tools fetch_content, get_search_content, from /, "only the missing ones are named");
+	extraTools.length = 0;
+	const refused = await tool("task", params);
+	assert.match(refused, /pi install npm:pi-web-access@0\.48\.0/);
+	assert.equal(
+		refused,
+		'The researcher subagent needs the web tools web_search, fetch_content, get_search_content, from npm:pi-web-access@0.48.0. Ask the user to run "pi install npm:pi-web-access@0.48.0" and restart Pi; never install it yourself.',
+	);
+	assert.equal(manager.started.length, 0);
+	await tool("task", { description: "report", prompt: "p", subagent_type: "report-writer" });
+	assert.deepEqual(manager.started[0].env, LIMITED("report-writer"));
+});
+
+test("a follow-up keeps a researcher's tools", async () => {
+	const w = setup();
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.tool("task", { description: "topic", prompt: "p", subagent_type: "researcher" });
+	const report = w.nextMessage();
+	w.manager.finish("a1", undefined);
+	await report;
+	mkdirSync(join(dirs.repo, ".pi", "pstack", "sessions"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "sessions", "a1.jsonl"), "{}\n");
+	assert.match(await w.tool("task", { followUp: "a1", description: "", prompt: "And since 2025?" }), /^Sent the follow-up/);
+	const [first, second] = w.manager.started;
+	assert.deepEqual(first.env, LIMITED("researcher"));
+	assert.deepEqual(second.env, first.env);
+	assert.equal(second.readonly, true);
+});
+
+test("a subagent never inherits the helper type of the process that starts it", () => {
+	const options = { label: "l", agent: "general", prompt: "", cwd: ".", readonly: true, background: false, depth: 1 } as unknown as SpawnOptions;
+	assert.equal(childEnv("a2", options, LIMITED("researcher"), "/empty").PSTACK_HELPER_TYPE, undefined);
+	assert.equal(childEnv("a2", { ...options, env: LIMITED("report-writer") }, LIMITED("researcher"), "/empty").PSTACK_HELPER_TYPE, "report-writer");
+});
+
+// ---- its own process ----
+
+test("a researcher process keeps its own tools only", async () => {
+	const { blocked, active, prompt } = await helperProcess(LIMITED("researcher"));
+	for (const name of ["read", "grep", "find", "ls", ...WEB_TOOLS, "report_step"]) assert.equal(await blocked(name), undefined, name);
+	const reason = "You are a researcher helper: your only tools are read, grep, find, ls, web_search, fetch_content, get_search_content, report_step. Your final message is your report.";
+	assert.equal(await blocked("bash", { command: "ls" }), reason);
+	for (const name of ["task", "task_control", "write", "edit", "mcp_search"]) assert.equal(await blocked(name), reason, name);
+	assert.deepEqual(active().sort(), ["fetch_content", "find", "get_search_content", "grep", "ls", "read", "report_step", "web_search"]);
+	const text = await prompt();
+	assert.ok(text.includes(reason));
+	assert.ok(!text.includes("You are a read-only helper"));
+});
+
+test("other helpers get no web tools", async () => {
+	const general = await helperProcess({ PSTACK_READONLY_HELPER: "1" });
+	assert.match((await general.blocked("web_search")) ?? "", /^You are a read-only helper/);
+	assert.equal(await general.blocked("bash", { command: "ls" }), undefined);
+	assert.equal(await general.blocked("mcp_search"), undefined, "orchestratorAllowTools still adds to a general helper");
+	const writer = await helperProcess(LIMITED("report-writer"));
+	for (const name of WEB_TOOLS) assert.match((await writer.blocked(name)) ?? "", /^You are a report-writer helper/, name);
+	assert.equal(await writer.blocked("read"), undefined);
+});
+
+test("a helper type that names no packaged agent with a tools list keeps only report_step", async () => {
+	// A project's own agent file never sets the list.
+	mkdirSync(join(dirs.repo, ".pi", "pstack", "agents"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "agents", "gone.md"), "---\nname: gone\ntools: [read, web_search]\n---\nhi\n");
+	for (const type of ["gone", "../agents/researcher", "poteto-agent", ""]) {
+		const { active, blocked } = await helperProcess(LIMITED(type));
+		assert.deepEqual(active(), ["report_step"], type);
+		assert.ok(await blocked("read"), type);
+	}
+});

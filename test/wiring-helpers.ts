@@ -9,6 +9,7 @@ import { startEpic, type EpicState, type StoryState } from "../extensions/pstack
 import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import pstack, { type PstackDeps } from "../extensions/pstack/index.ts";
 import type { CommandResult, OpenPrOptions } from "../extensions/pstack/mechanics.ts";
+import { WEB_TOOLS } from "../extensions/pstack/research.ts";
 import { SubagentManager, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
 import { PlainSandbox } from "../extensions/pstack/sandbox.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
@@ -32,6 +33,8 @@ export function fakePi() {
 	const messages: string[] = [];
 	const waiting: ((text: string) => void)[] = [];
 	let active = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+	/** Tools of other extensions: getAllTools() names them beside the registered ones. Empty it for a Pi without the web package. */
+	const extraTools: string[] = [...WEB_TOOLS];
 	/** What the extension emitted on pi.events, in order. */
 	const emitted: { event: string; data: unknown }[] = [];
 	const api: Record<string, unknown> = {
@@ -43,6 +46,7 @@ export function fakePi() {
 		registerCommand: (name: string, options: unknown) => commands.set(name, options),
 		on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 		getActiveTools: () => [...active],
+		getAllTools: () => [...tools.keys(), ...extraTools].map((name) => ({ name })),
 		setActiveTools: (names: string[]) => {
 			active = [...names];
 			activeCalls.push([...names]);
@@ -74,7 +78,7 @@ export function fakePi() {
 				resolve(text);
 			});
 		});
-	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log, emitted };
+	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log, emitted, extraTools };
 }
 
 /** Starts no process: each run waits until the test finishes it. Tells the journal as the real manager does. */
@@ -167,7 +171,7 @@ export function freshDirs(): void {
 	mkdirSync(dirs.home);
 	mkdirSync(dirs.wt);
 	git(dirs.repo, "init", "-q");
-	for (const name of ["PSTACK_STAGE", "PSTACK_RESULT", "PSTACK_SUBAGENT_MODEL", "PSTACK_SUBAGENT_ID", "PSTACK_DEPTH", "PSTACK_READONLY_HELPER", "PSTACK_ROLE", "PSTACK_STORY", "PSTACK_FORCE_MODEL", "PSTACK_FORCE_THINKING"]) {
+	for (const name of ["PSTACK_STAGE", "PSTACK_RESULT", "PSTACK_SUBAGENT_MODEL", "PSTACK_SUBAGENT_ID", "PSTACK_DEPTH", "PSTACK_READONLY_HELPER", "PSTACK_HELPER_TYPE", "PSTACK_ROLE", "PSTACK_STORY", "PSTACK_FORCE_MODEL", "PSTACK_FORCE_THINKING"]) {
 		delete process.env[name];
 	}
 }

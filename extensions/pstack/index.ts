@@ -45,6 +45,7 @@ import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
+import { limitedTools, WEB_PACKAGE, WEB_TOOLS } from "./research.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -79,15 +80,27 @@ const AGENTS_DIR = path.join(PKG_DIR, "agents");
 /** What a subagent is told after a /reload restarts it at a safe break, continuing its session. */
 const REFRESH_NOTE = "Your skills, agent instructions or project context were updated. Carry on from where you were.";
 
-/** A packaged agent's prompt: its file without the frontmatter. */
-function readAgent(name: string): string {
-	return fs.readFileSync(path.join(AGENTS_DIR, `${name}.md`), "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
+interface PackagedAgent {
+	/** Its file without the frontmatter. */
+	prompt: string;
+	/** The only tools its subagent gets besides report_step; undefined when its file names none. */
+	tools?: string[];
 }
 
-function loadAgents(): Map<string, string> {
-	const agents = new Map<string, string>();
+function readAgent(name: string): PackagedAgent {
+	const file = fs.readFileSync(path.join(AGENTS_DIR, `${name}.md`), "utf8");
+	return { prompt: file.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim(), tools: limitedTools(file) };
+}
+
+function loadAgents(): Map<string, PackagedAgent> {
+	const agents = new Map<string, PackagedAgent>();
 	for (const file of fs.existsSync(AGENTS_DIR) ? fs.readdirSync(AGENTS_DIR) : []) {
-		if (file.endsWith(".md")) agents.set(file.slice(0, -3), readAgent(file.slice(0, -3)));
+		if (!file.endsWith(".md")) continue;
+		try {
+			agents.set(file.slice(0, -3), readAgent(file.slice(0, -3)));
+		} catch {
+			// An unreadable file defines no agent. A throw here would unload pstack, and a helper's limits with it.
+		}
 	}
 	return agents;
 }
@@ -99,7 +112,7 @@ function loadAgents(): Map<string, string> {
 function agentSource(id: string, name: string, link: PiLink | undefined): () => string | undefined {
 	return () => {
 		try {
-			return readAgent(name);
+			return readAgent(name).prompt;
 		} catch (error) {
 			link?.log(`pstack: run ${id} keeps its ${name} prompt; its agent file could not be read again: ${errorText(error)}`);
 			return undefined;
@@ -356,6 +369,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const resultKind = resultKindOfRun(process.env);
 	// A role-less task spawned in orchestrator mode: the orchestrator's limits apply here and to every task it spawns.
 	const readonlyHelper = process.env.PSTACK_READONLY_HELPER === "1";
+	// A helper whose agent file has its own tool list: that list is all it gets, whatever the mode or workflow.json says.
+	const helperType = process.env.PSTACK_HELPER_TYPE;
 	const agents = loadAgents();
 	// What the user's git, ssh and gh config was at load: pstack's credentialed calls stop if an agent changes it.
 	captureUserConfig();
@@ -390,8 +405,21 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		return core;
 	};
 	const orchestrator = (): Orchestrator => requireCore().orchestrator;
-	// A read-only role run (the rubber duck) keeps its submit_result.
-	let helperTools = readonlyHelper ? new Set<string>([...ORCHESTRATOR_TOOLS, "report_step", ...(resultKind ? ["submit_result"] : [])]) : undefined;
+	let helperTools: Set<string> | undefined;
+	let helperReason = HELPER_REASON;
+	if (helperType !== undefined) {
+		// A type that is no packaged agent with a list keeps only report_step, never a wider set.
+		helperTools = new Set([...(agents.get(helperType)?.tools ?? []), "report_step"]);
+		helperReason = `You are a ${helperType} helper: your only tools are ${[...helperTools].join(", ")}. Your final message is your report.`;
+	} else if (readonlyHelper) {
+		// A read-only role run (the rubber duck) keeps its submit_result.
+		helperTools = new Set([...ORCHESTRATOR_TOOLS, "report_step", ...(resultKind ? ["submit_result"] : [])]);
+	}
+	/** The environment that limits a helper's process: an agent with its own tool list always has one, another only when `restricted`. */
+	const helperEnv = (agent: string, restricted: boolean): Record<string, string> | undefined => {
+		if (agents.get(agent)?.tools) return { PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: agent };
+		return restricted ? { PSTACK_READONLY_HELPER: "1" } : undefined;
+	};
 	let todos: TodoItem[] = [];
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
@@ -461,9 +489,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				model: record.model,
 				thinking: record.thinking,
 				readonly: record.readonly,
-				env: record.readonlyHelper ? { PSTACK_READONLY_HELPER: "1" } : undefined,
+				env: helperEnv(record.agent, record.readonlyHelper),
 				background: true,
-				agentPrompt: general ? undefined : agents.get(record.agent),
+				agentPrompt: general ? undefined : agents.get(record.agent)?.prompt,
 				agentSource: general ? undefined : agentSource(record.id, record.agent, made.link),
 				worktree,
 				depth,
@@ -691,11 +719,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			return;
 		}
 		if (helperTools) {
-			try {
-				const allow = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
-				helperTools = new Set([...helperTools, ...allow]);
-			} catch {
-				// A bad workflow.json keeps the read-only set.
+			if (helperType === undefined) {
+				try {
+					const allow = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
+					helperTools = new Set([...helperTools, ...allow]);
+				} catch {
+					// A bad workflow.json keeps the read-only set.
+				}
 			}
 			const allowed = helperTools;
 			pi.setActiveTools(pi.getActiveTools().filter((name) => allowed.has(name)));
@@ -730,7 +760,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		if (helperTools) {
 			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
-			return toolBlocked(event.toolName, command, helperTools) ? { block: true, reason: HELPER_REASON } : undefined;
+			return toolBlocked(event.toolName, command, helperTools) ? { block: true, reason: helperReason } : undefined;
 		}
 		const blocked = core?.orchestrator.toolCall(event);
 		if (blocked) return blocked;
@@ -872,7 +902,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				`You run the ${stage ?? resultKind} step as role ${process.env.PSTACK_ROLE ?? "unknown"}${story}. End by calling submit_result once with your result. The extension reads only submit_result: a run without it counts as no result.`,
 			);
 		}
-		if (helperTools) lines.push("", HELPER_REASON);
+		if (helperTools) lines.push("", helperReason);
 		if (core) lines.push(...core.orchestrator.promptLines());
 		if (core?.orchestrator.mode) {
 			const epic = core.orchestrator.snapshot()?.state;
@@ -952,14 +982,25 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const forcedModel = process.env.PSTACK_FORCE_MODEL;
 				const roleRun = resultKind !== undefined;
 				if ((roleRun || forcedModel !== undefined) && (params.model !== undefined || params.worktree)) return text(ROLE_HELPER_REASON);
-				// In orchestrator mode, in its helpers and in role runs, a task without role is a read-only helper.
-				const restricted = readonlyHelper || roleRun || core?.orchestrator.mode === true;
+				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
+				const general = ["generalPurpose", "general-purpose", "general"].includes(type);
+				const ownTools = general ? undefined : agents.get(type)?.tools;
+				if (ownTools) {
+					if (params.worktree) return text(`A ${type} only reads, so it takes no worktree.`);
+					const here = new Set(pi.getAllTools().map((tool) => tool.name));
+					const missing = WEB_TOOLS.filter((name) => ownTools.includes(name) && !here.has(name));
+					if (missing.length > 0) {
+						return text(
+							`The ${type} subagent needs the web tools ${missing.join(", ")}, from ${WEB_PACKAGE}. Ask the user to run "pi install ${WEB_PACKAGE}" and restart Pi; never install it yourself.`,
+						);
+					}
+				}
+				// In orchestrator mode, in its helpers and in role runs, a task without role is a read-only helper. An agent with its own tool list always is.
+				const restricted = readonlyHelper || roleRun || core?.orchestrator.mode === true || ownTools !== undefined;
 				if (restricted && params.worktree) {
 					return text("A task without role is a read-only helper here, so it takes no worktree. Run the step with role, or ask the user to type /orchestrator off.");
 				}
 				const manager = runs();
-				const type = (params.subagent_type ?? "generalPurpose").replace(/^pstack:/, "");
-				const general = ["generalPurpose", "general-purpose", "general"].includes(type);
 				if (!general && !agents.has(type)) {
 					return text(`Unknown subagent_type "${type}". Use generalPurpose or one of: ${[...agents.keys()].join(", ")}.`);
 				}
@@ -1022,9 +1063,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					thinking: choice.thinking,
 					modelNote: choice.note,
 					readonly: restricted || (params.readonly ?? false),
-					env: restricted ? { PSTACK_READONLY_HELPER: "1" } : undefined,
+					env: helperEnv(type, restricted),
 					background,
-					agentPrompt: general ? undefined : agents.get(type),
+					agentPrompt: general ? undefined : agents.get(type)?.prompt,
 					agentSource: general ? undefined : agentSource(id, type, core?.link),
 					worktree,
 					depth,
