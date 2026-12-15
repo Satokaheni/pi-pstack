@@ -191,10 +191,10 @@ pstack saves each subagent's conversation, so a restart or a reload doesn't lose
 
 ### After Pi quits
 
-When Pi quits, a running subagent is cut off. It isn't dismissed. On the next start, pstack offers each cut-off subagent with three choices: continue, dismiss or later.
+When Pi quits, a running subagent is cut off. It isn't dismissed. On the next start, pstack offers each cut-off subagent with three choices: continue, dismiss or later. A role whose story has moved past its step is offered only dismiss or later.
 
 - Continue starts it again from its saved conversation, with the same id, model and environment.
-- Dismiss gives it up. For an epic role, the orchestrator then starts a fresh one.
+- Dismiss gives it up. For an epic role, the orchestrator is told, and it can start a fresh one.
 - Later leaves it cut off. Esc means later.
 
 Nothing is continued automatically. Only the window that drives the epic is offered its roles. Your own runs (not epic roles) are offered only in the conversation that started them.
@@ -215,7 +215,7 @@ If `runs.json` or a role file can't be read, pstack dismisses nothing and warns 
 
 ### Refresh
 
-`/reload` and `/refresh` mark each running subagent. A marked subagent shows `refresh pending` on the dashboard. At its next safe break it stops and continues from its saved conversation, with the current skills, agent files and project context. A safe break is the end of a turn that ran tools. A run that finishes first isn't restarted. A long test run delays the refresh until it ends.
+`/reload` and `/refresh` mark each running subagent that saves its session. A marked subagent shows `refresh pending` on the dashboard. At its next safe break it stops and continues from its saved conversation, with the current skills, agent files and project context. A safe break is the end of a turn that ran tools. A run that finishes first isn't restarted. A long test run delays the refresh until it ends.
 
 pstack says: `Refreshing <n> subagents at their next safe break.` If the agent image is out of date, it adds: `Extension and Pi changes apply after you restart Pi.`
 
@@ -223,7 +223,7 @@ Only skills, agent files and project context refresh. A new Pi version or extens
 
 ### Several Pi windows
 
-Only one Pi window drives an epic. Other windows show it read-only, as `epic <name> is driven by another Pi window`, and refuse epic commands. A window takes over an epic when its owner's heartbeat is more than 120 s stale. A window that has just woken from sleep waits 45 s before it takes over.
+Only one Pi window drives an epic. Other windows show it read-only, as `epic <name> is driven by another Pi window`, and refuse epic commands. A window takes over an epic when its owner's heartbeat is more than 120 s old or its process has exited. For 45 s after a window wakes from sleep, a stale owner whose process is still running is not taken over.
 
 ## Workflow file
 
