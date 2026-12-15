@@ -32,7 +32,10 @@ export function fakePi() {
 	const messages: string[] = [];
 	const waiting: ((text: string) => void)[] = [];
 	let active = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+	/** What the extension emitted on pi.events, in order. */
+	const emitted: { event: string; data: unknown }[] = [];
 	const api: Record<string, unknown> = {
+		events: { emit: (event: string, data: unknown) => emitted.push({ event, data }), on: () => () => {} },
 		registerTool: (tool: { name: string }) => {
 			tools.set(tool.name, tool);
 			if (!active.includes(tool.name)) active.push(tool.name);
@@ -71,7 +74,7 @@ export function fakePi() {
 				resolve(text);
 			});
 		});
-	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log };
+	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log, emitted };
 }
 
 /** Starts no process: each run waits until the test finishes it. Tells the journal as the real manager does. */

@@ -221,6 +221,10 @@ pstack says: `Refreshing <n> subagents at their next safe break.` If the agent i
 
 Only skills, agent files and project context refresh. A new Pi version or extension needs a full restart of Pi. A run that the isolation policy now refuses is not refreshed. In a container, edited skills in `~/.pi/agent/skills` and `~/.agents/skills` reach runs through the read-only mounts. Package skills come from the image.
 
+### herdr
+
+If you run Pi in herdr, its pane shows as blocked while pstack waits on you. That is while a Pi question box is open, and while the epic waits for `/approve`, a stuck story waits for `/story`, or a cut-off role waits for your choice (`/resume-agents`). The pane's label says which. pstack only emits `herdr:blocked` events on Pi's event bus, and herdr's Pi integration decides what to show. Only the window that drives the epic holds its label, and subagents hold none. pstack never runs herdr or touches its socket.
+
 ### Several Pi windows
 
 Only one Pi window drives an epic. Other windows show it read-only, as `epic <name> is driven by another Pi window`, and refuse epic commands. A window takes over an epic when its owner's heartbeat is more than 120 s old or its process has exited. For 45 s after a window wakes from sleep, a stale owner whose process is still running is not taken over.

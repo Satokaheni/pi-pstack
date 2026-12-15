@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Ducks } from "./duck.ts";
+import type { HerdrBlocked } from "./herdr.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 import { newInstanceId, type Owner } from "./owners.ts";
 import type { Resume } from "./resume.ts";
@@ -86,6 +87,8 @@ export interface Core {
 	stopOwner: () => void;
 	/** The runs a restart cut off, from the run record in the main checkout. None outside git or in a subagent's Pi. */
 	resume?: Resume;
+	/** What herdr is told is blocked on the user. Made by the main session with a TUI, so a core of an older pstack has none. */
+	herdr?: HerdrBlocked;
 	/** The offer of cut-off runs under way, if any. It never rejects. */
 	resuming?: Promise<unknown>;
 }

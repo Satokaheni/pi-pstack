@@ -28,6 +28,7 @@ import {
 	type TodoItem,
 } from "./dashboard.ts";
 import { type Core, cores, PiLink, processOwner } from "./core.ts";
+import { HerdrBlocked, isHerdrBlocked } from "./herdr.ts";
 import { workflowBrief } from "./briefs.ts";
 import { captureUserConfig, emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
@@ -591,6 +592,26 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		ui?.notify(`Refreshing ${count} subagents at their next safe break.${restart}`, "info");
 	};
 
+	/**
+	 * What herdr is told is blocked on the user, kept on the core so it survives a /reload; it emits through the core's live
+	 * Pi, never the one it was made with. Only the main session in a TUI makes one: a subagent or a session in the sandbox
+	 * has no pane for herdr to show. A core made by an older pstack has none, so one is made by shape.
+	 */
+	const herdrOf = (made: Core, hasUI: boolean): HerdrBlocked | undefined => {
+		if (isHerdrBlocked(made.herdr)) return made.herdr;
+		if (!hasUI || subagentId || process.env.PSTACK_IN_SANDBOX === "1") return undefined;
+		made.herdr = new HerdrBlocked((event, data) => made.link.call("a herdr event", (live) => live.events.emit(event, data)));
+		return made.herdr;
+	};
+
+	pi.on("ui_prompt_start", async (event) => {
+		if (core && isHerdrBlocked(core.herdr)) core.herdr.prompt(true, (event as { title?: string }).title);
+	});
+
+	pi.on("ui_prompt_end", async () => {
+		if (core && isHerdrBlocked(core.herdr)) core.herdr.prompt(false);
+	});
+
 	pi.on("session_start", async (event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;
 		for (const entry of ctx.sessionManager.getEntries()) {
@@ -606,6 +627,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			if (found) found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
 			core = found ?? newCore(key, root);
 			core.link.bind(pi);
+			// A /reload starts herdr's count again at zero: say what is still held before anything changes it.
+			const herdr = herdrOf(core, ctx.hasUI);
+			if (found && herdr && event.reason === "reload") herdr.replay();
+			core.orchestrator.onWaiting = herdr ? (label) => herdr.waiting(label) : undefined;
 			manager = core.manager;
 			if (!dashboard) mount(manager);
 			const live = core;
@@ -628,6 +653,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				// In the background, once the session's sandbox is chosen: Pi's startup does not wait on the user's answers.
 				if (resume && event.reason !== "reload") live.resuming = resume.startup(ui, sessionId);
 			}
+			// A core made by an older pstack has no waiting(): it holds no label.
+			herdr?.waiting(typeof live.orchestrator.waiting === "function" ? live.orchestrator.waiting() : undefined);
 			dashboard?.refresh();
 			return;
 		}
@@ -769,6 +796,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		ui = undefined;
 		if (core) {
 			core.orchestrator.onChange = undefined;
+			core.orchestrator.onWaiting = undefined;
 			core.link.unbind(pi);
 			core.orchestrator.detach();
 			core = undefined;

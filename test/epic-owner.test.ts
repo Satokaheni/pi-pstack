@@ -488,3 +488,31 @@ test("a takeover keeps the dead owner's cut-off roles waiting and offers them", 
 	assert.deepEqual(saved.cutOff, ["a3"]);
 	assert.equal(offers.length, 1, "the same offer as at startup, for the roles");
 });
+
+test("only the window that drives the epic holds the waiting label", async () => {
+	saveSmall({ stage: "code" }, { phase: "awaiting-approval", approved: false });
+	const label = "epic Version endpoint: waiting for /approve";
+	let aSees = (_o: Owner): boolean => true;
+	const a = window(A, (o) => aSees(o));
+	const heldA: (string | undefined)[] = [];
+	a.orchestrator.onWaiting = (text) => heldA.push(text);
+	await a.orchestrator.sessionStart(a.ctx);
+	assert.equal(heldA.at(-1), label);
+	// The second window reads the epic and holds nothing.
+	let aAlive = true;
+	const b = window(B, (o) => o.instance === A.instance && aAlive);
+	const heldB: (string | undefined)[] = [];
+	b.orchestrator.onWaiting = (text) => heldB.push(text);
+	await b.orchestrator.sessionStart(b.ctx);
+	assert.equal(b.orchestrator.ownsEpic(), false);
+	assert.deepEqual(heldB.filter((text) => text !== undefined), []);
+	// It takes the epic over once the first window stops: the label moves with it.
+	aAlive = false;
+	b.clock.now += HEARTBEAT_MS;
+	assert.equal(b.orchestrator.ownsEpic(), true);
+	assert.equal(heldB.at(-1), label);
+	aSees = (o) => o.instance === B.instance;
+	a.clock.now += HEARTBEAT_MS;
+	assert.equal(a.orchestrator.ownsEpic(), false);
+	assert.equal(heldA.at(-1), undefined);
+});

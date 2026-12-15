@@ -63,6 +63,22 @@ function busyPorts(state: EpicState): Set<number> {
 	return new Set(ports);
 }
 
+/**
+ * What the epic waits on the user for, as a label for herdr's blocked state: /approve, a stuck story's /story, or the
+ * choice for a cut-off role (/resume-agents). The first that applies, in that order. Undefined when nothing waits on the user.
+ */
+export function waitingOnUser(state: EpicState, auto: boolean): string | undefined {
+	if (state.phase === "done") return undefined;
+	const name = `epic ${state.name}`;
+	if (state.phase === "awaiting-approval" && !state.approved && !auto && !planPending(state)) return `${name}: waiting for /approve`;
+	const stuck = state.order.find((id) => state.stories[id].stage === "stuck");
+	if (stuck !== undefined) return `${name}: story ${stuck} is stuck, waiting for /story`;
+	if (state.cutOff?.length) return `${name}: ${waitingOnCutOff(state, stepForPhase(state, state.phase)?.id ?? state.phase, undefined)}`;
+	const cut = state.order.find((id) => state.stories[id].cutOff?.length);
+	if (cut !== undefined) return `${name}: ${waitingOnCutOff(state, state.stories[cut].stage, cut)}`;
+	return undefined;
+}
+
 /** What the orchestrator can spawn now, what waits, and why. */
 export function nextSteps(board: Board): string {
 	const { state, config, auto } = board;

@@ -49,7 +49,7 @@ import { ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
 import { claimEpic, HEARTBEAT_MS, type Owner, ownerAlive, pidAlive } from "./owners.ts";
 import type { ExtraPrs } from "./pr-state.ts";
 import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts";
-import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
+import { nextSteps, planPending, spawnProblem, stepsOfRole, waitingOnUser, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
 import { choicesFor, cutOffIds, placeProblem, restartNote } from "./resume.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
@@ -143,6 +143,8 @@ export class Orchestrator {
 	mode = true;
 	/** Called after the epic, auto mode or orchestrator mode changes, so the dashboard redraws. Set by the live session. */
 	onChange: (() => void) | undefined;
+	/** Called with what the epic waits on the user for (waiting()) each time the epic, auto mode or ownership changes. Set by the live session. */
+	onWaiting: ((label: string | undefined) => void) | undefined;
 	private mainRoot: string | undefined;
 	/** The session's own checkout: a linked worktree's folder, or the main checkout. */
 	private sessionRoot: string | undefined;
@@ -447,6 +449,17 @@ export class Orchestrator {
 		} catch {
 			// A dashboard redraw must not break the orchestrator.
 		}
+		try {
+			this.onWaiting?.(this.waiting());
+		} catch {
+			// Neither must telling herdr.
+		}
+	}
+
+	/** What the epic waits on the user for (waitingOnUser), or undefined. A window that does not drive the epic waits on nothing. */
+	waiting(): string | undefined {
+		const epic = this.epic;
+		return epic && !this.readOnly() ? waitingOnUser(epic, this.auto()) : undefined;
 	}
 
 	// ---- ownership ----
