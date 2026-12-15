@@ -499,15 +499,11 @@ export class Orchestrator {
 		if (!this.ownsEpic() || this.epic !== shown) this.changed();
 	}
 
-	/** Saves the epic. In auto mode an epic awaiting approval is approved first. Returns notes for the orchestrator. */
-	private commit(state: EpicState): string[] {
-		return this.save(state).notes;
-	}
-
 	/**
-	 * commit, saying whether state.json was written. Only the window that drives the epic saves it, asked afresh each time.
-	 * A claim made just now took the epic over and loaded state.json afresh, so state built from before is not saved over it.
-	 * A refused save's note says so; the caller must not act on the state it did not save.
+	 * Saves the epic, saying whether state.json was written. In auto mode an epic awaiting approval is approved first.
+	 * Only the window that drives the epic saves it, asked afresh each time. A claim made just now took the epic over and
+	 * loaded state.json afresh, so state built from before is not saved over it. A refused save's note says so; the
+	 * caller must not act on the state it did not save, nor report it as done.
 	 */
 	private save(state: EpicState): { notes: string[]; saved: boolean } {
 		const driving = this.drives === state.slug;
@@ -638,11 +634,16 @@ export class Orchestrator {
 		const paused = this.sandboxProblem();
 		if (paused) {
 			// Saved with its lost runs cleared; what was due stays due until the epic can run.
-			const notes = this.commit(this.epic);
-			this.ui?.notify([`pstack: epic "${this.epic.name}" is paused: ${paused}`, ...notes].join("\n"), "warning");
+			const { notes, saved } = this.save(this.epic);
+			this.ui?.notify(saved ? [`pstack: epic "${this.epic.name}" is paused: ${paused}`, ...notes].join("\n") : notes.join("\n"), "warning");
 			return;
 		}
-		const notes = this.commit(this.epic);
+		const { notes, saved } = this.save(this.epic);
+		if (!saved) {
+			// Not saved: nothing that was due is redone here.
+			this.ui?.notify(notes.join("\n"), "warning");
+			return;
+		}
 		const epic = this.epic;
 		const effects: Effect[] = [];
 		for (const id of epic.order) {
@@ -775,7 +776,9 @@ export class Orchestrator {
 		const paused = this.sandboxProblem();
 		if (paused) return paused;
 
-		const notes = this.epic.phase === "awaiting-approval" ? this.commit(this.epic) : [];
+		const approved = this.epic.phase === "awaiting-approval" ? this.save(this.epic) : { notes: [], saved: true };
+		if (!approved.saved) return approved.notes.join("\n");
+		const notes = approved.notes;
 		const story = params.story;
 		const check = checkSpawn(this.epic, config, stage, story, this.auto());
 		if (!check.ok) return [...notes, check.reason].join("\n");
@@ -872,7 +875,14 @@ export class Orchestrator {
 			record: { kind: "role", epic: state.slug, story, stage },
 		});
 		this.roleRuns.set(id, { role: role.name, stage, story });
-		notes.push(...this.commit(state));
+		const recorded = this.save(state);
+		if (!recorded.saved) {
+			// The spawn was not recorded, so the run must not go on.
+			this.roleRuns.delete(id);
+			this.manager.stop(id);
+			return giveUp(recorded.notes.join("\n"));
+		}
+		notes.push(...recorded.notes);
 
 		const what = `${role.name} (${stage}${story === undefined ? "" : `, story ${story}`})`;
 		const where = worktree ? ` in ${worktree.dir} on branch ${worktree.branch}` : "";
@@ -921,8 +931,8 @@ export class Orchestrator {
 		this.roleRuns.delete(run.id);
 		const at = story === undefined ? undefined : step.state.stories[story]?.stage;
 		if (at === "dropped" || at === "blocked") {
-			this.commit(step.state);
-			return undefined;
+			const { notes, saved } = this.save(step.state);
+			return saved ? undefined : notes;
 		}
 		const { notes, saved } = this.save(step.state);
 		lines.push(...notes);
@@ -1042,11 +1052,13 @@ export class Orchestrator {
 				if (!this.epic) return "No active epic.";
 				if (elsewhere) return elsewhere;
 				if (params.story === undefined || params.risky === undefined) return "flag_risky needs story and risky.";
+				let flagged: { notes: string[]; saved: boolean };
 				try {
-					this.commit(setRisky(this.epic, params.story, params.risky));
+					flagged = this.save(setRisky(this.epic, params.story, params.risky));
 				} catch (error) {
 					return errorText(error);
 				}
+				if (!flagged.saved) return flagged.notes.join("\n");
 				if (!params.risky) return `Story ${params.story} is no longer flagged risky.`;
 				const size = this.epic.size;
 				const risky = this.epic.steps.story.filter((step) => step.when === "risky" && appliesTo(step, size, true));
@@ -1081,7 +1093,9 @@ export class Orchestrator {
 		// A new epic is this window's from the start: claiming it is no takeover.
 		this.drives = state.slug;
 		if (!this.owns(state.slug)) return `Refused: no epic was started. ${drivenElsewhere(state)}.`;
-		const notes = this.commit(state);
+		const started = this.save(state);
+		if (!started.saved) return `Refused: no epic was started. ${started.notes.join(" ")}`;
+		const notes = started.notes;
 		const sizeNote: Record<EpicSize, string> = {
 			tiny: "Story s1 starts at code: no plan, no proof, no approval.",
 			small: "Story s1 starts at the implementation plan; after its review, report it and wait for /approve.",
@@ -1111,11 +1125,16 @@ export class Orchestrator {
 	approveCommand(ctx: ExtensionContext): void {
 		const state = this.requireEpic(ctx);
 		if (!state) return;
-		let notes: string[];
+		let result: { notes: string[]; saved: boolean };
 		try {
-			notes = this.commit(approve(state, this.config));
+			result = this.save(approve(state, this.config));
 		} catch (error) {
 			ctx.ui.notify(errorText(error), "warning");
+			return;
+		}
+		const { notes, saved } = result;
+		if (!saved) {
+			ctx.ui.notify(notes.join("\n"), "warning");
 			return;
 		}
 		ctx.ui.notify(`Approved "${state.name}".`, "info");
@@ -1135,7 +1154,8 @@ export class Orchestrator {
 		if (!this.ownsEpic()) return [drivenElsewhere(this.epic)];
 		try {
 			this.settings();
-			const notes = this.commit(approve(this.epic, this.config));
+			const { notes, saved } = this.save(approve(this.epic, this.config));
+			if (!saved) return notes;
 			return [`pstack: the user picked Approve, so the plan is approved; the epic is at ${this.epic.phase}.`, ...notes, this.next()].filter(Boolean);
 		} catch (error) {
 			return [`pstack could not approve the plan: ${errorText(error)}`];
@@ -1168,8 +1188,9 @@ export class Orchestrator {
 		this.changed();
 		ctx.ui.notify(`pstack auto mode ${wanted}: ${wanted === "on" ? "approval and curator confirmation are skipped. Loop limits still stop stories, and nothing merges." : "the plan waits for /approve."}`, "info");
 		if (this.epic && this.autoOverride && this.epic.phase === "awaiting-approval") {
-			const notes = this.commit(this.epic);
-			if (notes.length > 0) void this.followUp(Promise.resolve(notes), "The user turned auto mode on with /auto on.");
+			const { notes, saved } = this.save(this.epic);
+			if (!saved) ctx.ui.notify(notes.join("\n"), "warning");
+			else if (notes.length > 0) void this.followUp(Promise.resolve(notes), "The user turned auto mode on with /auto on.");
 		}
 	}
 
@@ -1255,10 +1276,15 @@ export class Orchestrator {
 			ctx.ui.notify(use, "warning");
 			return;
 		}
+		let result: { notes: string[]; saved: boolean };
 		try {
-			this.commit(replan(state, to));
+			result = this.save(replan(state, to));
 		} catch (error) {
 			ctx.ui.notify(errorText(error), "warning");
+			return;
+		}
+		if (!result.saved) {
+			ctx.ui.notify(result.notes.join("\n"), "warning");
 			return;
 		}
 		ctx.ui.notify(`The epic is back at ${to}.`, "info");

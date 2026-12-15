@@ -197,7 +197,8 @@ export class Effects {
 			// A detected command is kept, so a failing run counts a round instead of reading as "no test command".
 			state = structuredClone(state);
 			state.stories[id].testCommand = command;
-			this.host.commit(state);
+			const kept = this.host.commit(state);
+			if (!kept.saved) return [`Story ${id}: its tests: ${kept.notes.join(" ")}`];
 		}
 		let step: Step;
 		let lead: string;
@@ -446,8 +447,10 @@ export class Effects {
 		const gone = s.base;
 		const next = structuredClone(state);
 		next.stories[id].base = fallback;
+		const moved = this.host.commit(next);
+		// Not saved: the base stays, and the PR step's own check stops it.
+		if (!moved.saved) return `Story ${id}: its base ${gone} is gone from the remote, but the new base was ${moved.notes.join(" ")}`;
 		s.base = fallback;
-		this.host.commit(next);
 		return `Story ${id}: its base ${gone} is gone from the remote (its PR was merged and the branch deleted, say), so its PR targets ${fallback}. It may list ${gone}'s commits until GitHub sees them in ${fallback}.`;
 	}
 

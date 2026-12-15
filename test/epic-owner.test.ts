@@ -419,3 +419,45 @@ test("a window that just woke takes over an owner whose pid is dead at once", as
 	assert.equal(b.orchestrator.readOnly(), false);
 	assert.equal(ownerOf(state.slug), B.instance);
 });
+
+// ---- a save refused between the cached check and the save ----
+
+/** A starts and drives the epic; then B claims it. A's 30 s cached answer still says A drives it, so only the save can tell. */
+async function lostAfterCheck(over: Parameters<typeof saveSmall>[1]) {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true }, over);
+	const a = window(A, (o) => o.instance === B.instance);
+	await a.orchestrator.sessionStart(a.ctx);
+	assert.equal(a.orchestrator.ownsEpic(), true);
+	claimEpic(dirs.repo, state.slug, B, 0, () => false);
+	assert.equal(a.orchestrator.ownsEpic(), true, "the cached answer still says A drives it");
+	a.notes.length = 0;
+	a.messages.length = 0;
+	return { a, state, before: readFileSync(stateFile(state.slug), "utf8") };
+}
+
+test("/approve after a refused save shows only the refusal", async () => {
+	const { a, state, before } = await lostAfterCheck({ phase: "awaiting-approval", approved: false });
+	a.orchestrator.approveCommand(a.ctx);
+	await new Promise((done) => setTimeout(done, 50));
+	assert.deepEqual(a.notes.filter((n) => n.includes(LOST)).length, 1, a.notes.join(" | "));
+	assert.ok(!a.notes.some((n) => /Approved/.test(n)), a.notes.join(" | "));
+	assert.deepEqual(a.messages, [], "nothing goes to the orchestrator");
+	assert.equal(readFileSync(stateFile(state.slug), "utf8"), before);
+});
+
+test("/replan after a refused save shows only the refusal", async () => {
+	const { a, state, before } = await lostAfterCheck({ size: "epic", phase: "awaiting-approval", approved: false });
+	a.orchestrator.replanCommand("spec", a.ctx);
+	await new Promise((done) => setTimeout(done, 50));
+	assert.deepEqual(a.notes.filter((n) => n.includes(LOST)).length, 1, a.notes.join(" | "));
+	assert.ok(!a.notes.some((n) => /back at/.test(n)), a.notes.join(" | "));
+	assert.deepEqual(a.messages, [], "nothing goes to the orchestrator");
+	assert.equal(readFileSync(stateFile(state.slug), "utf8"), before);
+});
+
+test("flag_risky after a refused save returns only the refusal", async () => {
+	const { a, state, before } = await lostAfterCheck({});
+	const text = await a.orchestrator.epicTool({ action: "flag_risky", story: "s1", risky: true }, a.ctx);
+	assert.equal(text, LOST);
+	assert.equal(readFileSync(stateFile(state.slug), "utf8"), before);
+});
