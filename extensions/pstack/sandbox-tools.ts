@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 import {
 	type BashOperations,
 	DEFAULT_MAX_BYTES,
@@ -83,15 +84,26 @@ function workDir(s: ToolContainer, cwd: string): string {
 }
 
 /**
- * A path the model gave, as Pi's own tools resolve it: a leading @ dropped, a Git Bash drive path (/c/...) read as one on
- * Windows, ~ expanded, relative to the tool's cwd.
+ * A path as Pi's own tools resolve it (its resolveToCwd, which the package does not export), step for step, so the sandbox
+ * check sees the very path Pi would open: unicode spaces made plain, a leading @ dropped, a Git Bash drive path (/c/...)
+ * read as one on Windows unless it starts with // or holds a backslash, ~ expanded, a file:// URL made a path, and the
+ * rest resolved against the tool's cwd.
  */
 export function resolveToolPath(given: string, cwd: string): string {
-	let bare = given.replace(UNICODE_SPACES, " ").replace(/^@/, "");
-	const drive = process.platform === "win32" ? /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(bare) : null;
-	if (drive) bare = `${drive[1].toUpperCase()}:\\${(drive[2] ?? "").replaceAll("/", "\\")}`;
-	const expanded = bare === "~" || /^~[\\/]/.test(bare) ? path.join(homedir(), bare.slice(1)) : bare;
-	return path.resolve(cwd, expanded);
+	const normalized = piNormalize(given.replace(UNICODE_SPACES, " ").replace(/^@/, ""));
+	return path.isAbsolute(normalized) ? path.resolve(normalized) : path.resolve(piNormalize(cwd), normalized);
+}
+
+/** Pi's normalizePath with its defaults. */
+function piNormalize(given: string): string {
+	let normalized = given;
+	if (process.platform === "win32" && normalized.startsWith("/") && !normalized.startsWith("//") && !normalized.includes("\\")) {
+		const drive = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(normalized);
+		if (drive) normalized = `${drive[1].toUpperCase()}:\\${drive[2]?.replaceAll("/", "\\") ?? ""}`;
+	}
+	if (normalized === "~") return homedir();
+	if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) return path.join(homedir(), normalized.slice(2));
+	return normalized.startsWith("file://") ? fileURLToPath(normalized) : normalized;
 }
 
 /** bash -c in the container, through run-agent.sh; an abort or the timeout stops its whole process group there. */

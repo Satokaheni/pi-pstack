@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
 import { createFindToolDefinition, createLsToolDefinition, createReadToolDefinition } from "@earendil-works/pi-coding-agent";
 import { streamExec } from "../extensions/pstack/engine.ts";
 import { PausedSandbox } from "../extensions/pstack/isolation.ts";
 import { isSandboxPaused, PlainSandbox, SandboxPaused } from "../extensions/pstack/sandbox.ts";
-import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, type ToolContainer } from "../extensions/pstack/sandbox-tools.ts";
+import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "../extensions/pstack/sandbox-tools.ts";
 import { CONTAINER, type ContainerCall, fakeContainer, type StreamReply } from "./wiring-helpers.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "pstack-tools-")));
@@ -170,7 +171,10 @@ test("a path outside the checkout is refused", async () => {
 		[outsideAbs, outsideAbs],
 		["../../secret.txt", join(root, "..", "..", "secret.txt")],
 		[join(root, "..", "code-other", "x"), join(root, "..", "code-other", "x")],
+		[pathToFileURL(join(homedir(), ".claude", ".env")).href, join(homedir(), ".claude", ".env")],
 	];
+	// Only Windows reads these as paths off the checkout; elsewhere a backslash is part of a file name.
+	if (process.platform === "win32") refusals.push(["\\\\server\\share\\x", "\\\\server\\share\\x"], ["C:\\Users\\Public\\x.txt", "C:\\Users\\Public\\x.txt"]);
 	for (const [given, resolved] of refusals) {
 		const message = `${resolved} is outside the sandbox`;
 		await assert.rejects(run(createReadToolDefinition(root, { operations: readOperations(sandbox) }), { path: given }, root), { message }, given);
@@ -186,6 +190,42 @@ test("a path outside the checkout is refused", async () => {
 	assert.equal(containerPath(sandbox, join(root, "sub", "a.ts")), "/src/sub/a.ts");
 	assert.throws(() => containerPath(sandbox, "/work/../etc/passwd"), /is outside the sandbox/);
 	assert.throws(() => containerPath(sandbox, "/workshop/x"), /is outside the sandbox/);
+});
+
+test("a tool path resolves exactly as Pi's own tools resolve it, so the sandbox check sees the path Pi would open", async () => {
+	const root = checkout();
+	const given = [
+		"README.md",
+		"@sub/a.ts",
+		"~",
+		"~/.claude/.env",
+		"~\\.claude\\.env",
+		"../outside.txt",
+		pathToFileURL(join(homedir(), ".claude", ".env")).href,
+		"\\\\server\\share\\x",
+		"//server/share/x",
+		"C:\\Users\\Public\\x.txt",
+		"/c/Users/Public/x.txt",
+		"/mnt/c/Users",
+		"/c/x\\y",
+		"/work/epics/x",
+		"a\u00A0b.txt",
+	];
+	for (const p of given) {
+		const seen: string[] = [];
+		const stop = (hostPath: string) => {
+			seen.push(hostPath);
+			throw new Error("stop");
+		};
+		const read = createReadToolDefinition(root, { operations: { access: async (h) => stop(h), readFile: async () => Buffer.from(""), detectImageMimeType: async () => undefined } });
+		const ls = createLsToolDefinition(root, { operations: { exists: async (h) => stop(h), stat: async () => ({ isDirectory: () => true }), readdir: async () => [] } });
+		const find = createFindToolDefinition(root, { operations: { exists: async (h) => stop(h), glob: async () => [] } });
+		await assert.rejects(run(read, { path: p }, root));
+		await assert.rejects(run(ls, { path: p }, root));
+		await assert.rejects(run(find, { pattern: "*", path: p }, root));
+		const mine = resolveToolPath(p, root);
+		assert.deepEqual(seen, [mine, mine, mine], p);
+	}
 });
 
 test("find lists with rg --files: the pattern is only ever -g's value, and -- comes before the folder", async () => {

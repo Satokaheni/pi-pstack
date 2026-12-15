@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
 import { ContainerSandbox } from "../extensions/pstack/container.ts";
@@ -1294,6 +1295,16 @@ test("a path outside the checkout is refused", async () => {
 	await assert.rejects(tool("ls", { path: "~/.claude" }), { message: `${join(homedir(), ".claude")} is outside the sandbox` });
 	await assert.rejects(tool("read", { path: join(dirs.home, "outside.txt") }), { message: `${join(dirs.home, "outside.txt")} is outside the sandbox` });
 	await assert.rejects(tool("read", { path: "../outside.txt" }), /is outside the sandbox/);
+	// A file URL, a UNC share and a backslashed drive path are read as Pi reads them, so none slips past as a checkout file.
+	const outside = join(dirs.home, "outside.txt");
+	const spelled: [string, string][] = [[pathToFileURL(outside).href, outside]];
+	if (process.platform === "win32") spelled.push(["\\\\server\\share\\x", "\\\\server\\share\\x"], [outside.replaceAll("/", "\\"), outside]);
+	for (const [given, resolved] of spelled) {
+		await assert.rejects(tool("read", { path: given }), { message: `${resolved} is outside the sandbox` }, given);
+		await assert.rejects(tool("grep", { pattern: "host", path: given }), { message: `${resolved} is outside the sandbox` }, given);
+		await assert.rejects(tool("ls", { path: given }), { message: `${resolved} is outside the sandbox` }, given);
+		await assert.rejects(tool("find", { pattern: "*", path: given }), { message: `${resolved} is outside the sandbox` }, given);
+	}
 	assert.deepEqual(box.calls, []);
 });
 
