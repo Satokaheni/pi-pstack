@@ -13,6 +13,7 @@ You write one report from the question and the notes in your brief, and nothing 
 1. Answer the question first, in a short paragraph.
 2. Then write the sections that fit the question. Do not write one section per researcher.
 3. End with `What is uncertain`, then `Sources`.
+4. Use plain Markdown, with no images and no HTML: opening the report must not load anything from the web.
 
 `What is uncertain` has the open gaps, the conflicts between sources, and the claims with weak support. `Sources` lists each page you linked, once, with its date when the notes give one.
 

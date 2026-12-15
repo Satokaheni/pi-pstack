@@ -253,11 +253,11 @@ pstack researches the question on the web and saves one report, with a link for 
 3. One `report-writer` subagent writes the report from the notes. It has no web tools, so it adds no source of its own.
 4. You get a short summary and the file's path.
 
-Neither kind of subagent has a shell or can change files. Both run on the main session's model unless your model rule has a `deep-research researcher` or `deep-research writer` line (`/skill:setup-pstack` writes them).
+Neither kind of subagent has a shell, or an edit or write tool. Repositories and PDFs that a researcher fetches are kept in the system's temp folder. Both run on the main session's model unless your model rule has a `deep-research researcher` or `deep-research writer` line (`/skill:setup-pstack` writes them).
 
 **Where reports go.** Each report is `<main checkout>/.pi/pstack/research/<date>-<title>.md`, or under the session's folder when you are not in a git repository. A report never replaces another. Git ignores the folder, so copy a report elsewhere if you want to commit it.
 
-**Follow-ups.** Ask more in the same conversation. The researcher that read the sources answers, also after a restart of Pi, for about a week. Ask for an updated report and it is saved as a new file. After that, or outside a git repository, where pstack saves no subagent conversations, a new researcher starts from the saved report instead.
+**Follow-ups.** Ask more in the same conversation. The researcher that read the sources answers, for about a week. After a restart of Pi, reopen the conversation with `/resume` first. Ask for an updated report and it is saved as a new file. After that week, or outside a git repository, where pstack saves no subagent conversations, a new researcher starts from the saved report instead.
 
 **What leaves your machine.** Search terms go to Exa, and the sites that researchers open see a normal visit. Researchers are told to put no code, internal names or secrets in a search. That is an instruction, not a guarantee, so check your company's rules before you use this for work. A web page could also try to trick a researcher into putting something it can read into a web address. Its reads are limited to the checkout, saved research, fetched pages and pstack's own files, so do not run it in a checkout with secrets in it.
 
@@ -269,7 +269,7 @@ Neither kind of subagent has a shell or can change files. Both run on the main s
 {"webSearch": {"allowedProviders": ["exa"]}}
 ```
 
-To use others, add them to the list (see [pi-web-access](https://www.npmjs.com/package/pi-web-access)). Without this setting, a failed Exa search can go to another provider and use a paid key you have in Pi, such as OpenAI's.
+To use others, add them to the list (see [pi-web-access](https://www.npmjs.com/package/pi-web-access)). Without this setting, a failed Exa search can go to another provider and use a paid key you have in Pi, such as OpenAI's. The setting limits search only: opening a YouTube link can use a Gemini or Perplexity key if you have one set.
 
 ## Workflow file
 
