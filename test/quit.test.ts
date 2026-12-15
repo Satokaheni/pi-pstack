@@ -294,6 +294,8 @@ test("a forged record brings nothing back: its checkout, its worktree and its br
 	const forged: RunRecord[] = [
 		{ ...mine, checkout: join(dirs.home, "elsewhere") },
 		{ ...plainRun, ...tree, branch: "pstack/other-a7" },
+		// Another run's own tree and branch.
+		{ ...plainRun, branch: "pstack/other-a7", worktree: "/work/trees/other-a7" },
 		{ ...plainRun, ...tree, worktree: "/work/trees/../repo.git" },
 		{ ...plainRun, branch: "main", worktree: "/work/trees/main" },
 	];
