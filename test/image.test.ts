@@ -107,6 +107,14 @@ test("local packages other than pi-pstack are skipped and reported", () => {
 	assert.equal(containerfile.match(/"pi", "install", "\/opt\/pstack"/g)?.length, 1, "pi-pstack is installed once, from /opt/pstack");
 });
 
+test("the image's own git config trusts the host's checkout, whoever owns it", () => {
+	const text = readFileSync(join(REPO, "sandbox", "Containerfile"), "utf8");
+	// In the image's system config: git drops a -c safe.directory for the upload-pack a clone or fetch of /src starts.
+	const at = text.search(/^RUN git config --system safe\.directory '\*'$/m);
+	assert.ok(at > text.indexOf("apt-get install"), "set once git is installed");
+	assert.ok(at < text.search(/^USER 1000:1000$/m), "set while still root");
+});
+
 test("the Containerfile pins Pi's version and installs each npm package", () => {
 	const { home, inputs } = fixture();
 	const ctx = buildContext(home, { ...inputs, packages: ["npm:pi-tuck@1.18.1", "npm:@henryqw/pi-codegraph@0.10.0"] });

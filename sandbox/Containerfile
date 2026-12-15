@@ -22,6 +22,10 @@ RUN apt-get update \
 	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git bash ripgrep fd-find ca-certificates \
 	&& rm -rf /var/lib/apt/lists/*
 
+# /src and /session belong to the host user, seldom uid 1000, and git refuses another user's repository. System config,
+# as git drops a command-line safe.directory for the upload-pack that a clone or fetch of /src starts.
+RUN git config --system safe.directory '*'
+
 # Agents run as uid 1000. node images already have a uid-1000 user (node), so it makes way for agent.
 RUN set -e; \
 	u="$(getent passwd 1000 | cut -d: -f1)"; if [ -n "$u" ]; then userdel "$u"; fi; \
