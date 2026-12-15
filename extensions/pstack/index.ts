@@ -45,7 +45,7 @@ import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
-import { finishedReport, limitedTools, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
+import { finishedReport, limitedTools, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -1234,6 +1234,33 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			return text(`Plan: ${done}/${todos.length} done.${current ? ` In progress: ${current.content}.` : ""}`);
 		},
 	});
+
+	if (!subagentId) {
+		// The orchestrator cannot write files: this is how it saves a report. It runs in Pi's own process on the host, like todo and epic.
+		pi.registerTool({
+			name: "save_report",
+			label: "Save report",
+			description: "Save the finished report of a report-writer subagent as a file under .pi/pstack/research in the project. Pass the writer's run id and a title; the file is named from the date and the title and never replaces another.",
+			promptSnippet: "Save a report-writer's finished report as a file in the project (deep research).",
+			parameters: Type.Object({
+				run: Type.String({ description: "Id of the finished report-writer run, such as a4" }),
+				title: Type.String({ description: "The report's title; it names the file" }),
+			}),
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				const found = finishedReport(runs().runs, params.run, ctx.sessionManager.getSessionId());
+				if (typeof found === "string") return text(found);
+				if (found.agent !== "report-writer") return text(`save_report saves only a report-writer's report; ${found.id} is a ${found.agent}.`);
+				const root = mainCheckoutRoot(ctx.cwd) ?? path.resolve(ctx.cwd);
+				try {
+					const file = saveReport(root, params.title, found.output, deps.now());
+					ensureExcluded(root);
+					return text(`Saved the report to ${file}.`);
+				} catch (error) {
+					return text(errorText(error));
+				}
+			},
+		});
+	}
 
 	if (resultKind) {
 		pi.registerTool({

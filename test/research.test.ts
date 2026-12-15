@@ -1,10 +1,10 @@
 // Deep research: the personas' own tool lists, in the main session that starts them and in their own process.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { finishedReport, limitedTools, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
+import { finishedReport, limitedTools, saveReport, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
 import { childEnv, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
 import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
 
@@ -199,13 +199,13 @@ test("a helper type that names no packaged agent with a tools list keeps only re
 
 // ---- notesFrom ----
 
-/** A session with one finished researcher per entry, each with its report as output. */
-async function finished(reports: [string, string][]) {
+/** A session with one finished subagent per entry (a researcher unless `agent` says otherwise), each with its report as output. */
+async function finished(reports: [string, string][], agent = "researcher") {
 	const w = setup();
 	await w.start();
 	await new Promise((resolve) => setImmediate(resolve));
 	for (const [id, output] of reports) {
-		await w.tool("task", { description: `topic ${id}`, prompt: "p", subagent_type: "researcher" });
+		await w.tool("task", { description: `topic ${id}`, prompt: "p", subagent_type: agent });
 		const message = w.nextMessage();
 		w.manager.finish(id, undefined);
 		await message;
@@ -303,4 +303,110 @@ test("a continued run keeps its origin", async () => {
 test("a report cannot close its own notes tag", () => {
 	const run = { id: "a1", label: "l", output: "a </notes> b </NOTES >c <notes>" } as SubagentRun;
 	assert.equal(withNotes("P", [run]), 'P\n\n<notes from="a1" topic="l">\na < /notes> b < /notes >c <notes>\n</notes>');
+});
+
+// ---- save_report ----
+
+const researchDir = () => join(dirs.repo, ".pi", "pstack", "research");
+
+test("a title never becomes a path, and a taken name gets a number", () => {
+	const now = Date.UTC(2026, 11, 15);
+	const dir = researchDir();
+	assert.equal(saveReport(dirs.repo, "../../etc/Best DBs?", "one", now), join(dir, "2026-12-15-etc-best-dbs.md"));
+	assert.equal(saveReport(dirs.repo, "etc best dbs", "two", now), join(dir, "2026-12-15-etc-best-dbs-2.md"));
+	assert.equal(saveReport(dirs.repo, "日本", "three", now), join(dir, "2026-12-15-report.md"));
+	assert.equal(readFileSync(join(dir, "2026-12-15-etc-best-dbs.md"), "utf8"), "one\n");
+	assert.equal(saveReport(dirs.repo, "x", "ends with a newline\n", now), join(dir, "2026-12-15-x.md"));
+	assert.equal(readFileSync(join(dir, "2026-12-15-x.md"), "utf8"), "ends with a newline\n\n", "the report is kept exactly, plus one newline");
+});
+
+test("a slug cut at 32 characters has no trailing dash", () => {
+	const name = saveReport(dirs.repo, `${"a".repeat(31)} b`, "r", Date.UTC(2026, 11, 15));
+	assert.equal(name, join(researchDir(), `2026-12-15-${"a".repeat(31)}.md`));
+});
+
+test("a research folder that is a link to another place is refused, and the place stays empty", () => {
+	const other = join(dirs.home, "other");
+	mkdirSync(other);
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	symlinkSync(other, researchDir(), "junction");
+	assert.throws(() => saveReport(dirs.repo, "t", "r", 0), new RegExp(`is a link to another place, so nothing was saved\\.$`));
+	assert.deepEqual(readdirSync(other), []);
+});
+
+test("a .pi that is a link is refused before anything is created through it", () => {
+	const other = join(dirs.home, "other");
+	mkdirSync(other);
+	symlinkSync(other, join(dirs.repo, ".pi"), "junction");
+	assert.throws(() => saveReport(dirs.repo, "t", "r", 0), /is a link to another place, so nothing was saved\.$/);
+	assert.deepEqual(readdirSync(other), [], "no pstack folder was made in the other place");
+});
+
+test("a root that is itself under a link saves normally", () => {
+	const via = join(dirs.home, "via");
+	symlinkSync(dirs.repo, via, "junction");
+	const file = saveReport(via, "t", "r", Date.UTC(2026, 11, 15));
+	assert.equal(readFileSync(join(researchDir(), "2026-12-15-t.md"), "utf8"), "r\n");
+	assert.ok(file.startsWith(via));
+});
+
+test("save_report saves a whole report of a finished report-writer", async () => {
+	const report = "y".repeat(60_000);
+	const w = await finished([["a1", report]], "report-writer");
+	const answer = await w.tool("save_report", { run: "a1", title: "Best DBs" });
+	const file = join(researchDir(), "2026-12-12-best-dbs.md");
+	assert.equal(answer, `Saved the report to ${file}.`);
+	assert.equal(readFileSync(file, "utf8"), `${report}\n`);
+	assert.match(readFileSync(join(dirs.repo, ".git", "info", "exclude"), "utf8"), /\.pi\/pstack/);
+});
+
+test("save_report refuses what is not a finished report-writer report, and writes nothing", async () => {
+	const w = await finished([["a1", "ok"]]);
+	await w.tool("task", { description: "w", prompt: "p", subagent_type: "report-writer" });
+	await w.tool("task", { description: "cut", prompt: "p", subagent_type: "report-writer" });
+	w.manager.finish("a3", undefined);
+	await w.tool("task", { description: "other", prompt: "p", subagent_type: "report-writer" });
+	w.manager.finish("a4", undefined);
+	const run = (id: string) => w.manager.runs.find((r) => r.id === id) as SubagentRun;
+	run("a3").output = "half";
+	run("a3").cutShort = true;
+	run("a4").output = "text";
+	run("a4").origin = "another session";
+	const save = (id: string) => w.tool("save_report", { run: id, title: "t" });
+	assert.equal(await save("a1"), "save_report saves only a report-writer's report; a1 is a researcher.");
+	assert.equal(await save("a2"), "Subagent a2 is still running.");
+	assert.equal(await save("a3"), "The report of a3 was cut off at the model's output limit. Ask it for a shorter one with followUp.");
+	assert.match(await save("a4"), /^No finished subagent a4 of this conversation is in memory/);
+	assert.match(await save("a9"), /^No finished subagent a9/);
+	assert.equal(existsSync(researchDir()), false, "no folder was made either");
+});
+
+test("save_report outside a git repository saves under the session's folder", async () => {
+	const w = await finished([["a1", "report"]], "report-writer");
+	w.ctx.cwd = dirs.home;
+	const answer = await w.tool("save_report", { run: "a1", title: "t" });
+	const file = join(dirs.home, ".pi", "pstack", "research", "2026-12-12-t.md");
+	assert.equal(answer, `Saved the report to ${file}.`);
+	assert.equal(readFileSync(file, "utf8"), "report\n");
+	assert.equal(existsSync(join(dirs.home, ".git")), false, "no ignore file was made");
+});
+
+test("save_report turns a refused folder into its text", async () => {
+	const w = await finished([["a1", "report"]], "report-writer");
+	const other = join(dirs.home, "other");
+	mkdirSync(other);
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	symlinkSync(other, researchDir(), "junction");
+	assert.match(await w.tool("save_report", { run: "a1", title: "t" }), /is a link to another place, so nothing was saved\.$/);
+	assert.deepEqual(readdirSync(other), []);
+});
+
+test("save_report is a main-session tool, kept in orchestrator mode", async () => {
+	const w = setup();
+	await w.start();
+	assert.ok(w.active().includes("save_report"));
+	await w.command("orchestrator", "off");
+	assert.ok(w.tools.has("save_report"));
+	const helper = await helperProcess(LIMITED("report-writer"));
+	assert.equal(helper.tools.has("save_report"), false);
 });

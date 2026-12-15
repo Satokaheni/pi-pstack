@@ -1,6 +1,8 @@
-// Deep research: which tools its personas get.
+// Deep research: which tools its personas get, the lookup of a finished report, the notes a prompt carries and the report file.
+import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseFrontmatter } from "./frontmatter.ts";
-import type { SubagentRun } from "./runner.ts";
+import { slugify, type SubagentRun } from "./runner.ts";
 
 /** The tools of pi-web-access. */
 export const WEB_TOOLS = ["web_search", "fetch_content", "get_search_content"] as const;
@@ -34,4 +36,50 @@ export function withNotes(prompt: string, notes: readonly SubagentRun[]): string
 	// A report may quote a web page: nothing in it may close its own tag.
 	const closeSafe = (output: string) => output.replace(/<\/notes/gi, "< /notes");
 	return prompt + notes.map((run) => `\n\n<notes from="${run.id}" topic="${topic(run.label)}">\n${closeSafe(run.output)}\n</notes>`).join("");
+}
+
+const RESEARCH_PARTS = [".pi", "pstack", "research"] as const;
+
+/** Windows paths differ in letter case between the same folder's spellings. */
+const samePlace = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+/** Throws when a folder on the way to the research folder exists and is not where it should be under the real root. */
+function assertInRoot(root: string, realRoot: string, folder: string): void {
+	for (let i = 1; i <= RESEARCH_PARTS.length; i++) {
+		const parts = RESEARCH_PARTS.slice(0, i);
+		const here = join(root, ...parts);
+		try {
+			lstatSync(here);
+		} catch {
+			return;
+		}
+		let real: string | undefined;
+		try {
+			real = realpathSync.native(here);
+		} catch {
+			// A link to nowhere is still a link.
+		}
+		if (real === undefined || !samePlace(real, join(realRoot, ...parts))) throw new Error(`${folder} is a link to another place, so nothing was saved.`);
+	}
+}
+
+/** Writes the report under `root`/.pi/pstack/research as `<UTC date>-<slug>.md`, never over a file; returns the path. */
+export function saveReport(root: string, title: string, report: string, now: number): string {
+	const folder = join(root, ...RESEARCH_PARTS);
+	const realRoot = realpathSync.native(root);
+	// Before anything is created through a link, and again after, in case another process made the link meanwhile.
+	assertInRoot(root, realRoot, folder);
+	mkdirSync(folder, { recursive: true });
+	assertInRoot(root, realRoot, folder);
+	const slug = /[a-z0-9]/.test(title.toLowerCase()) ? slugify(title).replace(/-+$/, "") : "report";
+	const stem = `${new Date(now).toISOString().slice(0, 10)}-${slug}`;
+	for (let n = 1; ; n++) {
+		const file = join(folder, n === 1 ? `${stem}.md` : `${stem}-${n}.md`);
+		try {
+			writeFileSync(file, `${report}\n`, { flag: "wx" });
+			return file;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
 }

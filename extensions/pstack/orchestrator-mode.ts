@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 /** The tools a session in orchestrator mode (or a read-only helper) keeps. bash keeps the write guard. */
-export const ORCHESTRATOR_TOOLS = ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"] as const;
+export const ORCHESTRATOR_TOOLS = ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user", "save_report"] as const;
 
 /** Tools refused while the main session is isolated: nothing runs them in the container, and they would touch the host. */
 export const REFUSED_WHEN_ISOLATED: ReadonlySet<string> = new Set(["edit", "write", "powershell"]);
