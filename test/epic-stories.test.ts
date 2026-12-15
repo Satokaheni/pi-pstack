@@ -658,3 +658,15 @@ test("a result between no-result runs starts the count over", () => {
 	state = noResult(state, "a").state;
 	assert.equal(state.stories.a.stage, "tests-review");
 });
+
+test("a container epic stores a compose plan as none and skips the proof", () => {
+	const compose: PlanResult = { ...localPlan, proofDetail: "docker compose up" };
+	let state = running([{ id: "a" }]);
+	state.isolation = "container";
+	const { state: at, seen } = passUntil(state, "a", "pr", compose);
+	assert.equal(at.stories.a.plan?.proofMethod, "none");
+	assert.ok(!seen.includes("proof"), seen.join(" > "));
+	// A plain epic keeps the plan as written.
+	state = running([{ id: "a" }]);
+	assert.equal(passUntil(state, "a", "proof", compose).state.stories.a.plan?.proofDetail, "docker compose up");
+});

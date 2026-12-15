@@ -7,6 +7,7 @@ import {
 	type CodeResult,
 	type CuratorResult,
 	type Finding,
+	type IssueDraft,
 	type IssuesResult,
 	type PlanResult,
 	type ProofResult,
@@ -16,6 +17,8 @@ import {
 } from "./results.ts";
 import type { NormalizedReview } from "./review.ts";
 import { slugify } from "./runner.ts";
+import type { Engine } from "./engine.ts";
+import type { SandboxMode } from "./sandbox.ts";
 import {
 	agentsOf,
 	appliesTo,
@@ -94,6 +97,10 @@ export interface EpicState extends Track {
 	order: string[];
 	epicIssue?: number;
 	createdAt: number;
+	/** Where the epic's agents run, fixed when it starts: its code lives in the container's volume or on the host. Missing means plain. */
+	isolation?: SandboxMode;
+	/** A container epic's engine: its work is in that engine's volume, so another engine cannot run it. */
+	engine?: Engine;
 }
 
 export type Effect =
@@ -102,7 +109,8 @@ export type Effect =
 	| { type: "open-pr"; story: string; draft: boolean }
 	| { type: "lessons"; entries: LessonEntry[] }
 	| { type: "notify"; text: string }
-	| { type: "curator-edits"; edits: CuratorResult["edits"] };
+	| { type: "curator-edits"; edits: CuratorResult["edits"] }
+	| { type: "create-issues"; epic: IssueDraft; stories: Record<string, IssueDraft> };
 
 export type SpawnCheck = { ok: true } | { ok: false; reason: string };
 
@@ -154,7 +162,7 @@ function firstStage(state: EpicState): string {
 	return (state.steps.story.find((step) => appliesTo(step, state.size, false)) as WorkflowStep).id;
 }
 
-export function startEpic(name: string, size: EpicSize, now: number, steps: Steps): EpicState {
+export function startEpic(name: string, size: EpicSize, now: number, steps: Steps, isolation: SandboxMode = "plain", engine?: Engine): EpicState {
 	const state: EpicState = {
 		slug: `${isoDate(now)}-${slugify(name)}`,
 		name,
@@ -168,7 +176,9 @@ export function startEpic(name: string, size: EpicSize, now: number, steps: Step
 		order: [],
 		running: [],
 		createdAt: now,
+		isolation,
 	};
+	if (isolation === "container" && engine) state.engine = engine;
 	// With no project step before the stories, the epic waits at awaiting-approval, already approved (a tiny epic), and its first spawn moves it on.
 	const first = phaseAfter(state, -1);
 	state.phase = first === "running" ? "awaiting-approval" : first;
@@ -383,6 +393,13 @@ function enterFrom(draft: EpicState, id: string, index: number): Effect[] {
 	return step.kind === "pr" ? [{ type: "open-pr", story: id, draft: false }] : [];
 }
 
+/** A story saved at its proof step whose plan was gated to none: it moves past the proof as it would on entry. */
+export function skipGatedProof(draft: EpicState, id: string): void {
+	const s = draft.stories[id];
+	const step = findStep(draft.steps, s.stage);
+	if (step && proofSkipped(step, s)) passFrom(draft, id, step.id);
+}
+
 const storyIndex = (state: EpicState, id: string): number => state.steps.story.findIndex((step) => step.id === id);
 
 /** The story passed `stage`. After a fix, passing the fail target (and its test run) returns to the step that asked for the fix. */
@@ -448,6 +465,17 @@ function failRound(draft: EpicState, story: string | undefined, at: string, head
 		),
 	);
 	return effects;
+}
+
+/**
+ * Records the exit of a run whose sandbox could not be used (its engine stopped answering, say): what it did cannot be
+ * checked, so it counts for nothing. No round, no no-result count; the story stays where it was.
+ */
+export function recordPaused(state: EpicState, stage: string, story: string | undefined, runId: string, why: string): Step {
+	const ignored = unknownRun(state, story, runId);
+	if (ignored) return ignored;
+	const draft = finishRun(state, story, runId);
+	return { state: draft, effects: [notify(`${label(stage, story)} was not recorded: ${why} Spawn ${roleName(draft, stage)} again once the epic can run.`)] };
 }
 
 /** Records the exit of a non-review run. A review run that ended without a result also comes here. */
@@ -714,8 +742,10 @@ export function recordCheck(state: EpicState, config: WorkflowConfig, id: string
 }
 
 function applyPlan(draft: EpicState, config: WorkflowConfig, step: WorkflowStep, id: string, plan: PlanResult): Effect[] {
-	draft.stories[id].plan = plan;
-	const problems = validatePlan(plan, config);
+	// The epic's own mode, never the session's current sandbox.
+	const checked = validatePlan(plan, config, draft.isolation ?? "plain");
+	const problems = checked.problems;
+	draft.stories[id].plan = checked.plan;
 	if (problems.length === 0) return passStory(draft, id, step.id);
 	return failRound(draft, id, step.id, `The plan for story ${id} is invalid: ${problems.join("; ")}.`);
 }
@@ -783,15 +813,29 @@ function applySplit(draft: EpicState, step: WorkflowStep, result: StoriesResult)
 	return [notify(`Split into ${draft.order.length} stories (${summary}). Report them to the user and wait for approval unless auto mode is on.`)];
 }
 
+/** The issue writer's drafts: the extension creates the issues, in story order, and records them with recordIssues. */
 function applyIssues(draft: EpicState, step: WorkflowStep, result: IssuesResult): Effect[] {
 	const missing = draft.order.filter((id) => !Object.hasOwn(result.stories, id));
 	if (missing.length > 0) {
 		return [notify(`The issue writer gave no issue for stories ${missing.join(", ")}. The epic stays at ${step.id}; spawn ${step.id} again.`)];
 	}
-	draft.epicIssue = result.epic;
-	for (const id of draft.order) draft.stories[id].issue = result.stories[id];
-	draft.phase = phaseAfter(draft, projectIndex(draft, step.id));
-	return [];
+	const stories = Object.fromEntries(draft.order.map((id) => [id, result.stories[id]]));
+	return [{ type: "create-issues", epic: result.epic, stories }];
+}
+
+/** The extension created the issues: stores their numbers and moves past the issues step. */
+export function recordIssues(state: EpicState, config: WorkflowConfig, epic: number, stories: Record<string, number>): Step {
+	const index = state.steps.project.findIndex((step) => step.kind === "issues");
+	const step = state.steps.project[index];
+	if (!step || state.phase !== phaseOf(step)) throw new Error(`The epic is at ${state.phase}, not its issues step${step ? ` ${step.id}` : ""}: no issues are due.`);
+	const draft = structuredClone(state);
+	draft.epicIssue = epic;
+	for (const [id, issue] of Object.entries(stories)) {
+		const s = storyOf(draft, id);
+		if (s) s.issue = issue;
+	}
+	draft.phase = phaseAfter(draft, index);
+	return { state: draft, effects: [] };
 }
 
 /** The user's OK on the plan. Allowed only while the epic awaits approval. */

@@ -1,15 +1,17 @@
-// The effects the epic state machine asks for: test runs, PRs, lessons, curator edits, and a dropped story's cleanup.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+// The effects the epic state machine asks for: test runs, PRs, issues, lessons, curator edits, and a dropped story's cleanup.
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lineDiff, proofSummary, resolveTestCommand, reviewSummary } from "./briefs.ts";
-import { recordCheck, recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
+import { recordCheck, recordIssues, recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
 import { appendLessons } from "./lessons.ts";
 import { prBody, type CommandResult, type OpenPrOptions, type ToolOutput } from "./mechanics.ts";
 import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
-import type { CuratorResult } from "./results.ts";
+import type { CuratorResult, IssueDraft } from "./results.ts";
 import { parseRole, type Role } from "./roles.ts";
+import { isSandboxPaused, type Sandbox, type Tree } from "./sandbox.ts";
 import { findStep } from "./steps.ts";
 import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
@@ -22,7 +24,7 @@ export interface OrchestratorDeps {
 	openPr: (opts: OpenPrOptions) => Promise<string>;
 	/** git and gh, non-interactive with a 120 s timeout. Never rejects. */
 	exec: (file: string, args: string[], cwd: string) => Promise<ToolOutput>;
-	createWorktree: (cwd: string, label: string, id: string, base?: string) => { branch: string; dir: string };
+	createWorktree: (cwd: string, label: string, id: string, base?: string) => Promise<Tree>;
 	fetchPrState: PrStateFetcher;
 }
 
@@ -34,6 +36,10 @@ export interface EffectHost {
 	auto(): boolean;
 	ui(): ExtensionContext["ui"] | undefined;
 	roles(): Map<string, Role>;
+	/** Where agent-facing commands, git reads and worktrees run. */
+	sandbox(): Sandbox;
+	/** Why the epic's sandbox cannot be used now (a container epic with no container, say). Checked before every sandbox call. */
+	sandboxProblem(): string | undefined;
 	/** Saves the epic and returns notes for the orchestrator. */
 	commit(state: EpicState): string[];
 }
@@ -106,9 +112,17 @@ export class Effects {
 				case "curator-edits":
 					lines.push(...(await this.curatorEdits(effect.edits)));
 					break;
+				case "create-issues":
+					lines.push(...(await this.createIssues(effect.epic, effect.stories)));
+					break;
 			}
 		}
 		return lines;
+	}
+
+	/** The pause text when `error` is SandboxPaused: nothing ran, so nothing is recorded. Undefined for any other error. */
+	private pausedBy(error: unknown): string | undefined {
+		return isSandboxPaused(error) ? (this.host.sandboxProblem() ?? error.message) : undefined;
 	}
 
 	private async once(story: string, kind: "run-tests" | "run-check" | "open-pr", work: () => Promise<string[]>): Promise<string[]> {
@@ -126,7 +140,10 @@ export class Effects {
 		let state = this.host.epic() as EpicState;
 		const s = storyOf(state, id);
 		if (!s) return [];
-		const command = resolveTestCommand(this.host.config(), s, s.worktree);
+		// Not run, so still due: the epic resumes it.
+		const paused = this.host.sandboxProblem();
+		if (paused) return [`Story ${id}: its tests did not run: ${paused}`];
+		const command = resolveTestCommand(this.host.config(), s, s.worktree, this.host.mainRoot());
 		if (command && !storyTestCommand(s, this.host.config())) {
 			// A detected command is kept, so a failing run counts a round instead of reading as "no test command".
 			state = structuredClone(state);
@@ -144,7 +161,17 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: no test command could be found in ${s.worktree}.` : `Story ${id} has no worktree, so its tests cannot run.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, false, "no test command");
 		} else {
-			const run = await this.deps.runCommand(command, s.worktree, TEST_TIMEOUT);
+			let run: CommandResult;
+			try {
+				run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
+			} catch (error) {
+				const why = this.pausedBy(error);
+				if (why) return [`Story ${id}: its tests did not run: ${why}`];
+				throw error;
+			}
+			// The engine went away while they ran: the result says nothing about the code.
+			const lost = this.host.sandboxProblem();
+			if (lost) return [`Story ${id}: its tests did not run: ${lost}`];
 			const passed = run.code === 0 && !run.timedOut;
 			lead = `Story ${id}: \`${command}\` ${passed ? "passed" : run.timedOut ? "timed out after 10 minutes" : `failed (exit ${run.code})`}.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, passed, run.output);
@@ -157,6 +184,8 @@ export class Effects {
 		const epic = this.host.epic() as EpicState;
 		const s = storyOf(epic, id);
 		if (!s) return [];
+		const paused = this.host.sandboxProblem();
+		if (paused) return [`Story ${id}: its ${stepId} check did not run: ${paused}`];
 		const command = findStep(epic.steps, stepId)?.command;
 		const record = (passed: boolean, output: string, refused?: string) => recordCheck(this.host.epic() as EpicState, this.host.config(), id, passed, output, refused);
 		let step: Step;
@@ -169,14 +198,79 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: the ${stepId} step has no command.` : `Story ${id} has no worktree, so its ${stepId} check cannot run.`;
 			step = record(false, "", `no ${stepId} command`);
 		} else {
-			const run = await this.deps.runCommand(command, s.worktree, TEST_TIMEOUT);
+			let run: CommandResult;
+			let left: string | undefined;
+			try {
+				run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
+				// A check must not write files: they would block the push, or go out in the PR.
+				left = run.code === 0 && !run.timedOut ? await this.dirtyProblem(s.worktree) : undefined;
+			} catch (error) {
+				const why = this.pausedBy(error);
+				if (why) return [`Story ${id}: its ${stepId} check did not run: ${why}`];
+				throw error;
+			}
+			const lost = this.host.sandboxProblem();
+			if (lost) return [`Story ${id}: its ${stepId} check did not run: ${lost}`];
 			const passed = run.code === 0 && !run.timedOut;
-			// A check must not write files: they would block the push, or go out in the PR.
-			const left = passed ? await this.dirtyProblem(s.worktree) : undefined;
 			lead = `Story ${id}: \`${command}\` ${left ? "exited 0 but left files behind" : passed ? "passed" : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : `failed (exit ${run.code})`}.`;
 			const output = left ? `the check left files behind (${left}); a check must not write tracked or untracked files` : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : run.output;
 			step = record(passed && !left, output);
 		}
+		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+	}
+
+	/**
+	 * Creates the epic issue and one issue per story from the issue writer's drafts, links each story as a sub-issue of the
+	 * epic, then records the numbers. Agents hold no credentials, so this is the one place issues are made.
+	 */
+	private async createIssues(epic: IssueDraft, stories: Record<string, IssueDraft>): Promise<string[]> {
+		const root = this.host.mainRoot();
+		const dir = mkdtempSync(join(tmpdir(), "pstack-issues-"));
+		const urls: string[] = [];
+		const create = async (draft: IssueDraft, file: string): Promise<number> => {
+			writeFileSync(join(dir, file), draft.body);
+			const url = (await this.tool("gh", ["issue", "create", "--title", draft.title, "--body-file", join(dir, file)], root)).trim().split(/\r?\n/).at(-1) ?? "";
+			const number = /\/issues\/(\d+)$/.exec(url)?.[1];
+			if (!number) throw new Error(`gh issue create --title ${draft.title} printed no issue URL: ${url || "(nothing)"}`);
+			urls.push(url);
+			return Number(number);
+		};
+		let numbers: { epic: number; stories: Record<string, number> };
+		try {
+			const epicNumber = await create(epic, "epic.md");
+			const made: Record<string, number> = {};
+			const storyNumbers: number[] = [];
+			// Story order puts dependencies first, so their numbers are known; the drafts' key order would put an id like "2" first.
+			const state = this.host.epic() as EpicState;
+			for (const id of state.order.filter((id) => Object.hasOwn(stories, id))) {
+				const deps = (storyOf(state, id)?.spec.dependsOn ?? []).filter((dep) => made[dep] !== undefined);
+				const links = [...deps.map((dep) => `Depends on #${made[dep]}`), `Part of #${epicNumber}`].join("\n");
+				made[id] = await create({ ...stories[id], body: `${stories[id].body.trimEnd()}\n\n${links}\n` }, `${id}.md`);
+				storyNumbers.push(made[id]);
+			}
+			// The sub-issue API takes the issue's id, which is not its number.
+			const ids: string[] = [];
+			for (const number of storyNumbers) {
+				const id = (await this.tool("gh", ["api", `repos/{owner}/{repo}/issues/${number}`, "--jq", ".id"], root)).trim();
+				if (!/^\d+$/.test(id)) throw new Error(`gh api repos/{owner}/{repo}/issues/${number} --jq .id printed no issue id: ${id || "(nothing)"}`);
+				ids.push(id);
+			}
+			for (const id of ids) await this.tool("gh", ["api", "--method", "POST", `repos/{owner}/{repo}/issues/${epicNumber}/sub_issues`, "-F", `sub_issue_id=${id}`], root);
+			numbers = { epic: epicNumber, stories: made };
+		} catch (error) {
+			const at = (this.host.epic() as EpicState).phase;
+			const already = urls.length > 0 ? ` Already created: ${urls.join(", ")}. Ask the user to close them before ${at} runs again, or they are made twice.` : " No issue was created.";
+			return [`The issues could not be created: ${errorText(error)} The epic stays at ${at}.${already}`];
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+		let step: Step;
+		try {
+			step = recordIssues(this.host.epic() as EpicState, this.host.config(), numbers.epic, numbers.stories);
+		} catch (error) {
+			return [`Created ${urls.join(", ")}, but did not record them: ${errorText(error)}`];
+		}
+		const lead = `Created the epic issue ${urls[0]} and ${urls.length - 1} story issue(s), linked as its sub-issues.`;
 		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
 	}
 
@@ -197,7 +291,7 @@ export class Effects {
 		if (dirty) return dirty;
 		const from = s.startSha ?? s.base;
 		if (!from) return undefined;
-		const ahead = await this.deps.exec("git", ["rev-list", "--count", `${from}..HEAD`], s.worktree);
+		const ahead = await this.host.sandbox().git(["rev-list", "--count", `${from}..HEAD`], s.worktree);
 		if (ahead.error) return `git rev-list failed in ${s.worktree}: ${toolFailure(ahead)}`;
 		if (!(Number(ahead.stdout.trim()) > 0)) return `no commits beyond ${s.startSha ? "the story's start" : s.base}`;
 		return undefined;
@@ -205,7 +299,7 @@ export class Effects {
 
 	/** Uncommitted or untracked files in a worktree, or why git could not tell. */
 	private async dirtyProblem(worktree: string): Promise<string | undefined> {
-		const status = await this.deps.exec("git", ["status", "--porcelain"], worktree);
+		const status = await this.host.sandbox().git(["status", "--porcelain"], worktree);
 		if (status.error) return `git status failed in ${worktree}: ${toolFailure(status)}`;
 		const files = status.stdout.split(/\r?\n/).map((line) => line.slice(3).trim()).filter(Boolean);
 		if (files.length === 0) return undefined;
@@ -218,8 +312,19 @@ export class Effects {
 		const s = storyOf(state, id);
 		if (!s) return [];
 		if (!s.branch || !s.worktree || !s.base) return [`Story ${id} has no branch, so no PR was opened.`];
+		const notPushed = (why: string) =>
+			`Story ${id}: not pushed: ${why} A push first exports the story's branch from the sandbox, so its PR waits too. The story stays at ${s.stage}; once the epic can run, ask the user to type /story ${id} retry.`;
+		const paused = this.host.sandboxProblem();
+		if (paused) return [notPushed(paused)];
 		// Never push a dirty tree, and never open a PR with nothing in it.
-		const problem = await this.worktreeProblem(s);
+		let problem: string | undefined;
+		try {
+			problem = await this.worktreeProblem(s);
+		} catch (error) {
+			const why = this.pausedBy(error);
+			if (why) return [notPushed(why)];
+			throw error;
+		}
 		if (problem && draft) return [`Story ${id}: no draft PR: ${problem}.`];
 		if (problem) {
 			return [`Story ${id}: not pushed: ${problem}. The story stays at ${s.stage}. Have the work committed (or the stray files removed) in ${s.worktree}, then ask the user to type /story ${id} retry.`];
@@ -227,20 +332,25 @@ export class Effects {
 		let url: string;
 		const notes: string[] = [];
 		try {
+			// The host repo's branch must be the tree's before anything is pushed from it.
+			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
 			if (!s.prUrl) {
 				const moved = await this.goneBase(id, s);
 				if (moved) notes.push(moved);
 			}
 			if (s.prUrl && s.draft) {
 				// The story already has a draft PR: push the new commits, and mark it ready when the story passed.
-				await this.tool("git", ["push", "--no-verify", "-u", "origin", `refs/heads/${s.branch}:refs/heads/${s.branch}`], s.worktree);
-				if (!draft) await this.tool("gh", ["pr", "ready", s.prUrl], s.worktree);
+				// Credentialed calls run in the main checkout: linked worktrees share its refs, and a container story's tree is not on the host.
+				await this.tool("git", ["push", "--no-verify", "-u", "origin", `refs/heads/${s.branch}:refs/heads/${s.branch}`], this.host.mainRoot());
+				if (!draft) await this.tool("gh", ["pr", "ready", s.prUrl], this.host.mainRoot());
 				url = s.prUrl;
 			} else {
 				const body = prBody(state, s, reviewSummary(s), proofSummary(s, join(epicDir(this.host.mainRoot(), state.slug), "proof", id)));
-				url = await this.deps.openPr({ cwd: s.worktree, branch: s.branch, base: s.base as string, title: s.spec.title, body, draft });
+				url = await this.deps.openPr({ cwd: this.host.mainRoot(), branch: s.branch, base: s.base as string, title: s.spec.title, body, draft });
 			}
 		} catch (error) {
+			const why = this.pausedBy(error);
+			if (why) return [...notes, notPushed(why)];
 			const retry = draft ? "" : ` Fix the cause (gh auth status, the origin remote), then ask the user to type /story ${id} retry.`;
 			return [...notes, `Story ${id}: the ${draft ? "draft " : ""}PR could not be opened: ${errorText(error)} The story stays at ${s.stage}.${retry}`];
 		}
@@ -262,7 +372,7 @@ export class Effects {
 	private async goneBase(id: string, s: StoryState): Promise<string | undefined> {
 		const state = this.host.epic() as EpicState;
 		if (!s.base || !s.worktree || !s.spec.dependsOn.some((dep) => storyOf(state, dep)?.branch === s.base)) return undefined;
-		const found = await this.deps.exec("git", ["ls-remote", "--exit-code", "--heads", "origin", s.base], s.worktree);
+		const found = await this.deps.exec("git", ["ls-remote", "--exit-code", "--heads", "origin", s.base], this.host.mainRoot());
 		// Exit 2 is "no such ref". Any other failure (no network, say) leaves the base alone; gh reports it.
 		if ((found.error as { code?: unknown } | undefined)?.code !== 2) return undefined;
 		const remote = await this.deps.exec("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], this.host.mainRoot());
@@ -278,6 +388,8 @@ export class Effects {
 
 	/** A new worktree for the story. A single dependency's branch is its base, else the default branch, fetched first. */
 	async makeWorktree(id: string, s: StoryState, runId: string): Promise<{ branch: string; dir: string; base: string; start?: string; note?: string }> {
+		const paused = this.host.sandboxProblem();
+		if (paused) throw new SandboxPaused(paused);
 		const state = this.host.epic() as EpicState;
 		const root = this.host.mainRoot();
 		let base: string;
@@ -303,21 +415,39 @@ export class Effects {
 				startPoint = base;
 			}
 		}
-		const made = this.deps.createWorktree(root, `${id} ${state.name}`, runId, startPoint);
-		const head = await this.deps.exec("git", ["rev-parse", "HEAD"], made.dir);
+		const sandbox = this.host.sandbox();
+		const made = await sandbox.createWorktree(root, `${id} ${state.name}`, runId, startPoint);
+		const head = await sandbox.git(["rev-parse", "HEAD"], made.dir);
 		const start = head.error ? undefined : head.stdout.trim() || undefined;
 		return { ...made, base, start, note };
 	}
 
+	/** Brings the story's branch from its tree into the host repo. Returns why it could not, or undefined; throws SandboxPaused. */
+	async exportBranch(id: string, s: StoryState): Promise<string | undefined> {
+		if (!s.branch || !s.worktree) return undefined;
+		const paused = this.host.sandboxProblem();
+		if (paused) throw new SandboxPaused(paused);
+		try {
+			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
+			return undefined;
+		} catch (error) {
+			if (isSandboxPaused(error)) throw error;
+			return `Story ${id}: could not export branch ${s.branch} to the host repo: ${errorText(error).replace(/[.\s]*$/, "")}. It is exported again before its push.`;
+		}
+	}
+
 	/** Removes a worktree and its local branch that no run used. Returns what failed. */
 	async removeWorktree(dir: string, branch: string): Promise<string[]> {
-		const root = this.host.mainRoot();
-		const lines: string[] = [];
-		const removed = await this.deps.exec("git", ["worktree", "remove", "--force", dir], root);
-		if (removed.error) lines.push(`Could not remove the unused worktree ${dir}: ${`${removed.stderr}${removed.stdout}`.trim() || removed.error.message}`);
-		const deleted = await this.deps.exec("git", ["branch", "-D", branch], root);
-		if (deleted.error) lines.push(`Could not delete the unused branch ${branch}: ${`${deleted.stderr}${deleted.stdout}`.trim() || deleted.error.message}`);
-		return lines;
+		const paused = this.host.sandboxProblem();
+		if (paused) return [`Could not remove worktree ${dir}: ${paused}`];
+		try {
+			const failed = await this.host.sandbox().removeWorktree(this.host.mainRoot(), { branch, dir });
+			return failed ? [failed] : [];
+		} catch (error) {
+			const why = this.pausedBy(error);
+			if (why) return [`Could not remove worktree ${dir}: ${why}`];
+			throw error;
+		}
 	}
 
 	userAgentsDir(): string {
@@ -426,8 +556,19 @@ export class Effects {
 		};
 		if (s.prUrl) await attempt(`Closed PR ${s.prUrl}`, `close PR ${s.prUrl}`, "gh", ["pr", "close", s.prUrl]);
 		if (s.issue !== undefined) await attempt(`Closed issue #${s.issue}`, `close issue #${s.issue}`, "gh", ["issue", "close", String(s.issue), "--reason", "not planned"]);
-		if (s.worktree) await attempt(`Removed worktree ${s.worktree}`, `remove worktree ${s.worktree}`, "git", ["worktree", "remove", "--force", s.worktree]);
-		if (s.branch) await attempt(`Deleted local branch ${s.branch}`, `delete local branch ${s.branch}`, "git", ["branch", "-D", s.branch]);
+		if (s.worktree && s.branch) {
+			// Closing the PR and issue needs only the host; the worktree needs the sandbox.
+			const paused = this.host.sandboxProblem();
+			let failed: string | undefined;
+			try {
+				failed = paused ? `Could not remove worktree ${s.worktree}: ${paused}` : await this.host.sandbox().removeWorktree(root, { branch: s.branch, dir: s.worktree });
+			} catch (error) {
+				const why = this.pausedBy(error);
+				if (!why) throw error;
+				failed = `Could not remove worktree ${s.worktree}: ${why}`;
+			}
+			lines.push(...(failed ? [failed] : [`Removed worktree ${s.worktree}.`, `Deleted local branch ${s.branch}.`]));
+		}
 		return lines;
 	}
 }

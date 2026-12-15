@@ -4,6 +4,9 @@ import { resolve } from "node:path";
 /** The tools a session in orchestrator mode (or a read-only helper) keeps. bash keeps the write guard. */
 export const ORCHESTRATOR_TOOLS = ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"] as const;
 
+/** Tools refused while the main session is isolated: nothing runs them in the container, and they would touch the host. */
+export const REFUSED_WHEN_ISOLATED: ReadonlySet<string> = new Set(["edit", "write", "powershell"]);
+
 /** True when a restricted session may not run this tool call: a tool outside `allowed`, or bash that writes. */
 export function toolBlocked(toolName: string, command: string | undefined, allowed: ReadonlySet<string>): boolean {
 	if (!allowed.has(toolName)) return true;
@@ -837,49 +840,4 @@ function remoteCheck(command: string): string | undefined {
 /** A tool, MCP tools included, whose name says it merges or deletes or moves a branch ref. */
 export function isForbiddenTool(toolName: string): boolean {
 	return /merge|delete[_-]?(branch|ref)|update[_-]?ref/i.test(toolName);
-}
-
-const ISSUE_API = /^\/?repos\/[^/\s]+\/[^/\s]+\/issues\/\d+$/;
-const SUB_ISSUES_API = /^\/?repos\/[^/\s]+\/[^/\s]+\/issues\/\d+\/sub_issues$/;
-
-/** One gh command the issue writer may run, or why not. */
-function issueCommandProblem(words: string[]): string | undefined {
-	const [cmd, ...args] = words;
-	if (baseName(cmd) !== "gh") return `${cmd} is not one of the issue writer's gh commands`;
-	const positional = args.filter((a, i) => !a.startsWith("-") && !a.startsWith("<<") && !GH_VALUE_OPTIONS.includes(args[i - 1] ?? ""));
-	const [group, sub] = positional;
-	const pair = `${group ?? ""} ${sub ?? ""}`;
-	if (args.some((a) => a.startsWith("<<")) && pair !== "issue create") return "a heredoc outside gh issue create";
-	if (["repo view", "label list", "issue create", "issue view", "issue list"].includes(pair)) return undefined;
-	if (group !== "api") return `gh ${pair.trim()} is not one of the issue writer's gh commands`;
-	const path = positional[1] ?? "";
-	const flags = args.filter((a) => a.startsWith("-"));
-	const jq = (i: number) => args[i - 1] === "--jq" || args[i - 1] === "-q";
-	const extra = args.filter((a, i) => a !== path && a !== "api" && !jq(i) && !["--jq", "-q", "--silent"].includes(a) && !/^--jq=/.test(a));
-	if (ISSUE_API.test(path) && extra.length === 0) return undefined;
-	if (SUB_ISSUES_API.test(path) && flags.filter((f) => f !== "--silent").join(" ") === "-F" && extra.length === 2 && extra[0] === "-F" && /^sub_issue_id=\d+$/.test(extra[1])) return undefined;
-	return `gh api ${path} with ${extra.join(" ") || "that path"} is not one of the issue writer's calls`;
-}
-
-/**
- * Why the issue writer's bash may not run this, if it may not. It is the one credentialed role, so it runs only its gh commands:
- * gh repo view, gh label list, gh issue create|view|list, and gh api reads of an issue or its sub-issue link. No pipes, no
- * substitutions, no redirects, nothing else.
- */
-export function issueWriterProblem(command: string): string | undefined {
-	if (substitutions(command).length > 0) return "a command substitution";
-	if (/<<</.test(command)) return "a herestring";
-	const { text, expanded } = heredocs(command);
-	// The issue writer holds the user's token: no expansion may put a variable's value into an issue.
-	if (expanded.some((body) => /[$`]/.test(body))) return "an expansion in a heredoc (quote its delimiter: <<'EOF')";
-	for (const segment of splitPipeline(text)) {
-		if (segment.piped) return "a pipe";
-		const { words, redirectsToFile } = parseSegment(segment.text);
-		if (words.length === 0) continue;
-		if (redirectsToFile) return "a redirect to a file";
-		if (words.some(live)) return "an expansion ($VAR): write the text out";
-		const problem = issueCommandProblem(words);
-		if (problem) return problem;
-	}
-	return undefined;
 }

@@ -40,5 +40,7 @@
 	"rubberDuck": {
 		"anthropic": "rubber-duck-openai",
 		"openai": "rubber-duck-anthropic"
-	}
+	},
+	"requireIsolation": false,
+	"isolation": {}
 }

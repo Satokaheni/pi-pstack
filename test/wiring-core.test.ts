@@ -6,6 +6,7 @@ import { after, beforeEach, test } from "node:test";
 import { startEpic, type EpicState, type StoryState } from "../extensions/pstack/epic.ts";
 import { DEFAULT_STEPS } from "../extensions/pstack/steps.ts";
 import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
+import { PlainSandbox, type Tree } from "../extensions/pstack/sandbox.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { ALL_MODELS, dirs, FakeManager, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
 
@@ -260,60 +261,84 @@ test("a non-shell tool that merges or deletes a branch is refused in every sessi
 	assert.equal(((await sub.emit("tool_call", toolCall("delete_branch", { branch: "pstack/s1" }), sub.ctx)) as { block: boolean }).block, true);
 });
 
-test("the issue writer's bash runs only its gh commands; its read tools stay", async () => {
-	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "issues", PSTACK_RESULT: "issues", PSTACK_ROLE: "issue-writer" });
-	const { start, emit, ctx } = setup();
-	await start();
-	for (const cmd of ["git status", "gh pr list", "gh issue list | head", "gh auth token", "gh issue list | sh"]) {
-		const blocked = (await emit("tool_call", toolCall("bash", { command: cmd }), ctx)) as { block: boolean; reason: string };
-		assert.equal(blocked?.block, true, cmd);
-		// The remote guard refuses some of them first.
-		assert.match(blocked.reason, /issue writer|never merges/, cmd);
-	}
-	assert.equal(((await emit("tool_call", toolCall("powershell", { command: "Get-ChildItem" }), ctx)) as { block: boolean }).block, true);
-	assert.equal(await emit("tool_call", toolCall("bash", { command: 'gh issue list --search "Shop"' }), ctx), undefined);
-	assert.equal(await emit("tool_call", toolCall("bash", { command: "gh api repos/{owner}/{repo}/issues/4 --jq .id" }), ctx), undefined);
-	for (const name of ["read", "grep", "find", "ls"]) assert.equal(await emit("tool_call", toolCall(name, { path: "." }), ctx), undefined, name);
-	assert.equal(await emit("tool_call", toolCall("submit_result", { summary: "x" }), ctx), undefined);
-	// Every other tool runs with the user's credentials too, so the issue writer gets none of them (m4).
-	for (const name of ["edit", "write", "task", "mcp", "github_create_pr", "web_fetch", "todo"]) {
-		const blocked = (await emit("tool_call", toolCall(name, {}), ctx)) as { block: boolean; reason: string } | undefined;
-		assert.equal(blocked?.block, true, name);
-		assert.match(blocked?.reason ?? "", /issue writer/, name);
-	}
-});
-
-test("the issue writer's rules follow the step's result kind, not its id", async () => {
-	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a5", PSTACK_DEPTH: "1", PSTACK_STAGE: "tickets", PSTACK_RESULT: "issues", PSTACK_ROLE: "issue-writer" });
-	const tickets = setup();
-	await tickets.start();
-	assert.equal(((await tickets.emit("tool_call", toolCall("edit", {}), tickets.ctx)) as { block: boolean }).block, true);
-	assert.equal(((await tickets.emit("tool_call", toolCall("bash", { command: "git status" }), tickets.ctx)) as { block: boolean }).block, true);
-	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a6", PSTACK_STAGE: "issues", PSTACK_RESULT: "code", PSTACK_ROLE: "code-writer" });
-	const code = setup();
-	await code.start();
-	assert.equal(await code.emit("tool_call", toolCall("edit", {}), code.ctx), undefined);
-	assert.equal(await code.emit("tool_call", toolCall("bash", { command: "git status" }), code.ctx), undefined);
-});
-
-test("the issue writer is the one role spawned with the user's GitHub credentials", async () => {
+/** An epic at its issues step, with story s2 depending on s1. */
+function saveAtIssues(): EpicState {
 	const state: EpicState = { ...startEpic("Shop", "epic", Date.UTC(2026, 11, 12), DEFAULT_STEPS), phase: "issues", approved: true };
-	state.stories = { s1: story({}) };
-	state.order = ["s1"];
+	state.stories = { s1: story({}), s2: story({ spec: { id: "s2", title: "Story s2", acceptance: ["it works"], dependsOn: ["s1"] } }) };
+	state.order = ["s1", "s2"];
 	saveEpic(dirs.repo, state);
-	const { start, tool, manager } = setup();
+	return state;
+}
+
+const DRAFTS = {
+	epic: { title: "Shop", body: "The shop epic." },
+	stories: { s1: { title: "Cart", body: "- [ ] cart works" }, s2: { title: "Checkout", body: "- [ ] checkout works" } },
+};
+
+/** gh as GitHub answers it: issue create prints the new issue's URL, the issue read prints its id. Records each call and the body it sent. */
+function fakeGh(seen: { line: string; cwd: string; body?: string }[], fail?: string) {
+	let next = 40;
+	return async (file: string, args: string[], cwd: string): Promise<ToolOutput> => {
+		const line = `${file} ${args.join(" ")}`;
+		const bodyAt = args.indexOf("--body-file");
+		seen.push({ line, cwd, body: bodyAt >= 0 ? readFileSync(args[bodyAt + 1], "utf8") : undefined });
+		if (fail && line.startsWith(fail)) return failed("HTTP 502");
+		if (line.startsWith("gh issue create")) return { stdout: `https://github.com/o/r/issues/${next++}\n`, stderr: "" };
+		const read = /^gh api repos\/\{owner\}\/\{repo\}\/issues\/(\d+) --jq \.id$/.exec(line);
+		return { stdout: read ? `${900 + Number(read[1])}\n` : "", stderr: "" };
+	};
+}
+
+test("create-issues runs gh issue create for the epic and each story, then links sub-issues", async () => {
+	const state = saveAtIssues();
+	const seen: { line: string; cwd: string; body?: string }[] = [];
+	const { start, tool, manager, nextMessage } = setup(ALL_MODELS, OK, { deps: { exec: fakeGh(seen) } });
 	await start();
 	assert.match(await tool("task", { role: "issue-writer", description: "issues", prompt: "p" }), /Started/);
-	assert.equal(manager.started[0].credentials, true);
+	const message = nextMessage();
+	manager.finish("a1", DRAFTS);
+	const text = await message;
+	const file = (line: string) => line.replace(/--body-file \S+/, "--body-file <f>");
+	assert.deepEqual(
+		seen.map((call) => file(call.line)),
+		[
+			"gh issue create --title Shop --body-file <f>",
+			"gh issue create --title Cart --body-file <f>",
+			"gh issue create --title Checkout --body-file <f>",
+			"gh api repos/{owner}/{repo}/issues/41 --jq .id",
+			"gh api repos/{owner}/{repo}/issues/42 --jq .id",
+			"gh api --method POST repos/{owner}/{repo}/issues/40/sub_issues -F sub_issue_id=941",
+			"gh api --method POST repos/{owner}/{repo}/issues/40/sub_issues -F sub_issue_id=942",
+		],
+	);
+	assert.ok(seen.every((call) => call.cwd === dirs.repo), "gh runs in the main checkout");
+	assert.equal(seen[0].body, "The shop epic.");
+	assert.match(seen[2].body ?? "", /^- \[ \] checkout works\n\nDepends on #41\nPart of #40\n?$/);
+	assert.match(text, /issues\/40/);
+	const saved = readState(state.slug);
+	assert.equal(saved.epicIssue, 40);
+	assert.equal(saved.stories.s1.issue, 41);
+	assert.equal(saved.stories.s2.issue, 42);
+	assert.equal(saved.phase, "running");
 });
 
-test("other roles and helpers are spawned without credentials", async () => {
-	saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
-	const { start, tool, manager } = setup();
+test("a failed gh call leaves the issues step in place and lists the issues already created", async () => {
+	const state = saveAtIssues();
+	const seen: { line: string; cwd: string; body?: string }[] = [];
+	const { start, tool, manager, nextMessage } = setup(ALL_MODELS, OK, { deps: { exec: fakeGh(seen, "gh issue create --title Checkout") } });
 	await start();
-	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /Started/);
-	assert.match(await tool("task", { description: "look", prompt: "p" }), /Started/);
-	assert.deepEqual(manager.started.map((o) => o.credentials), [undefined, undefined]);
+	await tool("task", { role: "issue-writer", description: "issues", prompt: "p" });
+	const message = nextMessage();
+	manager.finish("a1", DRAFTS);
+	const text = await message;
+	assert.match(text, /gh issue create --title Checkout/);
+	assert.match(text, /HTTP 502/);
+	assert.match(text, /https:\/\/github\.com\/o\/r\/issues\/40/);
+	assert.match(text, /https:\/\/github\.com\/o\/r\/issues\/41/);
+	assert.equal(seen.length, 3, "nothing runs after the failed call");
+	const saved = readState(state.slug);
+	assert.equal(saved.phase, "issues");
+	assert.equal(saved.epicIssue, undefined);
 });
 
 test("the main session's bash runs without GitHub credentials while orchestrator mode is on", async () => {
@@ -467,7 +492,7 @@ test("worktree base: a single dependency's branch", async () => {
 	});
 	const made: (string | undefined)[] = [];
 	const { start, tool } = setup(ALL_MODELS, OK, {
-		deps: { createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s2-a1", dir: dirs.wt }) },
+		deps: { createWorktree: async (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s2-a1", dir: dirs.wt }) },
 	});
 	await start();
 	assert.match(await tool("task", { role: "impl-planner", story: "s2", description: "plan", prompt: "p" }), /Started/);
@@ -482,7 +507,7 @@ test("worktree base: origin/HEAD, fetched first; a failed fetch is reported", as
 	const { start, tool } = setup(ALL_MODELS, OK, {
 		deps: {
 			exec: execAnswers({ "git symbolic-ref": { stdout: "origin/main\n", stderr: "" }, "git fetch": failed("could not resolve host") }, seen),
-			createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
+			createWorktree: async (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
 		},
 	});
 	await start();
@@ -502,7 +527,7 @@ test("worktree base: the current branch without origin/HEAD, else a refusal", as
 	const { start, tool, manager } = setup(ALL_MODELS, OK, {
 		deps: {
 			exec: async (file, args, cwd) => (args[0] === "rev-parse" ? current : execAnswers({ "git symbolic-ref": failed("not a symbolic ref") }, seen)(file, args)),
-			createWorktree: (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
+			createWorktree: async (_cwd, _label, _id, base) => (made.push(base), { branch: "pstack/s1-a1", dir: dirs.wt }),
 		},
 	});
 	await start();
@@ -599,6 +624,26 @@ test("/story retry at pr opens the PR again, once, with a proof summary that has
 	assert.equal(readState(state.slug).stories.s1.stage, "done");
 });
 
+test("pushes, PR calls and ls-remote run in the main checkout, not the story worktree", async () => {
+	saveStories({
+		s1: { stage: "done", branch: "pstack/s1", prUrl: "https://github.com/o/r/pull/1", started: true },
+		// Stacked on s1 with no PR yet: ls-remote, then gh pr create.
+		s2: { stage: "pr", worktree: dirs.wt, branch: "pstack/s2", base: "pstack/s1", started: true, spec: { id: "s2", title: "s2", acceptance: [], dependsOn: ["s1"] } },
+		// A draft PR that already exists: push, then gh pr ready.
+		s3: { stage: "pr", worktree: dirs.wt, branch: "pstack/s3", base: "main", started: true, prUrl: "https://github.com/o/r/pull/3", draft: true },
+	});
+	const { start, calls, nextMessage } = setup();
+	const resumed = nextMessage();
+	await start();
+	await resumed;
+	// The stories' PRs open one after another: wait for the last call.
+	for (let i = 0; i < 200 && !calls.exec.some((call) => call.file === "gh" && call.args[0] === "pr"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	const credentialed = calls.exec.filter((call) => call.args[0] === "push" || call.args[0] === "ls-remote" || (call.file === "gh" && call.args[0] === "pr"));
+	assert.deepEqual(credentialed.map((call) => `${call.file} ${call.args[0]}`).sort(), ["gh pr", "git ls-remote", "git push"]);
+	assert.ok(credentialed.every((call) => call.cwd === dirs.repo), "git push, ls-remote and gh pr ready run in the main checkout");
+	assert.deepEqual(calls.prs.map((opts) => opts.cwd), [dirs.repo], "gh pr create runs in the main checkout");
+});
+
 test("drop without a UI needs auto mode", async () => {
 	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
 	const { start, command, calls } = setup(ALL_MODELS, OK, { hasUI: false });
@@ -644,3 +689,120 @@ class HeldStops extends FakeManager {
 		this.held.get(id)?.();
 	}
 }
+
+// ---- the sandbox's epic folder and branches ----
+
+/** The host sandbox, with the epic folder and branch export recorded in `log` (with what had happened by then). */
+class RecordingSandbox extends PlainSandbox {
+	constructor(
+		private readonly log: string[],
+		private readonly manager: FakeManager,
+		private readonly exportError?: string,
+	) {
+		super({
+			runCommand: async () => OK,
+			exec: async (_file, args) => ({ stdout: args[0] === "rev-list" ? "1\n" : "", stderr: "" }),
+			createWorktree: async () => ({ branch: "pstack/s1-a1", dir: dirs.wt }),
+		});
+	}
+
+	override async seedEpic(mainRoot: string, slug: string): Promise<void> {
+		this.log.push(`seed ${slug} in ${mainRoot} after ${this.manager.started.length} starts`);
+	}
+
+	override async syncEpic(mainRoot: string, slug: string): Promise<string[]> {
+		this.log.push(`sync ${slug} in ${mainRoot}`);
+		return ["Not copied from the epic folder: proof/s1/shot.png (symlink)."];
+	}
+
+	override async exportBranch(mainRoot: string, tree: Tree, since?: string): Promise<void> {
+		this.log.push(`export ${tree.branch} from ${tree.dir} since ${since} into ${mainRoot}`);
+		if (this.exportError) throw new Error(this.exportError);
+	}
+}
+
+const START = "0123456789abcdef0123456789abcdef01234567";
+
+test("a push exports the branch first", async () => {
+	const state = saveSmall({ stage: "pr", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, startSha: START });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const { start, nextMessage } = setup(ALL_MODELS, OK, {
+		manager,
+		deps: {
+			sandbox: new RecordingSandbox(log, manager),
+			openPr: async (opts) => (log.push(`push ${opts.branch} from ${opts.cwd}`), "https://github.com/o/r/pull/9"),
+		},
+	});
+	const resumed = nextMessage();
+	await start();
+	assert.match(await resumed, /PR https:\/\/github.com\/o\/r\/pull\/9/);
+	assert.deepEqual(log, [`export pstack/s1 from ${dirs.wt} since ${START} into ${dirs.repo}`, `push pstack/s1 from ${dirs.repo}`]);
+	assert.equal(readState(state.slug).stories.s1.stage, "done");
+});
+
+test("a branch that cannot be exported is not pushed", async () => {
+	const state = saveSmall({ stage: "pr", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, startSha: START });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const { start, nextMessage } = setup(ALL_MODELS, OK, {
+		manager,
+		deps: {
+			sandbox: new RecordingSandbox(log, manager, "the exported bundle for pstack/s1 is not a plain file"),
+			openPr: async (opts) => (log.push(`push ${opts.branch}`), "https://github.com/o/r/pull/9"),
+		},
+	});
+	const resumed = nextMessage();
+	await start();
+	assert.match(await resumed, /could not be opened: the exported bundle for pstack\/s1 is not a plain file/);
+	assert.ok(!log.some((line) => line.startsWith("push")), log.join("\n"));
+	assert.equal(readState(state.slug).stories.s1.stage, "pr");
+});
+
+test("a role run gets the epic folder seeded before it starts and synced after; committed author work is exported", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test", startSha: START });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const { start, tool, nextMessage } = setup(ALL_MODELS, OK, { manager, deps: { sandbox: new RecordingSandbox(log, manager) } });
+	await start();
+	assert.match(await tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" }), /Started/);
+	assert.deepEqual(log, [`seed ${state.slug} in ${dirs.repo} after 0 starts`]);
+	const message = nextMessage();
+	manager.finish("a1", {});
+	const text = await message;
+	assert.deepEqual(log.slice(1), [`sync ${state.slug} in ${dirs.repo}`, `export pstack/s1 from ${dirs.wt} since ${START} into ${dirs.repo}`]);
+	assert.match(text, /Not copied from the epic folder: proof\/s1\/shot\.png \(symlink\)\./);
+});
+
+test("a spawn whose epic folder cannot be seeded does not start, and its new worktree goes", async () => {
+	saveSmall({ stage: "impl" });
+	const log: string[] = [];
+	const manager = new FakeManager();
+	const sandbox = new RecordingSandbox(log, manager);
+	sandbox.seedEpic = async () => {
+		throw new Error("cp: cannot overwrite directory");
+	};
+	sandbox.removeWorktree = async (_mainRoot, tree) => (log.push(`remove ${tree.dir} ${tree.branch}`), undefined);
+	const seen: string[] = [];
+	const { start, tool } = setup(ALL_MODELS, OK, {
+		manager,
+		deps: { sandbox, exec: execAnswers({ "git rev-parse": { stdout: "main\n", stderr: "" } }, seen) },
+	});
+	await start();
+	const text = await tool("task", { role: "impl-planner", story: "s1", description: "plan", prompt: "p" });
+	assert.match(text, /Could not copy the epic folder into the sandbox: cp: cannot overwrite directory/);
+	assert.equal(manager.started.length, 0);
+	assert.deepEqual(log, [`remove ${dirs.wt} pstack/s1-a1`]);
+});
+
+test("an author run whose branch cannot be exported says so in a whole sentence, and still records the run", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, testCommand: "npm test", startSha: START });
+	const manager = new FakeManager();
+	const { start, tool, nextMessage } = setup(ALL_MODELS, OK, { manager, deps: { sandbox: new RecordingSandbox([], manager, "git fetch of the exported bundle for pstack/s1 failed: fatal: bad object") } });
+	await start();
+	await tool("task", { role: "code-writer", story: "s1", description: "write code", prompt: "p" });
+	const message = nextMessage();
+	manager.finish("a1", {});
+	assert.match(await message, /could not export branch pstack\/s1 to the host repo: git fetch of the exported bundle for pstack\/s1 failed: fatal: bad object\. It is exported again before its push\./);
+	assert.equal(readState(state.slug).stories.s1.stage, "code-review");
+});

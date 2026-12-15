@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { EpicState } from "./epic.ts";
+import { skipGatedProof, type EpicState } from "./epic.ts";
+import { gatePlan } from "./results.ts";
 import { DEFAULT_STEPS } from "./steps.ts";
 
 const EXCLUDE_LINE = ".pi/pstack/";
@@ -23,6 +24,16 @@ function gitCommonDir(cwd: string): string | undefined {
 export function mainCheckoutRoot(cwd: string): string | undefined {
 	const common = gitCommonDir(cwd);
 	return common ? dirname(common) : undefined;
+}
+
+/** The checkout `cwd` is in: a linked worktree's own folder, or the main checkout. `undefined` outside git. */
+export function checkoutRoot(cwd: string): string | undefined {
+	try {
+		const out = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		return out ? resolve(out) : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** Keeps `.pi/pstack/` out of `git status` without touching the tracked .gitignore. */
@@ -109,6 +120,17 @@ export function loadActiveEpic(mainRoot: string): { epic: EpicState | undefined;
 			if (state.phase === "done") continue;
 			// An epic saved before epics kept their own steps ran the default workflow.
 			state.steps ??= structuredClone(DEFAULT_STEPS);
+			// An epic saved before isolation ran its agents on the host.
+			state.isolation ??= "plain";
+			// A plan stored before the proof gate must not reach a prover in a container epic.
+			for (const [id, story] of Object.entries(state.stories)) {
+				if (!story.plan) continue;
+				const gated = gatePlan(story.plan, state.isolation);
+				if (gated === story.plan) continue;
+				story.plan = gated;
+				// A story already at its proof step must not get a prover: it moves on, and a resume redoes the check or PR it reaches.
+				skipGatedProof(state, id);
+			}
 			if (!epic || state.createdAt > epic.createdAt) epic = state;
 		} catch {
 			skipped.push(slug);

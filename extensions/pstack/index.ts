@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,7 +7,11 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type BashSpawnContext,
 	createBashToolDefinition,
+	createFindToolDefinition,
+	createGrepToolDefinition,
+	createLsToolDefinition,
 	createPowerShellToolDefinition,
+	createReadToolDefinition,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -29,15 +34,18 @@ import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts
 import { limitOf } from "./epic.ts";
 import { waitingOnMerge } from "./epic-stories.ts";
 import type { OrchestratorDeps } from "./effects.ts";
+import { chooseSandbox } from "./isolation.ts";
 import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
-import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
+import { isSandboxPaused, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
+import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
@@ -51,10 +59,12 @@ const MODEL_RULES = [
 const MAX_DEPTH = 3;
 const REPORT_CAP = 48 * 1024;
 const REMOTE_REASON = "pstack never merges PRs or deletes remote branches; the user does that.";
-const ISSUE_REASON =
-	"The issue writer's bash runs only gh repo view, gh label list, gh issue create|view|list, and gh api reads of an issue or its sub_issues link, one command at a time with no pipes or substitutions.";
 const ROLE_HELPER_REASON =
 	"A role subagent's task starts only a read-only helper, in this worktree, on the role's own model: it takes no model, role or worktree. Do the writing yourself.";
+const POWERSHELL_REASON = "use bash: in an isolated session the shell runs in a Linux container";
+const OLD_CORE_REASON = "this session's orchestrator was made by an older pstack that cannot say where its tools run; restart Pi to use them";
+const OLD_SANDBOX_REASON = "this session's container was made by an older pstack that cannot run a task in place; restart Pi, or give the task worktree: true";
+const SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const HELPER_REASON =
 	"You are a read-only helper: you keep only read-only tools, and bash cannot change files. Report what you found; the orchestrator delegates changes.";
 
@@ -94,6 +104,35 @@ function report(run: SubagentRun): string {
 }
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * For a worktree run in a container: when it ends, its branch is fetched into the host repo as pstack/<name>, through the
+ * bundle flow. Returns what that adds to the run's report.
+ */
+async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree): Promise<() => Promise<string[]>> {
+	// From the commit the tree started at, which the host has: the bundle holds only the run's own commits.
+	const head = await sandbox.git(["rev-parse", "HEAD"], tree.dir).catch(() => undefined);
+	const since = head && !head.error && SHA.test(head.stdout.trim()) ? head.stdout.trim() : undefined;
+	return async () => {
+		try {
+			// A run that committed nothing has no branch to bring: its tree is still at the commit it started from.
+			const count = since ? await sandbox.git(["rev-list", "--count", `${since}..HEAD`], tree.dir) : undefined;
+			if (count && !count.error && count.stdout.trim() === "0") {
+				const status = await sandbox.git(["status", "--porcelain"], tree.dir);
+				const dirty = !status.error && status.stdout.trim() !== "";
+				return [`Branch ${tree.branch} made no commits, so there is nothing to bring to the host repo.${dirty ? ` Its uncommitted edits stay in the container's volume at ${tree.dir}.` : ""}`];
+			}
+			await sandbox.exportBranch(mainRoot, tree, since);
+			return [`Branch ${tree.branch} is in the host repo.`];
+		} catch (error) {
+			const where = `it is in the container's volume at ${tree.dir}`;
+			if (isSandboxPaused(error)) return [`${error.message}. Branch ${tree.branch} was not brought to the host repo; ${where}.`];
+			return [`Could not bring branch ${tree.branch} to the host repo: ${errorText(error)}. ${where[0].toUpperCase()}${where.slice(1)}.`];
+		}
+	};
+}
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
 
@@ -164,9 +203,12 @@ const prNumber = (url: string): string => {
 	return match ? `#${match[1]}` : url;
 };
 
-/** What the dashboard shows of the epic: `checkout-flow · wave 2/3`, and per story `wave 2 · code review 2/3`. */
-export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false): EpicView {
-	if (!board) return { stories: [], auto, orchestrator };
+/**
+ * What the dashboard shows of the epic: `checkout-flow · wave 2/3`, per story `wave 2 · code review 2/3`, and the epic's
+ * mode: a container epic's with the session's isolation status, a plain epic's on its own (the status alone with no epic).
+ */
+export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false, status = ""): EpicView {
+	if (!board) return { stories: [], auto, orchestrator, isolation: status };
 	const { state, config, mergedPrs } = board;
 	const stories = state.order.map((id) => state.stories[id]).filter(Boolean);
 	const waves = Math.max(0, ...stories.map((s) => s.wave));
@@ -178,6 +220,8 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 		line,
 		auto,
 		orchestrator,
+		// A plain epic's agents run on the host whatever the session has, so the session's status would mislead.
+		isolation: (state.isolation ?? "plain") === "plain" ? "plain epic (agents on the host)" : ["container epic", status].filter(Boolean).join(" · "),
 		stories: state.order.filter((id) => state.stories[id]).map((id) => {
 			const s = state.stories[id];
 			const stuck = s.stage === "stuck";
@@ -194,10 +238,11 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 
 export interface PstackDeps extends OrchestratorDeps {
 	manager: SubagentManager;
+	/** The host sandbox: plain epics, a subagent's own tasks, and the main session until a container is chosen. A PlainSandbox when not given. */
+	sandbox?: Sandbox;
+	/** Picks the main session's sandbox at session start and on /isolation. */
+	chooseSandbox?: typeof chooseSandbox;
 }
-
-/** The tools of an issues step, the one step kind that runs with the user's credentials. */
-const ISSUE_WRITER_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", "bash", "submit_result"]);
 
 export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> = {}) {
 	const depth = Number(process.env.PSTACK_DEPTH ?? 0);
@@ -216,10 +261,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		runCommand,
 		openPr,
 		exec: runTool,
-		createWorktree,
+		createWorktree: async (cwd, label, id, base) => createWorktree(cwd, label, id, base),
 		fetchPrState: ghPrState,
 		...overrides,
 	};
+	// The host. A subagent's own tasks always run here: natively inside the container, or on the host in plain mode.
+	const plain = overrides.sandbox ?? new PlainSandbox(deps);
+	const choose = overrides.chooseSandbox ?? chooseSandbox;
 	// The main session orchestrates, from a core shared by every session of this process in the repository
 	// (core.ts): /new, /resume, /fork and /reload keep its runs and epic. Subagents never orchestrate and own their runs.
 	let core: Core | undefined;
@@ -247,13 +295,18 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const mount = (m: SubagentManager) => {
 		const epic = (): EpicView | undefined => {
 			if (!core) return undefined;
-			return epicView(core.orchestrator.snapshot(), core.orchestrator.mode, core.orchestrator.auto());
+			// A core made by an older pstack (before a /reload) has no isolation status.
+			return epicView(core.orchestrator.snapshot(), core.orchestrator.mode, core.orchestrator.auto(), core.orchestrator.isolationStatus?.() ?? "");
 		};
 		dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout, epic);
 	};
 	if (manager) mount(manager);
 
-	const makeDucks = (m: SubagentManager, link: PiLink): Ducks => new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home });
+	// The main session's own runs: the session's sandbox once its check answers, or why requireIsolation refuses them.
+	// A core made by an older pstack (before a /reload) has neither method.
+	const ownSandbox = (orchestrator: Orchestrator): Promise<Sandbox | string> => orchestrator.ownSandbox?.() ?? Promise.resolve(orchestrator.sessionSandbox?.() ?? plain);
+	const makeDucks = (m: SubagentManager, link: PiLink, orchestrator: Orchestrator): Ducks =>
+		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => ownSandbox(orchestrator) });
 
 	const newCore = (key: string, root: string | undefined): Core => {
 		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
@@ -262,14 +315,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			new SubagentManager(({ provider, model, usage, note }) => {
 				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
 			});
-		const made: Core = {
-			key,
-			link,
-			manager: m,
-			orchestrator: new Orchestrator(link, m, deps, PKG_DIR, report),
-			ducks: makeDucks(m, link),
-			stopWatch: () => {},
-		};
+		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config, generation, sessionRoot) =>
+			choose({ home: deps.home, mainRoot, sessionRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
+		);
+		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {} };
 		// Subagents report their PR; only the main session asks GitHub how it stands.
 		made.stopWatch = watchPrStates(m, deps.fetchPrState, 60_000, made.orchestrator.prWatch());
 		cores().set(key, made);
@@ -288,7 +337,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const key = root ?? path.resolve(ctx.cwd);
 			const found = cores().get(key);
 			// A core made by an older pstack (before a /reload) has no rubber ducks yet.
-			if (found) found.ducks ??= makeDucks(found.manager, found.link);
+			if (found) found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
 			core = found ?? newCore(key, root);
 			core.link.bind(pi);
 			manager = core.manager;
@@ -314,14 +363,20 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		dashboard?.refresh();
 	});
 
+	/**
+	 * Where the main session's own tools run now: undefined for the host, a sandbox, or why they cannot run. A core made by
+	 * an older pstack (before a /reload) has no toolSandbox, so with orchestrator mode on its tools are refused.
+	 */
+	const toolPlace = async (): Promise<Sandbox | string | undefined> => {
+		const orchestrator = core?.orchestrator;
+		if (!orchestrator?.mode) return undefined;
+		if (typeof orchestrator.toolSandbox !== "function") return OLD_CORE_REASON;
+		return orchestrator.toolSandbox();
+	};
+
 	pi.on("tool_call", async (event, ctx) => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
 		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
-		// The issue writer holds the user's credentials, and any tool can spawn a process with them: it gets its read tools,
-		// its checked bash and submit_result, nothing else.
-		if (resultKind === "issues" && !ISSUE_WRITER_TOOLS.has(event.toolName)) {
-			return { block: true, reason: `The issue writer may use only ${[...ISSUE_WRITER_TOOLS].join(", ")}. Refused the tool ${event.toolName}.` };
-		}
 		if (event.toolName === "bash" || event.toolName === "powershell") {
 			const command = String(event.input.command ?? "");
 			// Agents never push: the extension pushes story branches. Only the user's own session (orchestrator mode off) may.
@@ -330,9 +385,6 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const push = userSession && /\bpush\b/.test(command) ? pushContextFor(cwd) : undefined;
 			const forbidden = isForbiddenRemote(command, push);
 			if (forbidden) return { block: true, reason: `${REMOTE_REASON} Refused: ${forbidden}.` };
-			// The issue writer is the one role with the user's GitHub credentials.
-			const problem = resultKind === "issues" ? (event.toolName === "bash" ? issueWriterProblem(command) : "PowerShell") : undefined;
-			if (problem) return { block: true, reason: `${ISSUE_REASON} Refused: ${problem}.` };
 			// The shared empty gh config folder must still be empty: an earlier command could have written a hosts.yml into it.
 			emptyGhConfigDir(deps.home);
 		}
@@ -340,20 +392,40 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const command = event.toolName === "bash" ? String(event.input.command ?? "") : undefined;
 			return toolBlocked(event.toolName, command, helperTools) ? { block: true, reason: HELPER_REASON } : undefined;
 		}
-		return core?.orchestrator.toolCall(event);
+		const blocked = core?.orchestrator.toolCall(event);
+		if (blocked) return blocked;
+		// powershell refuses in its own execute, with the way to go instead.
+		if (event.toolName !== "powershell" && REFUSED_WHEN_ISOLATED.has(event.toolName) && (await toolPlace()) !== undefined) {
+			return { block: true, reason: `${event.toolName} is not available in an isolated session` };
+		}
+		return undefined;
 	});
 
 	if (!subagentId) {
 		// The main session's shells run without GitHub credentials while it orchestrates. Subagents start without them.
 		const spawnHook = (context: BashSpawnContext): BashSpawnContext =>
 			core?.orchestrator.mode ? { ...context, env: withoutCredentials(context.env, emptyGhConfigDir(deps.home)) } : context;
+		// In orchestrator mode the tools run where the epic's (or the session's) container is, asked at each call: undefined
+		// is the host. A pause, or requireIsolation with no container, refuses the call; it never falls back to the host.
+		const container = async (tool: string): Promise<ToolContainer | undefined> => {
+			const where = await toolPlace();
+			if (where === undefined) return undefined;
+			if (typeof where === "string") throw new Error(where);
+			const found = asToolContainer(where);
+			if (found) return found;
+			throw new Error(`${tool} cannot run in this session's sandbox (${where.status()})`);
+		};
 		const bash = createBashToolDefinition(process.cwd());
 		pi.registerTool({
 			...bash,
 			defaultActive: false,
-			execute: (id, params, signal, onUpdate, ctx) => {
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("bash");
 				const settings = pi.getSettings?.();
-				const live = createBashToolDefinition(ctx.cwd, { shellPath: settings?.shellPath, commandPrefix: settings?.shellCommandPrefix, spawnHook });
+				// The host's shell settings and Pi's session variables are the host's: neither goes into the container.
+				const live = sandbox
+					? createBashToolDefinition(ctx.cwd, { operations: bashOperations(sandbox), exposeSessionEnvironment: false, spawnHook })
+					: createBashToolDefinition(ctx.cwd, { shellPath: settings?.shellPath, commandPrefix: settings?.shellCommandPrefix, spawnHook });
 				return live.execute(id, params, signal, onUpdate, ctx);
 			},
 		});
@@ -361,7 +433,51 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerTool({
 			...powershell,
 			defaultActive: false,
-			execute: (id, params, signal, onUpdate, ctx) => createPowerShellToolDefinition(ctx.cwd, { spawnHook }).execute(id, params, signal, onUpdate, ctx),
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				if (await container("powershell")) throw new Error(POWERSHELL_REASON);
+				return createPowerShellToolDefinition(ctx.cwd, { spawnHook }).execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const read = createReadToolDefinition(process.cwd());
+		pi.registerTool({
+			...read,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("read");
+				// Refused before Pi resolves it, so Pi never asks the host whether a path outside the sandbox exists.
+				if (sandbox) containerPath(sandbox, resolveToolPath(String(params.path ?? ""), ctx.cwd));
+				const autoResizeImages = pi.getSettings?.()?.images?.autoResize ?? true;
+				const live = createReadToolDefinition(ctx.cwd, { autoResizeImages, operations: sandbox ? readOperations(sandbox, signal) : undefined });
+				return live.execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const grep = createGrepToolDefinition(process.cwd());
+		pi.registerTool({
+			...grep,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("grep");
+				if (sandbox) return containerGrep(sandbox)(id, params, signal, onUpdate, ctx);
+				return createGrepToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const find = createFindToolDefinition(process.cwd());
+		pi.registerTool({
+			...find,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("find");
+				return createFindToolDefinition(ctx.cwd, sandbox ? { operations: findOperations(sandbox, signal) } : undefined).execute(id, params, signal, onUpdate, ctx);
+			},
+		});
+		const ls = createLsToolDefinition(process.cwd());
+		pi.registerTool({
+			...ls,
+			defaultActive: false,
+			execute: async (id, params, signal, onUpdate, ctx) => {
+				const sandbox = await container("ls");
+				return createLsToolDefinition(ctx.cwd, sandbox ? { operations: lsOperations(sandbox, { limit: params.limit, signal }) } : undefined).execute(id, params, signal, onUpdate, ctx);
+			},
 		});
 	}
 
@@ -376,11 +492,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			core.orchestrator.detach();
 			core = undefined;
 			if (event.reason === "quit") {
-				for (const each of cores().values()) {
+				const all = [...cores().values()];
+				cores().clear();
+				for (const each of all) {
 					each.manager.stopAll();
 					each.stopWatch();
 				}
-				cores().clear();
+				await Promise.all(all.map((each) => each.orchestrator.closeSandboxes?.()));
 			}
 		} else if (event.reason === "quit" || event.reason === "reload") manager?.stopAll();
 	});
@@ -474,28 +592,67 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				if (!general && !agents.has(type)) {
 					return text(`Unknown subagent_type "${type}". Use generalPurpose or one of: ${[...agents.keys()].join(", ")}.`);
 				}
-
-				const id = manager.reserveId();
-				const cwd = path.resolve(ctx.cwd, params.cwd ?? ".");
-				let worktree: { branch: string; dir: string } | undefined;
-				if (params.worktree) {
-					try {
-						worktree = createWorktree(cwd, params.description, id, params.base_branch);
-					} catch (error) {
-						return text(`Could not create a worktree in ${cwd}: ${(error as Error).message}`);
-					}
-				}
+				// The main session's runs go where the session's agents run; a subagent's run where the subagent runs.
+				const sandbox = core ? await ownSandbox(core.orchestrator) : plain;
+				if (typeof sandbox === "string") return text(sandbox);
 
 				const forcedThinking = process.env.PSTACK_FORCE_THINKING;
 				const choice: ReturnType<typeof resolveModel> = forcedModel
 					? { model: forcedModel, thinking: isEffort(forcedThinking) ? forcedThinking : undefined }
 					: resolveModel(forcedModel === undefined ? params.model : undefined, ctx);
+				// A container passes in only an API key: an OAuth-only provider is refused, never run on the host instead.
+				const keyless = sandbox.keyProblem?.(choice.model);
+				if (keyless) return text(keyless);
+
+				const id = manager.reserveId();
+				const cwd = path.resolve(ctx.cwd, params.cwd ?? ".");
+				let worktree: { branch: string; dir: string } | undefined;
+				// Where the run works, and in a container what brings its work to the host when it ends: report lines.
+				let runCwd = cwd;
+				let bringBack: (() => Promise<string[]>) | undefined;
+				let sandboxRunId: string | undefined;
+				if (params.worktree) {
+					try {
+						worktree = await sandbox.createWorktree(cwd, params.description, id, params.base_branch);
+					} catch (error) {
+						return text(`Could not create a worktree in ${cwd}: ${(error as Error).message}`);
+					}
+					// Into the checkout the container mounts, never one a model-chosen cwd names.
+					if (sandbox.mode === "container") bringBack = await exportOnEnd(sandbox, sandbox.mainRoot ?? mainCheckoutRoot(cwd) ?? cwd, worktree);
+				} else if (sandbox.mode === "container") {
+					try {
+						// A read-only helper reads the checkout through /src and writes nothing back.
+						if (restricted || params.readonly) runCwd = sandbox.toSandboxPath(cwd);
+						else {
+							const start = sandbox.startInPlace?.bind(sandbox);
+							const finish = sandbox.finishInPlace?.bind(sandbox);
+							if (!start || !finish) return text(OLD_SANDBOX_REASON);
+							// The container's own main checkout; the run's changes go back to the checkout its cwd is in.
+							const root = sandbox.mainRoot ?? mainCheckoutRoot(cwd) ?? cwd;
+							// An id of its own in the volume, which outlives this session and its run ids.
+							const runId = `${id}-${randomBytes(4).toString("hex")}`;
+							runCwd = await start(root, cwd, runId);
+							sandboxRunId = runId;
+							bringBack = async () => {
+								try {
+									return await finish(root, runId);
+								} catch (error) {
+									if (isSandboxPaused(error)) return [error.message];
+									return [`Could not bring run ${runId}'s changes back: ${errorText(error)}. Its work is in the volume at /work/runs/${runId}.`];
+								}
+							};
+						}
+					} catch (error) {
+						return text(`Could not start the task in the container: ${errorText(error)}`);
+					}
+				}
+
 				const background = (params.run_in_background ?? true) && ctx.hasUI && depth === 0;
 				const run = manager.start(id, {
 					label: params.description,
 					agent: general ? "general" : type,
 					prompt: params.prompt,
-					cwd,
+					cwd: runCwd,
 					model: choice.model,
 					thinking: choice.thinking,
 					modelNote: choice.note,
@@ -505,20 +662,25 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					agentPrompt: general ? undefined : agents.get(type),
 					worktree,
 					depth,
+					sandbox,
 				});
+				if (sandboxRunId) run.sandboxRunId = sandboxRunId;
 
+				// The report, with what came back to the host once the run ended (done, failed or stopped).
+				const reportOf = async (finished: SubagentRun): Promise<string> => [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");
 				if (background) {
 					// Background runs exist only in the main session: the report goes to whichever session is live then.
 					const link = core?.link;
-					run.done.then((finished) => {
+					run.done.then(reportOf).then((content) => {
 						link?.call("a subagent report", (live) =>
-							live.sendMessage(
-								{ customType: "pstack-subagent", content: report(finished), display: true, details: { id: finished.id } },
-								{ triggerTurn: true, deliverAs: "followUp" },
-							),
+							live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id } }, { triggerTurn: true, deliverAs: "followUp" }),
 						);
 					});
-					const where = worktree ? ` in worktree ${worktree.dir} on branch ${worktree.branch}` : "";
+					const where = worktree
+						? ` in worktree ${worktree.dir} on branch ${worktree.branch}`
+						: bringBack
+							? " in a copy of the checkout in the container; its edits come back to the checkout as a patch when it ends"
+							: "";
 					const note = choice.note ? ` ${choice.note}` : "";
 					return text(
 						`Started subagent ${id} "${params.description}" on ${shortModel(choice.model, choice.thinking) || "the default model"}${where}.${note} Its report arrives as a message when it finishes.`,
@@ -529,7 +691,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				signal?.addEventListener("abort", onAbort, { once: true });
 				const finished = await run.done;
 				signal?.removeEventListener("abort", onAbort);
-				return text(report(finished));
+				return text(await reportOf(finished));
 			},
 		});
 
@@ -666,7 +828,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				risky: Type.Optional(Type.Boolean({ description: "flag_risky: true to flag, false to clear" })),
 			}),
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				return text(orchestrator().epicTool(params, ctx));
+				return text(await orchestrator().epicTool(params, ctx));
 			},
 		});
 
@@ -685,6 +847,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerCommand("story", {
 			description: "Resolve a story: /story <id> pass | retry [n] | drop (id spec for a stuck spec loop)",
 			handler: async (args, ctx) => orchestrator().storyCommand(args, ctx),
+		});
+		pi.registerCommand("isolation", {
+			description: "Check the container engine again and show how agents are isolated: the status, the engine and what named it",
+			handler: async (_args, ctx) => orchestrator().isolationCommand(ctx),
 		});
 		pi.registerCommand("replan", {
 			description: replanDescription(deps.home),

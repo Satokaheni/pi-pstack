@@ -40,6 +40,8 @@ export interface EpicView {
 	stories: { id: string; title: string; detail: string; stuck: boolean }[];
 	auto: boolean;
 	orchestrator: boolean;
+	/** `container epic · isolated: docker`: the epic's mode and the session's isolation status; the status alone with no epic. */
+	isolation: string;
 }
 
 /** One line of text: newlines and tabs from model-written titles must not break a row. */
@@ -319,9 +321,8 @@ export function tabBar(manager: SubagentManager, t: Theme, active: "chat" | "age
 	const tab = (name: string, on: boolean) => (on ? t.inverse(t.bold(` ${name} `)) : t.fg("muted", ` ${name} `));
 	const summary = t.fg("dim", agentsTitle(manager, t, "").replace(/^ · /, ""));
 	// The tags come first so a narrow bar cuts the epic line, not them.
-	const tags = epic
-		? [epic.auto ? t.fg("warning", t.bold("AUTO")) : "", epic.orchestrator ? t.fg("accent", t.bold("ORCH")) : "", epic.line ? t.fg("text", oneLine(epic.line)) : ""]
-		: [];
+	const line = epic ? [epic.line, epic.isolation].filter(Boolean).join(" · ") : "";
+	const tags = epic ? [epic.auto ? t.fg("warning", t.bold("AUTO")) : "", epic.orchestrator ? t.fg("accent", t.bold("ORCH")) : "", line ? t.fg("text", oneLine(line)) : ""] : [];
 	const left = [tab("Chat", active === "chat"), tab("Agents", active === "agents"), ...tags.filter(Boolean), summary].join(" ");
 	const hint = t.fg("dim", `${AGENTS_KEY} switch`);
 	const gap = width - visibleWidth(left) - visibleWidth(hint) - 1;

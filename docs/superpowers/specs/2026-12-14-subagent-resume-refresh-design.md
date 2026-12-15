@@ -1,0 +1,184 @@
+# Subagent resume and refresh — design
+
+Status: draft for approval. Builds on the `orchestrator` branch after the OS isolation work lands.
+
+## Intent
+
+The user runs several Pi sessions at once (through herdr) and restarts the computer, adds skills, and edits agent files while work is in flight. Copilot CLI has `/resume` to pick a session back up. The user wants the same for pstack, plus a refresh that loads new context without starting over.
+
+Pi already covers the main session:
+
+- `pi --continue`, `pi --resume` and `/resume` reopen a saved conversation.
+- `/reload` reloads skills, extensions, prompt templates, keybindings, themes and context files such as AGENTS.md.
+
+pstack already covers the epic: after a restart, `sessionStart` reloads the active epic and redoes the test runs, checks and PRs that were due.
+
+The gap is the subagents. `runner.ts` starts each one with `--no-session`, so its conversation is never saved. After a restart, `recoverAfterRestart` clears every story's `running` list and nothing tells the user which agents were lost. Subagents started from the user's own session are not recorded anywhere. A running subagent also keeps the skills and agent file it started with until it ends, whatever `/reload` does to the main session.
+
+## Goals
+
+1. Every subagent the main Pi process starts has its conversation saved to a file pstack chooses. Helpers that a subagent starts for itself are covered through their parent (section 6).
+2. After a restart, pstack lists the subagents that were cut off and continues the ones the user picks, from their saved conversation, in the same worktree.
+3. `/reload` also refreshes running subagents: each one is stopped at its next safe break and continued from its saved conversation, so it starts with the current skills, agent file and context files.
+
+## Non-goals
+
+- Resuming the main session. Pi's `/resume` and `--continue` do that.
+- Applying a new Pi version, extension or package list to running subagents in a container. Those change the image, so they apply when the user next starts Pi.
+- Bringing the user's uncommitted host edits (an AGENTS.md change, say) into a story worktree that already exists. Refresh reloads what the subagent can already see.
+- Sending messages to a running subagent, or keeping subagents alive as long-lived processes (approach 2 below).
+- The herdr "blocked" hook. It is a separate small change.
+
+## Anti-goals
+
+- Stopping a subagent in the middle of a tool step: half an edit, half a test run.
+- Continuing a subagent that another live Pi window still owns. Several Pi sessions on one repo is the normal case under herdr.
+- Two copies of one run working at once.
+- Continuing anything without the user's yes after a restart.
+- A session file reaching git, or an agent being able to rewrite the record pstack decides from.
+
+## Constraints
+
+- No live Pi run without the user's explicit go for that run, and then only on Haiku 4.5 (`--model anthropic/claude-haiku-4-5 --thinking off`). Unit tests use a fake `pi` that prints JSON events and writes a session file.
+- The work builds on the isolation branch: `runner.ts` runs subagents through the `Sandbox` layer, and in isolated mode each agent is an `<engine> exec` into one container per Pi session. This design changes the arguments and the lifecycle around that, not the boundary.
+- Session files hold tool output and may hold sensitive text. They stay out of git (`.pi/pstack/` is already excluded), are never printed whole, and in isolated mode never leave the container's volume.
+- Pi agents never merge PRs. Nothing here touches the PR path.
+
+## Approaches
+
+1. **Stop and continue (chosen).** Each subagent saves its conversation with `--session <file>`. Refresh stops it at the next safe break and starts it again with the same file and a short note. Restart resume is the same "continue from the file" step, so both goals use one mechanism. Cost: a new process per refresh (about a second) and the model re-reads the conversation.
+2. **Long-lived subagents (RPC mode).** Subagents run as `pi --mode rpc` and take commands on stdin, so a refresh could pause and reload in place. Cleanest pause, and it would allow messaging subagents later. Rejected for now: it rewrites the start, watch and stop code the isolation work has just rebuilt, and restart resume still needs approach 1's saved file.
+3. **The subagent reloads itself.** pstack's own extension inside the subagent sees a refresh signal between turns and calls `ctx.reload()`. No restart. Rejected: it rests on unconfirmed Pi behaviour (whether reload works in print mode, and whether `--append-system-prompt` files are read again), and it does nothing for restarts.
+
+The user picked approach 1.
+
+## Design
+
+### 1. Saved sessions
+
+`runner.ts` replaces `--no-session` with `--session <file>`. pstack names the file `<run id>.jsonl` in a sessions folder:
+
+- **Host mode** (no isolation): `<main checkout>/.pi/pstack/sessions/`.
+- **Isolated mode:** a fixed folder in the repo's named volume, such as `/pstack/sessions/`. The volume outlives the container, so the file survives a restart. The host only passes the path; it never reads or runs the file.
+
+A session file is deleted with its run's record (section 2). (My call.)
+
+### 2. The run record
+
+pstack keeps one record per subagent run in `<main checkout>/.pi/pstack/runs.json`, written only by the host:
+
+- run id, agent, label, model and thinking;
+- worktree or cwd, branch;
+- epic, story and step, for a role started by an epic;
+- for any other run, the main conversation that started it (its Pi session id);
+- the session file path;
+- owner: the Pi process that started it (an instance id and its pid);
+- state: `running`, `finished`, `cut-off` or `dismissed`;
+- start time, last activity time, and the last tool step in one line (the same text the dashboard shows).
+
+The run keeps its id when it is continued, so the epic's `running` lists, the dashboard and the record agree.
+
+Under host mode an own-session subagent works in the user's checkout and could edit this file. So pstack treats what it reads back as data: a session path outside the sessions folder, an unknown agent, or an unknown epic or story drops the entry with a warning. (My call.)
+
+Retention: a `finished` or `dismissed` entry and its session file are deleted 7 days after it ends; an epic role's are kept until the epic is done. (My call; the builder may pick a different period.)
+
+### 3. Who owns a run
+
+Each Pi process gets an instance id at startup and refreshes a small heartbeat file, `.pi/pstack/owners/<instance>.json` (pid and time), every 30 seconds. A `running` entry is **cut off** when its owner's heartbeat is older than 2 minutes or its pid is gone. pid alone is not enough because Windows reuses pids. A run owned by another live Pi window is never listed or touched. (My call on the intervals.)
+
+### 4. Resume after a restart
+
+At `session_start` with reason `startup` or `resume`, the main session (not a subagent) looks for cut-off runs in its repo that it may offer:
+
+- epic roles, when this window drives the epic (section 8);
+- other runs only when the conversation that started them is the one now open, after `pi --continue` or `/resume`. Their report goes back into that conversation as a background run's report does today. A new, unrelated conversation is never handed a subagent it did not start. (My call.)
+
+If there are any, it shows them:
+
+```
+pstack: 3 subagents were cut off when Pi stopped
+
+  [x] implement  story "login-form"   epic auth   2 h ago   last: bash npm test
+  [x] review     story "login-form"   epic auth   2 h ago   last: read src/form.ts
+  [ ] explorer   "find the retry code"            3 d ago   last: grep retry
+
+Continue the checked ones?   (Enter: continue · d: dismiss · Esc: later)
+```
+
+- **Continue** starts the run again through the same runner path, with its saved session, same run id, same model, same environment (`PSTACK_STAGE`, `PSTACK_RESULT` and the credential rule for its step kind), and this prompt: "You were interrupted by a restart at <time>. Your earlier work is in this conversation and in <worktree>. Check `git status` there before you continue, then carry on." The state goes back to `running` under the new owner.
+- **Dismiss** marks it `dismissed`. For an epic role this does what the restart does today: the story's `running` entry is cleared and the orchestrator spawns a fresh role through its normal flow.
+- **Later** leaves it `cut-off`. A `pstack resume` command shows the list again at any time. An epic story with a cut-off role waits: the epic's next-steps text says "waiting on your choice for the cut-off <role> on <story>: run pstack resume", and the orchestrator cannot spawn that step until the user decides. This needs a new waiting condition in `epic.ts`.
+
+Without a UI (headless or print mode), and in auto mode (`/auto on`), pstack never continues anything: epic roles are dismissed as today, so the epic keeps moving, and other runs stay `cut-off` until their conversation is next opened with a UI. (My call: continuing needs a yes; dismissing is what happens today.)
+
+**Rubber ducks are dismiss-only after a restart.** pstack keeps in memory which duck backs which question, and that link is gone after a restart, so a continued duck could not finish its job. Dismissing it lets the orchestrator ask the question again through its normal flow. (My call. A refresh, unlike a restart, keeps the link, so ducks are refreshed like other runs.)
+
+**Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss.
+
+**Isolated mode.** Continuing starts the session's container if it is not up. If the repo volume or the worktree in it is gone, the run cannot continue: pstack says so and offers dismiss.
+
+### 5. Refresh
+
+The trigger is Pi's own `/reload`. pstack's core survives a reload today, and its `session_start` handler sees reason `reload`. pstack also registers a `pstack refresh` command that calls `ctx.reload()`, for users who look for a refresh by name.
+
+On reload, for each run in `running` state that this Pi process owns:
+
+1. pstack marks it `refresh pending`, and the dashboard shows that next to the run.
+2. When the run's JSON stream emits its next `turn_end` (one assistant reply and all of its tool calls finished), pstack stops it with the normal stop path. Nothing is mid-tool at that point. At most an in-flight model call is lost, and it is not in the session yet.
+3. pstack continues it with the same session file and run id, and the prompt: "Your skills, agent instructions or project context were updated. Carry on from where you were."
+4. If the run ends (`agent_settled`) before its next `turn_end`, there is nothing to do.
+
+A run waiting on a long tool step, such as a 10-minute test run, is refreshed when that step ends. There is no timeout: the user chose to wait for a safe break. The user can still stop a run by hand as today.
+
+Helpers the main session starts and the rubber ducks are subagents too and get the same treatment.
+
+pstack tells the user once: "Refreshing 2 subagents at their next safe break." If the reload also changed something the container image holds (Pi version, an extension, the package list), it adds: "Extension and Pi changes apply after you restart Pi."
+
+### 6. What a refreshed subagent can see (isolated mode)
+
+A new process inside the container reads skills, the agent file and context files fresh, but only from what is mounted. The isolation design mounts the role files, pstack's own skills and the lessons file read-only. This design adds the user's skill folders, read-only, at fixed paths: `~/.pi/agent/skills/` and the skill folders of packages listed in `~/.pi/agent/settings.json`. New skills then reach running containers on refresh. The isolation probe still runs over every mount, so a credential left in a skill folder fails it. (My call. It widens the isolation design's mount list, so the isolation design gets a line for it.)
+
+Context files come from the story's worktree in the volume, so a refresh picks up what the agent itself committed or fetched, not the user's host edits (non-goal).
+
+### 7. Helpers a subagent starts
+
+A role can start its own helper with the `task` tool. That helper is started by the role's Pi process, not the main one: it has its own ids, runs in the foreground inside the role's tool call, and in isolated mode runs inside the container, where it cannot write the host's `runs.json`. So these nested helpers keep `--no-session`, get no record and are never listed. (My call.)
+
+- **Refresh** reaches them through their parent: the parent's `turn_end` comes only after its `task` call returns, so the parent is stopped after the helper ends, and the helper's next start reads fresh context.
+- **After a restart** the parent is continued and its unfinished `task` call shows as interrupted, so it can start a new helper. To verify against Pi before building: how a continued session treats a tool call that has no result.
+
+### 8. Several Pi windows
+
+Each window owns its own runs (section 3). A refresh in one window refreshes only that window's subagents. Resume after a restart lists only runs whose owner is gone, so two windows opening at once could both list the same cut-off run. The first to continue it claims it: the record update checks the state is still `cut-off` and writes the new owner in one step under a lock file. The second sees it is taken. (My call.)
+
+**One window drives an epic.** Today every window loads the epic's `state.json` into its own copy, so a second window opening on the same repo redoes due test runs, checks and PRs alongside the first, and saves over its state. Under herdr that is the normal case, so this design gives the epic an owner too, using the same instance id and heartbeat:
+
+- Only the owning window runs `resumeAfterRestart`, spawns and continues roles, records results and saves the epic.
+- Other windows show the epic on the dashboard, read-only, and refuse epic commands with "epic <name> is driven by another Pi window".
+- When the owner's heartbeat goes stale, the next window to start claims the epic under the same lock.
+
+(My call. This gap exists today, but this design is where several windows on one repo become routine.)
+
+## Testing
+
+Unit tests with a fake `pi`:
+
+- the runner passes `--session <sessions dir>/<id>.jsonl`, and never `--no-session`, in host and isolated mode;
+- a `running` entry with a dead owner is cut off; with a live owner it is not; a stale heartbeat with a reused pid counts as dead;
+- continue reuses the run id, the session file, the model and the step's environment and credential rule;
+- refresh stops a run only after `turn_end`, never between `tool_execution_start` and `tool_execution_end`, and does nothing for a run that settles first;
+- an epic story keeps its cut-off run ids; dismiss clears them and the orchestrator respawns;
+- a tampered `runs.json` entry (a path outside the sessions folder, an unknown agent) is dropped with a warning;
+- two claims on one cut-off run: one wins;
+- an own-session run is listed only in the conversation that started it; ducks are offered dismiss only;
+- with no UI or in auto mode, a cut-off epic role is dismissed and the story respawns; after "Later" the story waits and the next-steps text says why;
+- a second window on the same repo neither redoes due effects nor saves the epic; it claims the epic once the owner's heartbeat is stale;
+- nested helpers keep `--no-session` and get no record.
+
+To verify against Pi before building on it: that a tool result is written to the session file before `turn_end` is emitted, so a stop at `turn_end` loses nothing. Read Pi's session writer first. A live check on Haiku needs the user's go.
+
+## Left to the builder
+
+- Exact command names and the list widget.
+- Retention period, heartbeat interval and stale limit, within the spirit above.
+- Where in `runner.ts` the safe-break watcher sits, and how it shares the stop path with the isolation `Sandbox`.

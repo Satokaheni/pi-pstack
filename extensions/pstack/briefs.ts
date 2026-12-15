@@ -1,14 +1,19 @@
 // What the extension adds to a role's brief, and the texts it builds from epic state (status, PR summaries, curator diffs).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PSTACK_IN_IMAGE } from "./container.ts";
 import { limitOf, storyTestCommand, type EpicState, type StoryState } from "./epic.ts";
 import type { Role } from "./roles.ts";
+import { pathUnder, type Sandbox } from "./sandbox.ts";
 import { agentsOf, failTarget, findStep, type Step as WorkflowStep, type StepKind, type Steps } from "./steps.ts";
 import { epicDir } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
 /** The test command a repository's files imply, if any. */
-export function detectTestCommand(dir: string): string | undefined {
+export function detectTestCommand(dir: string, mainRoot?: string): string | undefined {
+	// A container worktree (/work/...) is not on the host. Its markers are read from the main checkout instead, which
+	// normally has the same package.json and lockfiles as the branch the story started from.
+	if (mainRoot && /^\/work(\/|$)/.test(dir) && !existsSync(dir)) dir = mainRoot;
 	const has = (file: string) => existsSync(join(dir, file));
 	if (has("package.json")) {
 		try {
@@ -25,16 +30,37 @@ export function detectTestCommand(dir: string): string | undefined {
 	return undefined;
 }
 
-/** The configured command unless it is "detect", else the Test Writer's, else one detected in `dir`. */
-export function resolveTestCommand(config: WorkflowConfig, story: StoryState, dir: string | undefined): string | undefined {
-	return storyTestCommand(story, config) ?? (dir ? detectTestCommand(dir) : undefined);
+/** The configured command unless it is "detect", else the Test Writer's, else one detected in `dir` (in `mainRoot` for a container tree). */
+export function resolveTestCommand(config: WorkflowConfig, story: StoryState, dir: string | undefined, mainRoot?: string): string | undefined {
+	return storyTestCommand(story, config) ?? (dir ? detectTestCommand(dir, mainRoot) : undefined);
+}
+
+const asIs = (host: string): string => host;
+
+/**
+ * How briefs name a host path. In plain mode, as it is. In a container: the epic folder in the repo volume, pstack's own
+ * files in the image (even when pstack is the checkout itself), the rest as the sandbox maps it (the mounts, other Pi
+ * packages in the image); a path that maps to none (a worktree, already a sandbox path) as it is.
+ */
+export function briefPaths(sandbox: Sandbox, mainRoot: string, slug: string, pkgDir: string): (host: string) => string {
+	if (sandbox.mode === "plain") return asIs;
+	const epic = epicDir(mainRoot, slug);
+	return (host) => {
+		const mapped = pathUnder(epic, `/work/epics/${slug}`, host) ?? pathUnder(pkgDir, PSTACK_IN_IMAGE, host);
+		if (mapped !== undefined) return mapped;
+		try {
+			return sandbox.toSandboxPath(host);
+		} catch {
+			return host;
+		}
+	};
 }
 
 /** The role's system prompt addition: its instructions, its skills and, for authors, its recent lessons. */
-export function rolePrompt(role: Role, pkgDir: string, lessons: string): string {
+export function rolePrompt(role: Role, pkgDir: string, lessons: string, toPath: (host: string) => string = asIs): string {
 	const parts = [role.instructions];
 	if (role.skills.length > 0) {
-		const paths = role.skills.map((name) => `- ${join(pkgDir, "skills", name, "SKILL.md")}`);
+		const paths = role.skills.map((name) => `- ${toPath(join(pkgDir, "skills", name, "SKILL.md"))}`);
 		parts.push(["## Skills", "", "Read these skills before you start and follow them:", ...paths].join("\n"));
 	}
 	if (lessons) {
@@ -67,7 +93,12 @@ export interface FactsInput {
 	lessonsPath: string;
 	roleFiles: string[];
 	userAgentsDir: string;
+	/** How a host path reads to the role (briefPaths); as it is when absent. */
+	toPath?: (host: string) => string;
 }
+
+const NO_CONTAINER_PROOFS =
+	"Agents run in an isolated container: proofs that start a container (podman, docker, compose) and sandbox targets are not available. Plan those as none with the reason: needs a container engine, which isolated agents do not have.";
 
 function sandboxLine(config: WorkflowConfig): string {
 	const entries = Object.entries(config.sandboxes).map(([name, targets]) => `${name}: ${targets.join(", ")}`);
@@ -85,11 +116,12 @@ function proofRule(step: WorkflowStep): string {
 /** Facts the extension appends to the orchestrator's brief: paths, the story, the worktree, the test command. */
 export function extensionFacts(input: FactsInput): string {
 	const { state, config, mainRoot, story: id } = input;
+	const p = input.toPath ?? asIs;
 	const step = findStep(state.steps, input.step);
 	const dir = epicDir(mainRoot, state.slug);
 	const lines = ["## From the pstack extension", "", `Epic: ${state.name} (${state.slug}), size ${state.size}.`];
 	if (state.size === "epic") {
-		const spec = join(dir, "spec.md");
+		const spec = p(join(dir, "spec.md"));
 		lines.push(step?.kind === "spec" ? `Write the spec to ${spec}.` : `The spec: ${spec}`);
 	}
 	const s = id === undefined ? undefined : state.stories[id];
@@ -101,9 +133,10 @@ export function extensionFacts(input: FactsInput): string {
 			...(s.spec.acceptance.length > 0 ? s.spec.acceptance.map((c) => `- ${c}`) : ["- (none listed: use the brief)"]),
 			`Depends on: ${s.spec.dependsOn.join(", ") || "nothing"}.`,
 		);
+		// The worktree is where the role runs already: a host path in plain mode, a sandbox path in a container.
 		if (s.worktree) lines.push(`Worktree: ${s.worktree}, on branch ${s.branch}, based on ${s.base}. Work only there.`);
 		if (state.size !== "tiny") {
-			const plan = join(dir, "plans", `${id}.md`);
+			const plan = p(join(dir, "plans", `${id}.md`));
 			lines.push(step?.kind === "plan" ? `Write the plan to ${plan}.` : `The plan: ${plan}`);
 		}
 		if (step && getsTestCommand(state.steps, step)) {
@@ -113,17 +146,20 @@ export function extensionFacts(input: FactsInput): string {
 					: "Test command: none known yet.",
 			);
 		}
-		if (step?.kind === "proof") lines.push(`Proof folder: ${join(dir, "proof", id)}. Save every log, response and screenshot there.`);
-		if (step && getsSandboxes(state.steps, step)) lines.push(sandboxLine(config));
+		if (step?.kind === "proof") lines.push(`Proof folder: ${p(join(dir, "proof", id))}. Save every log, response and screenshot there.`);
+		if (step && getsSandboxes(state.steps, step)) {
+			lines.push(sandboxLine(config));
+			if (state.isolation === "container") lines.push(NO_CONTAINER_PROOFS);
+		}
 	}
 	if (step?.kind === "review") lines.push("", proofRule(step));
 	if (step?.kind === "curate") {
 		lines.push(
 			"",
-			`Lessons file: ${input.lessonsPath}`,
+			`Lessons file: ${p(input.lessonsPath)}`,
 			"Role files in use:",
-			...input.roleFiles.map((file) => `- ${file}`),
-			`Accepted edits are written to the user copies in ${input.userAgentsDir}.`,
+			...input.roleFiles.map((file) => `- ${p(file)}`),
+			`Accepted edits are written to the user copies in ${p(input.userAgentsDir)}.`,
 		);
 	}
 	return lines.join("\n");
@@ -149,7 +185,7 @@ const SAFETY_RULES =
 	"For small and epic work, a story runs a plan step and then a proof step before its PR. " +
 	"Cleanup runs only after the proof. " +
 	"No harness gets built unless the accepted plan makes the case for it. " +
-	"Only issues steps get the user's GitHub credentials. " +
+	"No step's agent gets the user's GitHub credentials: the issue writer drafts the issues, and the extension creates them. " +
 	"Every decision you put to the user goes through a rubber duck first. " +
 	"The workflow file is never an agent's to change: the extension refuses a curator edit to it.";
 
@@ -216,7 +252,7 @@ export function lineDiff(before: string, after: string): string {
 }
 
 /** The epic tool's status: the epic, each story's stage, rounds, branch and PR, then what can start next. */
-export function epicStatus(state: EpicState, config: WorkflowConfig, folder: string, auto: boolean, next: string): string {
+export function epicStatus(state: EpicState, config: WorkflowConfig, folder: string, auto: boolean, next: string, mainRoot?: string): string {
 	const rounds = (track: EpicState | StoryState) =>
 		Object.entries(track.rounds)
 			.filter(([, n]) => (n ?? 0) > 0)
@@ -239,7 +275,7 @@ export function epicStatus(state: EpicState, config: WorkflowConfig, folder: str
 		if (r) parts.push(`rounds ${r}`);
 		if (s.running.length > 0) parts.push(`running ${s.running.join(", ")}`);
 		if (s.risky) parts.push("risky");
-		const command = resolveTestCommand(config, s, s.worktree);
+		const command = resolveTestCommand(config, s, s.worktree, mainRoot);
 		if (command) parts.push(`tests: ${command}`);
 		if (s.branch) parts.push(`branch ${s.branch} (base ${s.base}) at ${s.worktree}`);
 		if (s.issue !== undefined) parts.push(`issue #${s.issue}`);

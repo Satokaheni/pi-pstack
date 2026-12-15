@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { isForbiddenRemote, isForbiddenTool, issueWriterProblem, isWriteCommand, ORCHESTRATOR_TOOLS, type PushContext, type PushRepo, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, isWriteCommand, ORCHESTRATOR_TOOLS, type PushContext, type PushRepo, toolBlocked } from "../extensions/pstack/orchestrator-mode.ts";
 
 test("the orchestrator keeps only read-only tools, bash and its own", () => {
 	assert.deepEqual([...ORCHESTRATOR_TOOLS], ["read", "grep", "find", "ls", "bash", "task", "task_control", "epic", "todo", "ask_user"]);
@@ -401,47 +401,6 @@ test("a heredoc body is data, not commands, unless a shell reads it", () => {
 	assert.ok(isForbiddenRemote("sh <<EOF\ngh pr merge 1\nEOF"));
 });
 
-const ISSUE_WRITER_ALLOWED = [
-	"gh repo view --json nameWithOwner",
-	"gh label list",
-	"gh issue create --title \"Checkout\" --body-file - <<'EOF'\n- [ ] works\nPart of #3\nEOF",
-	"gh issue create --title x --body-file body.md --label feature",
-	"gh issue view 12",
-	'gh issue list --search "Checkout flow"',
-	"gh api repos/{owner}/{repo}/issues/12 --jq .id",
-	"gh api repos/o/r/issues/12",
-	"gh api repos/{owner}/{repo}/issues/3/sub_issues -F sub_issue_id=99887766",
-	"gh repo view --json nameWithOwner && gh label list",
-];
-
-const ISSUE_WRITER_REFUSED = [
-	"gh pr list",
-	"gh auth token",
-	"git status",
-	"ls",
-	"gh issue close 3",
-	"gh issue edit 3 --title x",
-	"gh api repos/o/r/issues/12 -X PATCH -f state=closed",
-	"gh api repos/o/r/issues/12 --method DELETE",
-	"gh api repos/o/r/issues/12 -f title=x",
-	"gh api repos/o/r/issues/12 --input x.json",
-	"gh api graphql -f query='{viewer{login}}'",
-	"gh api repos/o/r/pulls/12",
-	"gh api repos/o/r/issues/3/sub_issues -F sub_issue_id=1 -F extra=2",
-	"gh api repos/o/r/issues/3/sub_issues -f sub_issue_id=1",
-	"gh issue list | bash",
-	"gh issue list | head",
-	"echo $(gh auth token)",
-	"gh issue view 1 > out.txt",
-	"bash <<'EOF'\ngh issue list\nEOF",
-	"gh issue view 1 <<< x",
-	"env gh issue list",
-	'gh issue create --title t --body "$GH_TOKEN"',
-	'gh issue create --title t --body "$X"',
-	"gh issue create --title t --body `cat ~/.git-credentials`",
-	"gh issue create --title t --body-file - <<EOF\n$TOKEN\nEOF",
-];
-
 test("non-shell tools that merge or delete refs are refused by name", () => {
 	for (const name of ["merge_pull_request", "mcp__github__merge_pull_request", "delete_branch", "github_deleteBranch", "delete-ref", "update_ref", "mcp__git__git_merge"]) {
 		assert.equal(isForbiddenTool(name), true, name);
@@ -449,11 +408,6 @@ test("non-shell tools that merge or delete refs are refused by name", () => {
 	for (const name of ["bash", "read", "task", "submit_result", "mcp__github__create_pull_request", "mcp__github__get_pull_request"]) {
 		assert.equal(isForbiddenTool(name), false, name);
 	}
-});
-
-test("issue-writer bash: only its gh issue commands", () => {
-	for (const command of ISSUE_WRITER_ALLOWED) assert.equal(issueWriterProblem(command), undefined, command);
-	for (const command of ISSUE_WRITER_REFUSED) assert.ok(issueWriterProblem(command), command);
 });
 
 const WRITES = [

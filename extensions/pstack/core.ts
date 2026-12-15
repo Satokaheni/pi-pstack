@@ -49,6 +49,15 @@ export class PiLink {
 		const line = `${new Date().toISOString()} pstack dropped ${what}: ${why}`;
 		this.dropped.push(line);
 		if (this.dropped.length > 100) this.dropped.shift();
+		this.write(line);
+	}
+
+	/** Appends a line to pstack.log, for what goes wrong out of sight (clearing old containers, say). Never throws. */
+	log(text: string): void {
+		this.write(`${new Date().toISOString()} ${text}`);
+	}
+
+	private write(line: string): void {
 		if (!this.logFile) return;
 		try {
 			mkdirSync(dirname(this.logFile), { recursive: true });

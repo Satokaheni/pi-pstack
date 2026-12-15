@@ -1,4 +1,5 @@
 import { Type, type Static, type TSchema } from "typebox";
+import type { SandboxMode } from "./sandbox.ts";
 import type { ResultKind } from "./steps.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
@@ -64,9 +65,13 @@ export const StorySpecSchema = Type.Object({
 export const StoriesResultSchema = Type.Object({ stories: Type.Array(StorySpecSchema) });
 export type StoriesResult = Static<typeof StoriesResultSchema>;
 
+export const IssueDraftSchema = Type.Object({ title: Type.String({ minLength: 1 }), body: Type.String() });
+export type IssueDraft = Static<typeof IssueDraftSchema>;
+
+/** The issue writer's drafts: the extension creates the issues from them, with the user's credentials. */
 export const IssuesResultSchema = Type.Object({
-	epic: Type.Integer(),
-	stories: Type.Record(Type.String(), Type.Integer()),
+	epic: IssueDraftSchema,
+	stories: Type.Record(Type.String(), IssueDraftSchema),
 });
 export type IssuesResult = Static<typeof IssuesResultSchema>;
 
@@ -114,7 +119,22 @@ export function schemaForResult(kind: ResultKind): TSchema {
 	}
 }
 
-export function validatePlan(plan: PlanResult, config: WorkflowConfig): string[] {
+/** A local proof that starts a container or a cluster. Bare "compose" is left out: it is a common function name. */
+export const CONTAINER_PROOF =
+	/\b(docker|podman|nerdctl|buildah)|\b(docker|podman)[- ]compose\b|\bcompose\s+(up|run|exec|build|-f)\b|\bcompose\.ya?ml\b|\btestcontainers?\b|\bminikube\b|\bkubectl\b|\bkind\s+(create|load)\b/i;
+
+const NO_ENGINE = "needs a container engine, which isolated agents do not have";
+
+/** In a container epic a sandbox proof, or a local one that starts a container, cannot run: it becomes none with the fixed reason. */
+export function gatePlan(plan: PlanResult, mode: SandboxMode): PlanResult {
+	if (mode !== "container") return plan;
+	const needsEngine = plan.proofMethod === "sandbox" || (plan.proofMethod === "local" && CONTAINER_PROOF.test(plan.proofDetail));
+	return needsEngine ? { ...plan, proofMethod: "none", proofDetail: NO_ENGINE, sandboxTarget: undefined } : plan;
+}
+
+/** The plan as it will be stored (gated for the epic's mode) and what is wrong with it. */
+export function validatePlan(plan: PlanResult, config: WorkflowConfig, mode: SandboxMode): { plan: PlanResult; problems: string[] } {
+	plan = gatePlan(plan, mode);
 	const problems: string[] = [];
 	const detail = plan.proofDetail.trim();
 	if (plan.proofMethod === "none" && !detail) problems.push("proofMethod none needs a reason in proofDetail");
@@ -132,5 +152,5 @@ export function validatePlan(plan: PlanResult, config: WorkflowConfig): string[]
 			if (!value.trim()) problems.push(`harness case is incomplete: ${field} is empty`);
 		}
 	}
-	return problems;
+	return { plan, problems };
 }

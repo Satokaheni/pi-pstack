@@ -51,6 +51,10 @@ const WorkflowFileSchema = Type.Object({
 	orchestratorAllowTools: Type.Array(Type.String()),
 	/** The orchestrator's provider to the rubber duck role from another model family. */
 	rubberDuck: Type.Record(Type.String(), Type.String()),
+	/** Refuse to start agents when they would run outside a container. */
+	requireIsolation: Type.Boolean(),
+	/** `image`: the base image the agent image is built on, for the project's own toolchain. */
+	isolation: Type.Object({ image: Type.Optional(Type.String()) }, { additionalProperties: false }),
 }, { additionalProperties: false });
 
 type WorkflowFile = Static<typeof WorkflowFileSchema>;
@@ -68,6 +72,8 @@ const DEFAULT_FILE: WorkflowFile = {
 	lessonsPerBrief: 10,
 	orchestratorAllowTools: [],
 	rubberDuck: { anthropic: "rubber-duck-openai", openai: "rubber-duck-anthropic" },
+	requireIsolation: false,
+	isolation: {},
 };
 
 function toConfig(file: WorkflowFile): WorkflowConfig {

@@ -1,6 +1,5 @@
 // Agents run without GitHub credentials: the structural half of "pstack never merges a PR or deletes a remote branch".
-// The extension pushes and opens PRs itself (mechanics.ts, effects.ts) with the env saved here; the issue writer is the one
-// credentialed role, and its bash runs only its gh commands (orchestrator-mode.ts issueWriterProblem).
+// The extension pushes, opens PRs and creates issues itself (mechanics.ts, effects.ts) with the env saved here.
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -10,13 +9,28 @@ import { join } from "node:path";
 /** The environment as pstack loaded, with the user's credentials. Only the extension's own git and gh calls use it. */
 export const USER_ENV: Readonly<NodeJS.ProcessEnv> = Object.freeze({ ...process.env });
 
-const TOKEN_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS"];
+/** Environment names that carry a GitHub credential. sandbox/probe.mjs keeps its own copy, checked equal by a test. */
+export const TOKEN_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS"];
 
 /** Git config entries added through GIT_CONFIG_COUNT: no credential helper, no askpass program. */
 const GIT_CONFIG: [string, string][] = [
 	["credential.helper", ""],
 	["core.askPass", ""],
 ];
+
+/** No prompt and no ssh for git: a push the remote guard missed has nothing to authenticate with. */
+const GIT_NO_AUTH: [string, string][] = [
+	["GIT_TERMINAL_PROMPT", "0"],
+	// git runs this instead of ssh, so the user's ssh keys cannot push either.
+	["GIT_SSH_COMMAND", "false"],
+];
+
+/** withoutCredentials' git guards as a whole environment of their own: the container's second layer, set by pstack. */
+export const GIT_GUARDS: Readonly<Record<string, string>> = Object.freeze({
+	...Object.fromEntries(GIT_NO_AUTH),
+	GIT_CONFIG_COUNT: String(GIT_CONFIG.length),
+	...Object.fromEntries(GIT_CONFIG.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])),
+});
 
 /** Deletes every spelling of `name`: Windows reads environment names case-insensitively. */
 function drop(env: NodeJS.ProcessEnv, name: string): void {
@@ -309,10 +323,8 @@ export function withoutCredentials(env: NodeJS.ProcessEnv, ghConfigDir: string):
 	for (const name of TOKEN_VARS) drop(out, name);
 	addGitConfig(out, GIT_CONFIG);
 	set(out, "GH_CONFIG_DIR", ghConfigDir);
-	set(out, "GIT_TERMINAL_PROMPT", "0");
 	set(out, "GCM_INTERACTIVE", "never");
 	set(out, "GH_PROMPT_DISABLED", "1");
-	// git runs this instead of ssh, so the user's ssh keys cannot push either.
-	set(out, "GIT_SSH_COMMAND", "false");
+	for (const [name, value] of GIT_NO_AUTH) set(out, name, value);
 	return out;
 }
