@@ -26,12 +26,12 @@ const ERROR_LINES = 30;
 const defaultExec: ExecLike = (file, args, timeoutMs) =>
 	new Promise((done) => {
 		let out = "";
-		const keep = (chunk: Buffer) => {
-			out = (out + chunk.toString("utf8")).slice(-OUTPUT_TAIL_CHARS);
+		const keep = (chunk: string) => {
+			out = (out + chunk).slice(-OUTPUT_TAIL_CHARS);
 		};
 		const child = spawn(file, args, { timeout: timeoutMs, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-		child.stdout.on("data", keep);
-		child.stderr.on("data", keep);
+		child.stdout.setEncoding("utf8").on("data", keep);
+		child.stderr.setEncoding("utf8").on("data", keep);
 		child.on("error", () => done({ code: null, stdout: out }));
 		child.on("close", (code) => done({ code, stdout: out }));
 	});

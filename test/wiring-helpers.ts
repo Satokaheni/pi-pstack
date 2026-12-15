@@ -32,24 +32,31 @@ export function fakePi() {
 	const activeCalls: string[][] = [];
 	const messages: string[] = [];
 	const waiting: ((text: string) => void)[] = [];
-	let active = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+	// As Pi 1.10 starts: grep, find and ls are there, but off.
+	const builtIn = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+	let active = ["read", "bash", "edit", "write"];
+	/** Runs the next turn with these tools on. Unlike setActiveTools, Pi does not start the turn after from them. */
+	const declare = (names: string[]): void => {
+		// Pi drops a name that it has no tool for.
+		active = [...new Set(names)].filter((name) => builtIn.includes(name) || tools.has(name) || extraTools.includes(name));
+	};
 	/** Tools of other extensions: getAllTools() names them beside the registered ones. Empty it for a Pi without the web package. */
 	const extraTools: string[] = [...WEB_TOOLS];
 	/** What the extension emitted on pi.events, in order. */
 	const emitted: { event: string; data: unknown }[] = [];
 	const api: Record<string, unknown> = {
 		events: { emit: (event: string, data: unknown) => emitted.push({ event, data }), on: () => () => {} },
-		registerTool: (tool: { name: string }) => {
+		registerTool: (tool: { name: string; defaultActive?: boolean }) => {
 			tools.set(tool.name, tool);
-			if (!active.includes(tool.name)) active.push(tool.name);
+			if (tool.defaultActive !== false && !active.includes(tool.name)) active.push(tool.name);
 		},
 		registerCommand: (name: string, options: unknown) => commands.set(name, options),
 		on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 		getActiveTools: () => [...active],
 		getAllTools: () => [...tools.keys(), ...extraTools].map((name) => ({ name })),
 		setActiveTools: (names: string[]) => {
-			active = [...names];
-			activeCalls.push([...names]);
+			declare(names);
+			activeCalls.push([...active]);
 		},
 		sendMessage: (message: { content: string }) => {
 			messages.push(message.content);
@@ -78,10 +85,42 @@ export function fakePi() {
 				resolve(text);
 			});
 		});
-	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log, emitted, extraTools };
+	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, declare, log, emitted, extraTools };
 }
 
 export type FakePi = ReturnType<typeof fakePi>;
+
+type Switch = {
+	getActiveTools(): string[];
+	setActiveTools(names: string[]): void;
+	on(event: string, handler: () => void): void;
+	registerTool(tool: { name: string }): void;
+};
+
+/** What pi-web-access does on a model that takes new tools mid-conversation: its tools off, only its loader on. */
+export function webLoaderOnly(fake: FakePi["pi"]): void {
+	const pi = fake as Switch;
+	for (const name of [...WEB_TOOLS, "web_enable"]) pi.registerTool({ name });
+	const loader = () => pi.setActiveTools([...new Set([...pi.getActiveTools(), "web_enable"])]);
+	pi.on("session_start", () => {
+		pi.setActiveTools(pi.getActiveTools().filter((name) => !(WEB_TOOLS as readonly string[]).includes(name)));
+		loader();
+	});
+	pi.on("before_agent_start", loader);
+}
+
+/**
+ * The tools a run's request declares, as Pi picks them: a handler's edit of selectedTools, else the active set. The event
+ * names the tools of the last setActiveTools, which need not be those of the last request.
+ */
+export async function requestTools(w: Pick<FakePi, "active" | "activeCalls" | "declare" | "emit">, ctx: unknown): Promise<string[]> {
+	const start = w.activeCalls.at(-1) ?? w.active();
+	const event = { systemPromptOptions: { sections: {}, selectedTools: [...start] } };
+	await w.emit("before_agent_start", event, ctx);
+	const { selectedTools } = event.systemPromptOptions;
+	if (selectedTools.join() !== start.join()) w.declare(selectedTools);
+	return [...w.active()].sort();
+}
 
 /** Starts no process: each run waits until the test finishes it. Tells the journal as the real manager does. */
 export class FakeManager extends SubagentManager {

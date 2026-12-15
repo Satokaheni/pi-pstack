@@ -37,6 +37,13 @@ test("runCommand reports exit code and output", async () => {
 	assert.equal(r.timedOut, false);
 });
 
+test("runCommand keeps a character that two chunks of output share", async () => {
+	// The first write ends after the first byte of the é.
+	const script = "const b=Buffer.from('café');process.stdout.write(b.subarray(0,4),()=>setTimeout(()=>process.stdout.write(b.subarray(4)),100))";
+	assert.equal((await runCommand(`node -e "${script}"`, process.cwd(), 20000)).output, "café");
+	assert.equal((await runCommand(`node -e "${script.replaceAll("stdout", "stderr")}"`, process.cwd(), 20000)).output, "café");
+});
+
 test("runCommand times out", async () => {
 	const start = Date.now();
 	const r = await runCommand(`node -e "setTimeout(()=>{},5000)"`, process.cwd(), 200);

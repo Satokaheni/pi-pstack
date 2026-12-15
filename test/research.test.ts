@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "../extensions/pstack/frontmatter.ts";
 import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
 import { childEnv, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
-import { ALL_MODELS, dirs, type FakePi, freshDirs, git, removeDirs, setup } from "./wiring-helpers.ts";
+import { ALL_MODELS, dirs, type FakePi, freshDirs, git, removeDirs, requestTools, setup, webLoaderOnly } from "./wiring-helpers.ts";
 
 beforeEach(freshDirs);
 after(removeDirs);
@@ -28,8 +28,6 @@ async function helperProcess(env: Record<string, string>, other: { before?: (pi:
 	const w = setup(ALL_MODELS, undefined, { before: other.before });
 	for (const name of [...WEB_TOOLS, "mcp_search"]) (w.pi as { registerTool(t: { name: string }): void }).registerTool({ name });
 	other.after?.(w.pi);
-	// Pi registers grep, find and ls, and starts without them.
-	(w.pi as Switch).setActiveTools(w.active().filter((name) => !["grep", "find", "ls"].includes(name)));
 	await w.start();
 	/** Why a call of this tool is blocked; undefined when it runs. */
 	const blocked = async (name: string, input?: Record<string, unknown>): Promise<string | undefined> =>
@@ -39,28 +37,7 @@ async function helperProcess(env: Record<string, string>, other: { before?: (pi:
 		await w.emit("before_agent_start", event, w.ctx);
 		return event.systemPromptOptions.sections.pstack;
 	};
-	/** The tools a run's request declares, as Pi picks them: a handler's edit of selectedTools, else the active set. */
-	const requestTools = async (): Promise<string[]> => {
-		const start = w.active();
-		const event = { systemPromptOptions: { sections: {}, selectedTools: [...start] } };
-		await w.emit("before_agent_start", event, w.ctx);
-		const { selectedTools } = event.systemPromptOptions;
-		return (selectedTools.join() === start.join() ? w.active() : selectedTools).sort();
-	};
-	return { ...w, blocked, prompt, requestTools };
-}
-
-type Switch = { getActiveTools(): string[]; setActiveTools(names: string[]): void; on(event: string, handler: () => void): void };
-
-/** What pi-web-access does on a model that takes new tools mid-conversation: its tools off, only its loader on. */
-function webLoaderOnly(fake: FakePi["pi"]): void {
-	const pi = fake as Switch;
-	const loader = () => pi.setActiveTools([...new Set([...pi.getActiveTools(), "web_enable"])]);
-	pi.on("session_start", () => {
-		pi.setActiveTools(pi.getActiveTools().filter((name) => !(WEB_TOOLS as readonly string[]).includes(name)));
-		loader();
-	});
-	pi.on("before_agent_start", loader);
+	return { ...w, blocked, prompt, requestTools: () => requestTools(w, w.ctx) };
 }
 
 // ---- the tool list of an agent file ----
@@ -178,9 +155,9 @@ test("a persona's first request has its whole tool list, whatever is active and 
 	}
 });
 
-test("a helper without a type is given no tools it did not have", async () => {
+test("a helper without a type has only the tools it may use", async () => {
 	const { requestTools } = await helperProcess({ PSTACK_READONLY_HELPER: "1" }, { before: webLoaderOnly });
-	assert.deepEqual(await requestTools(), ["bash", "mcp_search", "read", "report_step", "task", "task_control", "todo", "web_enable"]);
+	assert.deepEqual(await requestTools(), ["bash", "find", "grep", "ls", "mcp_search", "read", "report_step", "task", "task_control", "todo"]);
 });
 
 test("only a subagent that can open a pull request is told how to report one", async () => {

@@ -352,12 +352,13 @@ export function containerGrep(s: ToolContainer): ToolDefinition["execute"] {
 			carry = lines.pop() ?? "";
 			for (const line of lines) onLine(line);
 		};
+		const errorDecoder = new StringDecoder("utf8");
 		let stderr = "";
 		const onAbort = () => stop.abort();
 		signal?.addEventListener("abort", onAbort, { once: true });
 		let code: number | null;
 		try {
-			({ code } = await s.stream(args, isDirectory ? searchPath : "/", { onData, onStderr: (data) => (stderr += data.toString()), signal: stop.signal }));
+			({ code } = await s.stream(args, isDirectory ? searchPath : "/", { onData, onStderr: (data) => (stderr += errorDecoder.write(data)), signal: stop.signal }));
 		} finally {
 			signal?.removeEventListener("abort", onAbort);
 		}

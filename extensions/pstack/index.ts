@@ -44,7 +44,7 @@ import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
-import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, restrictedTools, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
 import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, nextStep, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
@@ -423,6 +423,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		// A read-only role run (the rubber duck) keeps its submit_result.
 		helperTools = new Set([...ORCHESTRATOR_TOOLS, "report_step", ...(resultKind ? ["submit_result"] : [])]);
 	}
+	let helperAllowTools: readonly string[] = [];
+	const restrictHelper = (allowed: ReadonlySet<string>): void => {
+		pi.setActiveTools(helperType === undefined ? restrictedTools(pi.getActiveTools(), allowed, helperAllowTools) : [...allowed]);
+	};
 	// A helper that reads pages: a page may try to have it read a secret here and put it in a web address.
 	const readsWeb = helperType !== undefined && WEB_TOOLS.some((name) => helperTools?.has(name));
 	if (readsWeb) cloneLinksAsFiles(process.env);
@@ -743,17 +747,15 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			return;
 		}
 		if (helperTools) {
-			if (helperType !== undefined) pi.setActiveTools([...helperTools]);
-			else {
+			if (helperType === undefined) {
 				try {
-					const allow = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
-					helperTools = new Set([...helperTools, ...allow]);
+					helperAllowTools = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
+					helperTools = new Set([...helperTools, ...helperAllowTools]);
 				} catch {
 					// A bad workflow.json keeps the read-only set.
 				}
-				const allowed = helperTools;
-				pi.setActiveTools(pi.getActiveTools().filter((name) => allowed.has(name)));
 			}
+			restrictHelper(helperTools);
 		}
 		dashboard?.refresh();
 	});
@@ -911,11 +913,16 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		if (helperType !== undefined && helperTools) {
+		// A core made by an older pstack (before a /reload) has no restrictTools: it set the tools at session start.
+		const orchestrating = core?.orchestrator.mode && typeof core.orchestrator.restrictTools === "function" ? core.orchestrator : undefined;
+		if (helperTools || orchestrating) {
 			// Again, since a session_start handler after ours may have changed them: on some models pi-web-access leaves only a
-			// loader for its tools on. Pi puts an edit of selectedTools above what later handlers activate.
-			pi.setActiveTools([...helperTools]);
-			event.systemPromptOptions.selectedTools = pi.getActiveTools();
+			// loader for its tools on. Pi puts an edit of selectedTools above what later handlers activate, but sees one only
+			// when the list differs from the one it gave. Naming a tool twice always differs, and Pi drops the second.
+			if (helperTools) restrictHelper(helperTools);
+			else orchestrating?.restrictTools(pi);
+			const tools = pi.getActiveTools();
+			event.systemPromptOptions.selectedTools = [...tools, ...tools.slice(0, 1)];
 		}
 		const rules = modelRules();
 		const lines = [
