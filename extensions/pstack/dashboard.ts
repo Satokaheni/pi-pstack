@@ -42,7 +42,11 @@ export interface EpicView {
 	orchestrator: boolean;
 	/** `container epic · isolated: docker`: the epic's mode and the session's isolation status; the status alone with no epic. */
 	isolation: string;
+	/** Another Pi window drives the epic: this one only shows it. */
+	readOnly?: boolean;
 }
+
+export const READ_ONLY_TAG = "(read-only: driven by another Pi window)";
 
 /** One line of text: newlines and tabs from model-written titles must not break a row. */
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -321,7 +325,8 @@ export function tabBar(manager: SubagentManager, t: Theme, active: "chat" | "age
 	const tab = (name: string, on: boolean) => (on ? t.inverse(t.bold(` ${name} `)) : t.fg("muted", ` ${name} `));
 	const summary = t.fg("dim", agentsTitle(manager, t, "").replace(/^ · /, ""));
 	// The tags come first so a narrow bar cuts the epic line, not them.
-	const line = epic ? [epic.line, epic.isolation].filter(Boolean).join(" · ") : "";
+	const shown = epic?.line && epic.readOnly ? `${epic.line} ${READ_ONLY_TAG}` : epic?.line;
+	const line = epic ? [shown, epic.isolation].filter(Boolean).join(" · ") : "";
 	const tags = epic ? [epic.auto ? t.fg("warning", t.bold("AUTO")) : "", epic.orchestrator ? t.fg("accent", t.bold("ORCH")) : "", line ? t.fg("text", oneLine(line)) : ""] : [];
 	const left = [tab("Chat", active === "chat"), tab("Agents", active === "agents"), ...tags.filter(Boolean), summary].join(" ");
 	const hint = t.fg("dim", `${AGENTS_KEY} switch`);

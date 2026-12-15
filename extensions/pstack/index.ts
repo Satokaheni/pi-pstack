@@ -27,7 +27,7 @@ import {
 	mountDashboard,
 	type TodoItem,
 } from "./dashboard.ts";
-import { type Core, cores, PiLink } from "./core.ts";
+import { type Core, cores, PiLink, processOwner } from "./core.ts";
 import { workflowBrief } from "./briefs.ts";
 import { captureUserConfig, emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
@@ -39,6 +39,7 @@ import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
+import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
@@ -257,8 +258,9 @@ const prNumber = (url: string): string => {
 /**
  * What the dashboard shows of the epic: `checkout-flow · wave 2/3`, per story `wave 2 · code review 2/3`, and the epic's
  * mode: a container epic's with the session's isolation status, a plain epic's on its own (the status alone with no epic).
+ * `readOnly`: another Pi window drives the epic.
  */
-export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false, status = ""): EpicView {
+export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false, status = "", readOnly = false): EpicView {
 	if (!board) return { stories: [], auto, orchestrator, isolation: status };
 	const { state, config, mergedPrs } = board;
 	const stories = state.order.map((id) => state.stories[id]).filter(Boolean);
@@ -271,6 +273,7 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 		line,
 		auto,
 		orchestrator,
+		...(readOnly ? { readOnly } : {}),
 		// A plain epic's agents run on the host whatever the session has, so the session's status would mislead.
 		isolation: (state.isolation ?? "plain") === "plain" ? "plain epic (agents on the host)" : ["container epic", status].filter(Boolean).join(" · "),
 		stories: state.order.filter((id) => state.stories[id]).map((id) => {
@@ -346,8 +349,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const mount = (m: SubagentManager) => {
 		const epic = (): EpicView | undefined => {
 			if (!core) return undefined;
-			// A core made by an older pstack (before a /reload) has no isolation status.
-			return epicView(core.orchestrator.snapshot(), core.orchestrator.mode, core.orchestrator.auto(), core.orchestrator.isolationStatus?.() ?? "");
+			// A core made by an older pstack (before a /reload) has no isolation status and no owner.
+			const { orchestrator } = core;
+			const board = orchestrator.snapshot();
+			return epicView(board, orchestrator.mode, orchestrator.auto(), orchestrator.isolationStatus?.() ?? "", orchestrator.readOnly?.() ?? false);
 		};
 		dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout, epic);
 	};
@@ -371,10 +376,39 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				// Every window on this checkout reserves run ids from one counter there.
 				{ idRoot: root && savesRuns() ? root : undefined },
 			);
-		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config, generation, sessionRoot) =>
-			choose({ home: deps.home, mainRoot, sessionRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
+		const owner = processOwner();
+		const orchestrator = new Orchestrator(
+			link,
+			m,
+			deps,
+			PKG_DIR,
+			report,
+			plain,
+			(mainRoot, config, generation, sessionRoot) =>
+				choose({ home: deps.home, mainRoot, sessionRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
+			{ owner },
 		);
-		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {} };
+		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {}, owner, stopOwner: () => {} };
+		if (root) {
+			// Other windows on this checkout see this process alive by its heartbeat; at each beat this one checks who drives the epic.
+			try {
+				const stopBeat = startHeartbeat(root, owner);
+				const timer = setInterval(() => {
+					try {
+						orchestrator.checkOwner();
+					} catch (error) {
+						link.log(`pstack could not check who drives the epic: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}, HEARTBEAT_MS);
+				timer.unref();
+				made.stopOwner = () => {
+					clearInterval(timer);
+					stopBeat();
+				};
+			} catch (error) {
+				link.log(`pstack could not write this window's heartbeat: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
 		// Subagents report their PR; only the main session asks GitHub how it stands.
 		made.stopWatch = watchPrStates(m, deps.fetchPrState, 60_000, made.orchestrator.prWatch());
 		cores().set(key, made);
@@ -553,6 +587,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				for (const each of all) {
 					each.manager.stopAll("quit");
 					each.stopWatch();
+					// A core made by an older pstack (before a /reload) has no owner.
+					each.stopOwner?.();
 				}
 				await Promise.all(all.map((each) => each.orchestrator.closeSandboxes?.()));
 			}

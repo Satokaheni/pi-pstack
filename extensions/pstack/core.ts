@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Ducks } from "./duck.ts";
 import type { Orchestrator } from "./orchestrator.ts";
+import { newInstanceId, type Owner } from "./owners.ts";
 import type { SubagentManager } from "./runner.ts";
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -78,9 +79,21 @@ export interface Core {
 	ducks: Ducks;
 	/** Stops the PR watcher. */
 	stopWatch: () => void;
+	/** This Pi process as an epic owner (processOwner()): only one window on a checkout drives its epic. */
+	owner: Owner;
+	/** Stops the owner's heartbeat and the ownership check that runs with it. Called at quit; a reload keeps them. */
+	stopOwner: () => void;
 }
 
 const REGISTRY = Symbol.for("pi-pstack.orchestrator-cores");
+const OWNER = Symbol.for("pi-pstack.owner");
+
+/** This Pi process as an epic owner: one instance id for the life of the process, the same after every reload. */
+export function processOwner(): Owner {
+	const global = globalThis as { [OWNER]?: Owner };
+	global[OWNER] ??= { instance: newInstanceId(), pid: process.pid };
+	return global[OWNER];
+}
 
 /** The process-wide cores by key. It lives on globalThis because each reload imports this module again. */
 export function cores(): Map<string, Core> {

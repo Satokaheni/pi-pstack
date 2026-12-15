@@ -43,6 +43,7 @@ import {
 import { recentLessons } from "./lessons.ts";
 import { resolveRoleModel, shortModel, type ModelContext } from "./models.ts";
 import { ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
+import { claimEpic, HEARTBEAT_MS, type Owner, ownerAlive, pidAlive } from "./owners.ts";
 import type { ExtraPrs } from "./pr-state.ts";
 import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts";
 import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
@@ -78,6 +79,17 @@ export interface EpicToolParams {
 }
 
 type Ctx = ExtensionContext & ModelContext;
+
+/** Which Pi window this orchestrator is, so only one window on a checkout drives its epic. */
+export interface Ownership {
+	owner: Owner;
+	/** Whether another window's owner is alive. By default its heartbeat file and its pid (owners.ts ownerAlive). */
+	alive?: (other: Owner) => boolean;
+	now?: () => number;
+}
+
+/** The refusal a window gives for every epic write while another window drives the epic. */
+export const drivenElsewhere = (epic: EpicState): string => `epic ${epic.name} is driven by another Pi window`;
 
 const RERUN_TIMEOUT = 120_000;
 // How long quit waits for a choice under way, so the container it starts is not left running.
@@ -128,6 +140,12 @@ export class Orchestrator {
 	private closed = false;
 	/** The choices made so far: each gets a container of its own, so a probe never runs where an agent ran. */
 	private generation = 0;
+	/** The last ownership answer, reused for HEARTBEAT_MS so settings() (every tool call) does not take the lock each time. */
+	private ownerCheck: { slug: string; owns: boolean; at: number } | undefined;
+	/** The epic whose state this window has loaded and recovered as its owner. Claiming any other one is a takeover. */
+	private drives: string | undefined;
+	/** When a window that does not own the epic last read state.json. */
+	private lastRead: number | undefined;
 
 	constructor(
 		private readonly link: PiLink,
@@ -139,6 +157,8 @@ export class Orchestrator {
 		private readonly plain: Sandbox = new PlainSandbox(deps),
 		/** chooseSandbox for a repository; without it the session stays on the host. */
 		private readonly chooser?: (mainRoot: string, config: WorkflowConfig, generation: number, sessionRoot?: string) => Promise<Chosen>,
+		/** This Pi window as an epic owner. Without it the orchestrator owns every epic it loads. */
+		private readonly ownership?: Ownership,
 	) {
 		this.chosen = { sandbox: plain, status: plain.status() };
 		this.effects = new Effects(
@@ -303,7 +323,8 @@ export class Orchestrator {
 		const chosen = await this.choose(root);
 		ctx.ui.notify(isolationReport(this.deps.home, chosen), chosen.sandbox.mode === "container" ? "info" : "warning");
 		if (before && !this.sandboxProblem() && this.epic) {
-			this.resumeAfterRestart(`Resumed epic "${this.epic.name}": ${chosen.status}, so the test runs, checks and PRs that waited run now.`);
+			if (!this.ownsEpic()) ctx.ui.notify(drivenElsewhere(this.epic), "info");
+			else this.resumeAfterRestart(`Resumed epic "${this.epic.name}": ${chosen.status}, so the test runs, checks and PRs that waited run now.`);
 		}
 	}
 
@@ -336,6 +357,7 @@ export class Orchestrator {
 		}
 		const roles = loadRoles(dirs);
 		this.noticeSettingChanges(roles);
+		this.ownsEpic();
 		return { config: this.config, roles };
 	}
 
@@ -373,8 +395,93 @@ export class Orchestrator {
 		}
 	}
 
+	// ---- ownership ----
+
+	/**
+	 * Whether this window drives the active epic. Claims it (epics/<slug>/owner.json) when no live window owns it; the
+	 * answer is reused for HEARTBEAT_MS. Claiming an epic this window was not driving takes it over. True with no active epic.
+	 */
+	ownsEpic(): boolean {
+		const epic = this.epic;
+		if (!epic || epic.phase === "done") return true;
+		return this.owns(epic.slug);
+	}
+
+	/** True while the active epic is driven by another window, as last checked. Asks no one. */
+	readOnly(): boolean {
+		const epic = this.epic;
+		return epic !== undefined && epic.phase !== "done" && this.ownerCheck?.owns === false;
+	}
+
+	private owns(slug: string): boolean {
+		const ownership = this.ownership;
+		const root = this.mainRoot;
+		if (!ownership || !root) return true;
+		const now = (ownership.now ?? Date.now)();
+		const last = this.ownerCheck;
+		if (last?.slug === slug && now - last.at < HEARTBEAT_MS) return last.owns;
+		const alive = ownership.alive ?? ((other: Owner) => ownerAlive(root, other, now, pidAlive));
+		let owns: boolean;
+		try {
+			owns = claimEpic(root, slug, ownership.owner, now, alive);
+		} catch {
+			// The lock did not come free: keep the last answer, and ask again at the next check.
+			return last?.slug === slug ? last.owns : false;
+		}
+		this.ownerCheck = { slug, owns, at: now };
+		if (!owns) this.drives = undefined;
+		if (owns && this.drives !== slug) {
+			this.drives = slug;
+			this.takeOver();
+		} else if (last?.owns !== owns) this.changed();
+		return owns;
+	}
+
+	/**
+	 * This window now drives an epic another window drove: it reads state.json afresh, clears the runs that window had
+	 * (none of them is this window's), and redoes the test runs, checks and PRs that were due.
+	 */
+	takeOver(): void {
+		const root = this.mainRoot;
+		if (!root) return;
+		const { epic } = loadActiveEpic(root);
+		this.epic = epic && recoverAfterRestart(epic, new Set());
+		this.drives = epic?.slug;
+		this.changed();
+		if (!epic) return;
+		this.ui?.notify(`pstack: this window now drives epic "${epic.name}": the Pi window that drove it stopped.`, "info");
+		this.resumeAfterRestart(`Took over epic "${epic.name}" from a Pi window that stopped.`);
+	}
+
+	/** A window that does not drive the epic reads state.json again, at most every HEARTBEAT_MS, to show it current. */
+	private reread(): void {
+		const root = this.mainRoot;
+		if (!root || !this.ownership) return;
+		const now = (this.ownership.now ?? Date.now)();
+		if (this.lastRead !== undefined && now - this.lastRead < HEARTBEAT_MS) return;
+		this.lastRead = now;
+		const { epic } = loadActiveEpic(root);
+		// An epic this window finished stays shown until another starts.
+		if (epic || this.epic?.phase !== "done") this.epic = epic;
+	}
+
+	/**
+	 * The heartbeat tick: a window that does not drive the epic (or has none) reads state.json again, and takes the epic
+	 * over once its owner has stopped.
+	 */
+	checkOwner(): void {
+		if (!this.mainRoot) return;
+		const shown = this.epic;
+		if (this.readOnly() || !shown || shown.phase === "done") this.reread();
+		if (!this.ownsEpic() || this.epic !== shown) this.changed();
+	}
+
 	/** Saves the epic. In auto mode an epic awaiting approval is approved first. Returns notes for the orchestrator. */
 	private commit(state: EpicState): string[] {
+		// Only the window that drives the epic saves state.json. A claim made just now took the epic over and loaded
+		// state.json afresh, so the state this caller built from before must not be saved over it.
+		const driving = this.drives === state.slug;
+		if (!this.owns(state.slug) || !driving) return [];
 		const notes: string[] = [];
 		if (state.phase === "awaiting-approval" && !state.approved && this.auto() && !planPending(state)) {
 			state = approve(state, this.config);
@@ -432,6 +539,7 @@ export class Orchestrator {
 	/** A session in a runtime that adopted this core (after /new, /resume, /fork or /reload): the runs, epic and effects carry on. */
 	adopt(ctx: ExtensionContext): void {
 		this.bindSession(ctx);
+		this.ownsEpic();
 	}
 
 	/** The session's Pi is gone; its UI must not be used again. */
@@ -444,7 +552,11 @@ export class Orchestrator {
 		// The active epic is read before the settings: it runs its stored steps, so workflow.json loads for it as for a spawn.
 		const found = this.root(ctx.cwd);
 		const { epic, skipped } = found ? loadActiveEpic(found) : { epic: undefined, skipped: [] };
-		if (found) this.epic = epic;
+		if (found) {
+			this.epic = epic;
+			// The recovery below is this window's takeover, if it gets the epic.
+			this.drives = epic?.slug;
+		}
 		const { root, loaded } = this.bindSession(ctx);
 		if (!root) return;
 		// Once per core: a later session of the process (/new, /resume) keeps the session's sandbox.
@@ -453,6 +565,12 @@ export class Orchestrator {
 			this.ui?.notify(`pstack could not read these epics and skipped them: ${skipped.join(", ")}. Fix or remove their state.json in ${join(root, ".pi", "pstack", "epics")}.`, "warning");
 		}
 		if (!epic) {
+			this.changed();
+			return;
+		}
+		if (!this.ownsEpic()) {
+			// Another window drives it: this one shows it and leaves its runs and state.json alone.
+			this.ui?.notify(drivenElsewhere(epic), "info");
 			this.changed();
 			return;
 		}
@@ -472,7 +590,7 @@ export class Orchestrator {
 
 	/** Redoes the test runs, checks and PRs that were due when Pi stopped, from the current epic; no role is respawned. */
 	private resumeAfterRestart(lead: string): void {
-		if (this.closed || !this.epic || this.epic.phase === "done") return;
+		if (this.closed || !this.epic || this.epic.phase === "done" || !this.ownsEpic()) return;
 		// A container epic, or any epic under requireIsolation, waits for the session's sandbox to be chosen.
 		if (this.choosing && this.sandboxProblem()) {
 			void this.choosing.then(() => this.resumeAfterRestart(lead));
@@ -595,6 +713,7 @@ export class Orchestrator {
 		} catch (error) {
 			return `pstack configuration error: ${errorText(error)}`;
 		}
+		if (this.epic && !this.ownsEpic()) return drivenElsewhere(this.epic);
 		const { config, roles } = settings;
 		// The epic runs its own copy of the steps, so a workflow.json edited mid-epic changes nothing here.
 		const steps = this.epic?.steps ?? config.steps;
@@ -729,6 +848,11 @@ export class Orchestrator {
 			this.roleRuns.delete(run.id);
 			return [];
 		}
+		if (this.drives !== this.epic.slug || !this.ownsEpic()) {
+			// Another window took the epic over while this run went on (this window's heartbeat went stale): that window counts it as lost.
+			this.roleRuns.delete(run.id);
+			return [drivenElsewhere(this.epic)];
+		}
 		try {
 			return await this.recordRun(run, meta);
 		} finally {
@@ -835,6 +959,7 @@ export class Orchestrator {
 
 	/** A read-only look at the epic for the dashboard. Undefined without an active epic. */
 	snapshot(): Omit<Board, "roleRuns"> | undefined {
+		if (this.readOnly()) this.reread();
 		return this.epic ? this.board() : undefined;
 	}
 
@@ -855,15 +980,22 @@ export class Orchestrator {
 			const refused = params.action === "start" ? "Refused: no epic was started. " : "";
 			return `${refused}pstack configuration error: ${errorText(error)}`;
 		}
+		const elsewhere = this.epic && !this.ownsEpic() ? drivenElsewhere(this.epic) : undefined;
 		switch (params.action) {
 			case "start":
+				if (elsewhere) return elsewhere;
 				// The epic takes the session's sandbox as its mode for good, so it waits for the choice under way.
 				if (this.choosing) await this.choosing;
 				return this.startEpic(root, params, new Set(roles.keys()));
-			case "status":
-				return this.epic ? epicStatus(this.epic, this.config, epicDir(root, this.epic.slug), this.auto(), this.next(), root) : "No active epic.";
+			case "status": {
+				if (elsewhere) this.reread();
+				if (!this.epic) return "No active epic.";
+				const status = epicStatus(this.epic, this.config, epicDir(root, this.epic.slug), this.auto(), this.next(), root);
+				return elsewhere ? `${elsewhere}\n${status}` : status;
+			}
 			case "flag_risky": {
 				if (!this.epic) return "No active epic.";
+				if (elsewhere) return elsewhere;
 				if (params.story === undefined || params.risky === undefined) return "flag_risky needs story and risky.";
 				try {
 					this.commit(setRisky(this.epic, params.story, params.risky));
@@ -901,6 +1033,9 @@ export class Orchestrator {
 		const state = startEpic(params.name.trim(), params.size, this.deps.now(), this.config.steps, this.chosen.sandbox.mode, this.chosen.engine);
 		if (existsSync(epicDir(root, state.slug))) return `Refused: an epic named ${state.slug} already exists in ${epicDir(root, state.slug)}. Pick another name.`;
 		ensureExcluded(root);
+		// A new epic is this window's from the start: claiming it is no takeover.
+		this.drives = state.slug;
+		if (!this.owns(state.slug)) return `Refused: no epic was started. ${drivenElsewhere(state)}.`;
 		const notes = this.commit(state);
 		const sizeNote: Record<EpicSize, string> = {
 			tiny: "Story s1 starts at code: no plan, no proof, no approval.",
@@ -921,6 +1056,10 @@ export class Orchestrator {
 			return undefined;
 		}
 		if (!this.epic) ctx.ui.notify("No active epic.", "warning");
+		else if (!this.ownsEpic()) {
+			ctx.ui.notify(drivenElsewhere(this.epic), "warning");
+			return undefined;
+		}
 		return this.epic;
 	}
 
@@ -948,6 +1087,7 @@ export class Orchestrator {
 	/** The user picked Approve in ask_user: approves a plan awaiting approval. Lines for the orchestrator; none when nothing awaits it. */
 	approvedByUser(): string[] {
 		if (this.epic?.phase !== "awaiting-approval") return [];
+		if (!this.ownsEpic()) return [drivenElsewhere(this.epic)];
 		try {
 			this.settings();
 			const notes = this.commit(approve(this.epic, this.config));
@@ -964,6 +1104,7 @@ export class Orchestrator {
 
 	/** The user picked Apply on a curator question. Lines for the orchestrator. */
 	applyCuratorEdit(role: string): string[] {
+		if (this.epic && !this.ownsEpic()) return [drivenElsewhere(this.epic)];
 		return this.effects.applyCuratorEdit(role);
 	}
 
@@ -974,6 +1115,10 @@ export class Orchestrator {
 			return;
 		}
 		this.root(ctx.cwd);
+		if (this.epic && !this.ownsEpic()) {
+			ctx.ui.notify(drivenElsewhere(this.epic), "warning");
+			return;
+		}
 		this.autoOverride = wanted === "on";
 		this.changed();
 		ctx.ui.notify(`pstack auto mode ${wanted}: ${wanted === "on" ? "approval and curator confirmation are skipped. Loop limits still stop stories, and nothing merges." : "the plan waits for /approve."}`, "info");
@@ -1080,6 +1225,8 @@ export class Orchestrator {
 				if (state !== "merged" || this.mergedPrs.has(url) || !this.epic) return;
 				const waiting = Object.keys(waitingOnMerge(this.epic, this.mergedPrs)).length;
 				this.mergedPrs.add(url);
+				// The window that drives the epic tells its orchestrator; this one only shows the merge.
+				if (this.readOnly()) return;
 				if (Object.keys(waitingOnMerge(this.epic, this.mergedPrs)).length < waiting) {
 					void this.followUp(Promise.resolve([]), `The user merged ${url}.`);
 				}
