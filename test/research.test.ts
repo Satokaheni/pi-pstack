@@ -69,6 +69,9 @@ test("an agent file's tools list keeps only read-only and web tools", () => {
 	assert.deepEqual(limitedTools("---\nname: x\ntools: [read, web_search, bash, write, task, nonsense]\n---\nhi"), ["read", "web_search"]);
 	assert.equal(limitedTools("---\nname: x\n---\nhi"), undefined);
 	assert.deepEqual(limitedTools("---\nname: x\ntools: []\n---\nhi"), [], "an empty list is still a limit");
+	for (const value of ["read, web_search", "read", "true", "", "\n  - read", "[read,"]) {
+		assert.deepEqual(limitedTools(`---\nname: x\ntools: ${value}\n---\nhi`), [], `no list, so no tools: ${value}`);
+	}
 });
 
 test("the packaged personas have the tools the design gives them", () => {
@@ -118,7 +121,7 @@ test("a researcher without the web package is refused with the install command",
 	assert.match(refused, /pi install npm:pi-web-access@0\.48\.0/);
 	assert.equal(
 		refused,
-		'The researcher subagent needs the web tools web_search, fetch_content, get_search_content, from npm:pi-web-access@0.48.0. Ask the user to run "pi install npm:pi-web-access@0.48.0" and restart Pi; never install it yourself.',
+		'The researcher subagent needs the web tools web_search, fetch_content, get_search_content, from npm:pi-web-access@0.48.0. Ask the user to run "pi install npm:pi-web-access@0.48.0" and restart Pi; never install it yourself. The README\'s "Deep research" section says how to keep search on Exa.',
 	);
 	assert.equal(manager.started.length, 0);
 	await tool("task", { description: "report", prompt: "p", subagent_type: "report-writer" });
@@ -469,6 +472,31 @@ test("notesFrom refuses a run of another origin, and one that has none", () => {
 	assert.equal(finishedReport([run], "a1", "s1"), run);
 	assert.match(finishedReport([run], "a1", "s2") as string, /^No finished subagent a1/);
 	assert.match(finishedReport([{ ...run, origin: undefined }], "a1", "s1") as string, /^No finished subagent a1/);
+});
+
+test("with a core, notesFrom still refuses a run without an origin", async () => {
+	const w = await finished([["a1", "ok"]]);
+	(w.manager.runs[0] as SubagentRun).origin = undefined;
+	assert.match(await w.tool("task", { description: "w", prompt: "p", notesFrom: ["a1"] }), /^No finished subagent a1 of this conversation/);
+	assert.equal(w.manager.started.length, 1);
+});
+
+test("inside a subagent, notesFrom takes the runs that subagent started", async () => {
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a7", PSTACK_DEPTH: "1" });
+	const w = setup();
+	await w.start();
+	/** A subagent's own task waits for its report, so the run is finished once it has started. */
+	const task = async (id: string, params: Record<string, unknown>): Promise<string> => {
+		const answer = w.tool("task", { description: id, prompt: "p", ...params });
+		await new Promise((resolve) => setImmediate(resolve));
+		w.manager.finish(id, undefined);
+		return answer;
+	};
+	await task("a1", {});
+	assert.equal(w.manager.runs[0].origin, undefined);
+	await task("a2", { notesFrom: ["a1"] });
+	assert.equal(w.manager.started[1].prompt, 'p\n\n<notes from="a1" topic="a1">\ndone\n</notes>');
+	assert.match(await w.tool("task", { description: "w", prompt: "p", notesFrom: ["a9"] }), /^No finished subagent a9/);
 });
 
 test("notesFrom with role is refused before any role code runs", async () => {

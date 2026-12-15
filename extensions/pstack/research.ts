@@ -12,10 +12,11 @@ export const WEB_PACKAGE = "npm:pi-web-access@0.48.0";
 /** All that an agent file's `tools` list can give, so a changed file never hands out a shell, a write or a subagent. */
 const LIMITED_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "ls", ...WEB_TOOLS]);
 
-/** The tools an agent file limits its subagent to; undefined when the file has no `tools` list. */
+/** The tools an agent file limits its subagent to; undefined when the file has no `tools`. One that is no [list] gives none. */
 export function limitedTools(agentFile: string): string[] | undefined {
 	const { tools } = parseFrontmatter(agentFile).data;
-	return Array.isArray(tools) ? tools.filter((name) => LIMITED_TOOLS.has(name)) : undefined;
+	if (tools === undefined) return undefined;
+	return Array.isArray(tools) ? tools.filter((name) => LIMITED_TOOLS.has(name)) : [];
 }
 
 const RESEARCH_PARTS = [".pi", "pstack", "research"] as const;
@@ -135,8 +136,11 @@ export function cloneLinksAsFiles(env: NodeJS.ProcessEnv): void {
 	env.GIT_CONFIG_COUNT = String(count + 1);
 }
 
-/** The finished run `id` of this conversation, or why its report cannot be used. */
-export function finishedReport(runs: readonly SubagentRun[], id: string, origin: string): SubagentRun | string {
+/**
+ * The finished run `id` of this conversation, or why its report cannot be used. `origin` is the conversation's id, or
+ * undefined inside a subagent, whose runs are all its own and have none.
+ */
+export function finishedReport(runs: readonly SubagentRun[], id: string, origin: string | undefined): SubagentRun | string {
 	const run = runs.find((r) => r.id === id && r.origin === origin);
 	if (!run) return `No finished subagent ${id} of this conversation is in memory. After a restart of Pi, start a new one.`;
 	if (run.status === "running") return `Subagent ${id} is still running.`;

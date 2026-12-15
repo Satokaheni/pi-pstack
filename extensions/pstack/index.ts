@@ -946,7 +946,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		const notesOf = (ids: readonly string[] | undefined, ctx: ExtensionContext): SubagentRun[] | string => {
 			const notes: SubagentRun[] = [];
 			for (const id of new Set(ids)) {
-				const found = finishedReport(runs().runs, id, ctx.sessionManager.getSessionId());
+				const found = finishedReport(runs().runs, id, core ? ctx.sessionManager.getSessionId() : undefined);
 				if (typeof found === "string") return found;
 				notes.push(found);
 			}
@@ -1040,7 +1040,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					const missing = WEB_TOOLS.filter((name) => ownTools.includes(name) && !here.has(name));
 					if (missing.length > 0) {
 						return text(
-							`The ${type} subagent needs the web tools ${missing.join(", ")}, from ${WEB_PACKAGE}. Ask the user to run "pi install ${WEB_PACKAGE}" and restart Pi; never install it yourself.`,
+							`The ${type} subagent needs the web tools ${missing.join(", ")}, from ${WEB_PACKAGE}. Ask the user to run "pi install ${WEB_PACKAGE}" and restart Pi; never install it yourself. The README's "Deep research" section says how to keep search on Exa.`,
 						);
 					}
 				}
