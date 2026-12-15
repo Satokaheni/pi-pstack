@@ -31,7 +31,7 @@ Search terms go to Exa, a search company. If the question itself names something
    - this subagent's topic
    - what the other topics cover, so it stays off them
    - what "done" looks like: what the notes must answer
-   - today's date
+   - today's date, as the pstack section of your system prompt gives it
 
    Their notes arrive as messages. Wait until every researcher has finished.
 4. **At most one more round.** Only for a gap that would leave the question unanswered, start at most 2 more researchers. Use new ones here, not `followUp`: a follow-up's answer replaces that subagent's notes before the writer has read them.

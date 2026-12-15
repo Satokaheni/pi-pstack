@@ -915,6 +915,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		const lines = [
 			`pstack is installed at ${PKG_DIR}. Its skills use Cursor tool names. Before you follow any pstack skill, read ${ADAPTER} once per session. It maps those names to Pi.`,
 			`The poteto-mode skill is ${path.join(PKG_DIR, "skills", "poteto-mode", "SKILL.md")}.`,
+			// Pi's prompt has no date, and a model asked for one makes it up. UTC, as in a saved report's file name.
+			`Today's date is ${new Date(deps.now()).toISOString().slice(0, 10)} (UTC). Your training data is older, so never guess the date.`,
 		];
 		if (rules) lines.push(`pstack model roles, from ${rules.file}:`, rules.text);
 		else lines.push("No pstack model rule exists yet. Each role uses its skill's default until /skill:setup-pstack writes ~/.pi/agent/pstack-models.md.");
