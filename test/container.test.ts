@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { CAPS } from "../sandbox/export-files.mjs";
-import { type ContainerConfig, ContainerSandbox, DENIED_PATHS, execArgs, rawEntries, repoHash, runArgs, sandboxEnv, sandboxStartPoint } from "../extensions/pstack/container.ts";
+import { type ContainerConfig, ContainerSandbox, DENIED_PATHS, execArgs, OUTBOX_UMASK, openUmask, rawEntries, repoHash, runArgs, sandboxEnv, sandboxStartPoint } from "../extensions/pstack/container.ts";
 import { type ExecLike, defaultExec } from "../extensions/pstack/engine.ts";
 import { type SpawnOptions, SubagentManager } from "../extensions/pstack/runner.ts";
 import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
@@ -365,6 +365,28 @@ test("ensureStarted creates the bind sources before run, since a mount of a miss
 	}
 });
 
+test("the folders that hold per-container outboxes and briefs are 0700, the outbox itself 0777, the briefs 0755", { skip: process.platform === "win32" }, async () => {
+	const s = scratch();
+	try {
+		const pstack = join(s.dir, "pstack");
+		const c = config({ briefs: join(pstack, "briefs", "c1"), outbox: join(pstack, "outbox", "c1") });
+		const mode = (p: string) => lstatSync(p).mode & 0o777;
+		// A host umask that would hide everything from uid 1000.
+		const before = process.umask(0o077);
+		try {
+			await new ContainerSandbox(c, fakeRun((call) => (call.args[1] === "inspect" ? { code: 1, stdout: "" } : { code: 0, stdout: "" }), [])).ensureStarted();
+		} finally {
+			process.umask(before);
+		}
+		assert.equal(mode(join(pstack, "outbox")), 0o700);
+		assert.equal(mode(join(pstack, "briefs")), 0o700);
+		assert.equal(mode(c.outbox), 0o777);
+		assert.equal(mode(c.briefs), 0o755);
+	} finally {
+		s.done();
+	}
+});
+
 test("shutdown removes the briefs folder, and a failure to remove it is ignored", async () => {
 	const s = scratch();
 	try {
@@ -710,7 +732,10 @@ test("stop tells the sandbox whether the client has exited, so no late SIGKILL r
 
 const NAME = "pstack-0123456789ab-42";
 // The command exec'd in the container, after the engine's own arguments.
-const inContainer = (call: Call): string[] => call.args.slice(call.args.indexOf(NAME) + 1);
+// A command wrapped in umask 000 (the ones that write under /outbox) is shown as the command itself.
+const unwrapped = (command: string[]): string[] => (command[0] === "sh" && command[1] === "-c" && command[2] === OUTBOX_UMASK ? command.slice(4) : command);
+const inContainer = (call: Call): string[] => unwrapped(call.args.slice(call.args.indexOf(NAME) + 1));
+const rawInContainer = (call: Call): string[] => call.args.slice(call.args.indexOf(NAME) + 1);
 const gitIn = (...args: string[]) => ["git", "-c", "safe.directory=*", ...args];
 
 test("sandboxStartPoint maps origin refs, host branches and shas", () => {
@@ -865,6 +890,8 @@ test("exportBranch bundles in the container and force-fetches into the host repo
 		const command = inContainer(calls[0]);
 		assert.match(command[7], /^\/outbox\/pstack__s1-x-a1-[0-9a-f]{16}\.bundle$/, "a name of its own for each export");
 		assert.deepEqual(command, gitIn("-C", "/work/trees/s1-x-a1", "bundle", "create", command[7], "refs/heads/pstack/s1-x-a1", "^0123456789abcdef0123456789abcdef01234567"));
+		// The container's uid need not be the host user's: what it writes in the outbox is readable and removable by the host.
+		assert.deepEqual(rawInContainer(calls[0]), openUmask(command));
 		assert.equal(o.fetches.length, 1);
 		const [fetch] = o.fetches;
 		assert.equal(fetch.cwd, c.mainRoot);
@@ -1113,12 +1140,16 @@ function inPlace(o: { result?: (tree: string, start: string, made: string) => st
 	// What the host sent through the briefs mount, read when the container used it.
 	const sent: Record<string, string> = {};
 	const commands: string[][] = [];
+	// The commands that ran with umask 000.
+	const umasked: string[][] = [];
 	const ok = { code: 0, stdout: "" };
 	const run: ExecLike = async (_file, args) => {
 		if (!(o.alive?.() ?? true)) return { code: 1, stdout: "", stderr: "error during connect: the engine is gone\n" };
 		if (args[1] === "inspect") return { code: 0, stdout: "true\n" };
-		const command = args.slice(args.indexOf(NAME) + 1);
+		const raw = args.slice(args.indexOf(NAME) + 1);
+		const command = unwrapped(raw);
 		commands.push(command);
+		if (raw !== command) umasked.push(command);
 		for (const a of command) if (a.startsWith("/briefs/")) sent[a.slice(a.lastIndexOf("/") + 1)] = readFileSync(toHost(a), "utf8");
 		const [cmd, ...rest] = command;
 		if (cmd === "mkdir") {
@@ -1166,7 +1197,7 @@ function inPlace(o: { result?: (tree: string, start: string, made: string) => st
 	};
 	// Another session's sandbox on the same container: it has no starts in memory.
 	const fresh = () => new ContainerSandbox(c, run, Date.now, home, hostExec);
-	return { dir, repo, work, briefs, outbox, home, sandbox, fresh, host, commands, sent, must, craft, tree: (id: string) => join(work, "runs", id), done: () => rmSync(dir, { recursive: true, force: true }) };
+	return { dir, repo, work, briefs, outbox, home, sandbox, fresh, host, commands, umasked, sent, must, craft, tree: (id: string) => join(work, "runs", id), done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("git's raw change list is read whole or not at all", () => {
@@ -1282,6 +1313,7 @@ test("a run's tree comes back as a commit on its start, and the host applies the
 				gitIn("-C", tree, "bundle", "create", "/outbox/runs/a1-1111/result.bundle", "refs/pstack/result/a1-1111", "^refs/src/HEAD"),
 			],
 		);
+		assert.deepEqual(s.umasked, [["mkdir", "-p", "/outbox/runs/a1-1111"], gitIn("-C", tree, "bundle", "create", "/outbox/runs/a1-1111/result.bundle", "refs/pstack/result/a1-1111", "^refs/src/HEAD")], "only the outbox writes run with umask 000");
 		// The host fetched the one commit, checked, under refs/pstack/, never a branch, a tag or FETCH_HEAD.
 		const fetch = s.host.find((h) => h.args.includes("fetch")) as { args: string[] };
 		assert.deepEqual([...fetch.args.slice(4, 10), fetch.args.at(-1)], ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "+refs/pstack/result/a1-1111:refs/pstack/unapplied/a1-1111"]);

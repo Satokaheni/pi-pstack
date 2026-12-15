@@ -1,6 +1,6 @@
 // Container isolation: one hardened container per Pi session, and every agent-facing command is an `exec` into it.
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { CAPS, exportFiles, pathProblem } from "../../sandbox/export-files.mjs";
@@ -79,6 +79,12 @@ const LISTED_SKIPS = 20;
  * characters: base64 makes 3 bytes 4 characters, and 4 MiB is left for the JSON, the paths and the skipped list.
  */
 export const EPIC_EXPORT_TOTAL = Math.floor(((MAX_EXEC_OUTPUT - 4 * 1024 * 1024) * 3) / 4);
+/**
+ * The container's user is uid 1000, which need not be the host user. What it writes under /outbox must still be readable
+ * and removable by the host user, so those commands run with umask 000 (folders 0777, files 0666).
+ */
+export const OUTBOX_UMASK = 'umask 000 && exec "$@"';
+export const openUmask = (command: string[]): string[] => ["sh", "-c", OUTBOX_UMASK, "sh", ...command];
 const STOP_AGENT = "/opt/pstack/sandbox/stop-agent.sh";
 const AGENT_DIR_SETUP = "/opt/pstack/sandbox/agent-dir.sh";
 /** Pi's agent folder in the container: writable, unlike the image's /opt/pi-agent. agent-dir.sh makes it. */
@@ -98,6 +104,20 @@ const TOOL_TIMEOUT_MS = 120_000;
 const RECHECK_MS = 10_000;
 const SHUT_DOWN = "the sandbox is shut down";
 export const firstLine = (text: string): string => text.trim().split(/\r?\n/)[0];
+
+/**
+ * A folder holding per-container folders, made and kept 0700 so other host users cannot reach what is under it. A bind
+ * mount does not need the container to traverse the parent. POSIX only: Windows modes mean nothing.
+ */
+export function privateParent(dir: string): void {
+	mkdirSync(dir, { recursive: true });
+	if (process.platform !== "win32") chmodSync(dir, 0o700);
+}
+
+/** The mode a host umask (077, say) may have masked: folders 0755, files 0644, so the container's uid 1000 can read them. */
+function readableByContainer(file: string, folder: boolean): void {
+	if (process.platform !== "win32") chmodSync(file, folder ? 0o755 : 0o644);
+}
 
 export function repoHash(mainRoot: string): string {
 	return createHash("sha256").update(realpathSync(mainRoot)).digest("hex").slice(0, 12);
@@ -416,8 +436,14 @@ export class ContainerSandbox implements Sandbox {
 		// A stopped container with this name would make `run` fail on the name.
 		if (inspect.code === 0) await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
 		// Both engines refuse a bind mount whose source is missing, and the briefs folder is new for each container.
+		privateParent(path.dirname(this.c.briefs));
+		privateParent(path.dirname(this.c.outbox));
 		mkdirSync(this.c.briefs, { recursive: true });
 		mkdirSync(this.c.outbox, { recursive: true });
+		// The container only reads the briefs: readable by uid 1000 whatever the host's umask.
+		readableByContainer(this.c.briefs, true);
+		// Written by the container's uid 1000, which may not be the host user; read, and removed, by the host user.
+		if (process.platform !== "win32") chmodSync(this.c.outbox, 0o777);
 		const started = await this.run(enginePath, args, START_TIMEOUT_MS);
 		if (started.code !== 0) throw new Error(`Could not start container ${name}: ${`${started.stderr ?? ""}${started.stdout}`.trim()}`);
 		// Shut down while `run` worked: the shutdown's removal came too early for this container.
@@ -558,16 +584,22 @@ export class ContainerSandbox implements Sandbox {
 	}
 
 	async git(args: string[], dir: string): Promise<ToolOutput> {
+		return this.gitRun(args, dir, false);
+	}
+
+	/** `open`: with umask 000, for a git command that writes under /outbox. */
+	private async gitRun(args: string[], dir: string, open: boolean): Promise<ToolOutput> {
 		await this.ready();
-		const out = await this.engineCall(execArgs(this.c, { dir, env: {}, interactive: false }, ["git", "-c", "safe.directory=*", ...args]), GIT_TIMEOUT_MS);
+		const command = ["git", "-c", "safe.directory=*", ...args];
+		const out = await this.engineCall(execArgs(this.c, { dir, env: {}, interactive: false }, open ? openUmask(command) : command), GIT_TIMEOUT_MS);
 		const result: ToolOutput = { stdout: out.stdout, stderr: out.stderr ?? "" };
 		if (out.code !== 0) result.error = new Error(`git ${args.join(" ")} failed in the container (exit ${out.code ?? "none"})`);
 		return result;
 	}
 
 	/** A git command in the container that must succeed: throws with git's output. */
-	private async mustGit(args: string[], dir: string): Promise<string> {
-		const out = await this.git(args, dir);
+	private async mustGit(args: string[], dir: string, open = false): Promise<string> {
+		const out = await this.gitRun(args, dir, open);
 		if (out.error) throw new Error(`git ${args.join(" ")} failed in the container: ${outputOf(out)}`);
 		return out.stdout;
 	}
@@ -642,7 +674,7 @@ export class ContainerSandbox implements Sandbox {
 		await this.ready();
 		// A name of its own per call: two exports of one branch, or of a/b and a__b, never remove each other's bundle.
 		const file = `${branch.replace(/\//g, "__")}-${randomBytes(8).toString("hex")}.bundle`;
-		await this.mustGit(["-C", tree.dir, "bundle", "create", `/outbox/${file}`, `refs/heads/${branch}`, ...(since ? [`^${since}`] : [])], tree.dir);
+		await this.mustGit(["-C", tree.dir, "bundle", "create", `/outbox/${file}`, `refs/heads/${branch}`, ...(since ? [`^${since}`] : [])], tree.dir, true);
 		const exported = path.join(this.c.outbox, file);
 		const tmp = mkdtempSync(path.join(tmpdir(), "pstack-bundle-"));
 		const copy = path.join(tmp, "branch.bundle");
@@ -696,13 +728,16 @@ export class ContainerSandbox implements Sandbox {
 		// As in launchPi: a leftover folder goes (rmSync does not follow a final link), and nothing is opened that exists.
 		rmSync(briefDir, { recursive: true, force: true });
 		mkdirSync(briefDir);
+		readableByContainer(briefDir, true);
 		try {
 			const patch = path.join(briefDir, "start.patch");
 			// git writes the patch itself, so its bytes stay as they are whatever the files' encoding.
 			await this.hostGit(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=all", ...PREFIXES, `--output=${patch}`, head], mainRoot);
+			readableByContainer(patch, false);
 			const size = statSync(patch).size;
 			if (size > RESULT_MAX) throw new Error(`the checkout's uncommitted changes make a ${size}-byte patch, more than the ${RESULT_MAX} bytes that can go into the container. Commit them, or run the task with worktree: true.`);
 			writeFileSync(path.join(briefDir, "start-files.json"), JSON.stringify({ files }), { encoding: "utf8", mode: 0o644, flag: "wx" });
+			readableByContainer(path.join(briefDir, "start-files.json"), false);
 			// The clone gets /src's HEAD now; the tree starts at the commit the diff was made against.
 			await this.mustGit(["-C", REPO, "fetch", "/src", "+HEAD:refs/src/HEAD"], "/work");
 			await this.mustGit(["-C", REPO, "worktree", "add", "--detach", dir, head], "/work");
@@ -773,9 +808,9 @@ export class ContainerSandbox implements Sandbox {
 			if (tree === (await this.mustGit(["-C", dir, "rev-parse", `${from}^{tree}`], dir)).trim()) return [`Run ${runId} changed no files.`];
 			const result = (await this.mustGit(["-C", dir, ...IDENT, "commit-tree", tree, "-p", from, "-m", "pstack-result"], dir)).trim();
 			await this.mustGit(["-C", dir, "update-ref", resultRef, result], dir);
-			await this.mustRun(["mkdir", "-p", `/outbox/runs/${runId}`]);
+			await this.mustRun(openUmask(["mkdir", "-p", `/outbox/runs/${runId}`]));
 			// The start is not on the host yet: the bundle carries it, from /src's HEAD on.
-			await this.mustGit(["-C", dir, "bundle", "create", `/outbox/runs/${runId}/result.bundle`, resultRef, "^refs/src/HEAD"], dir);
+			await this.mustGit(["-C", dir, "bundle", "create", `/outbox/runs/${runId}/result.bundle`, resultRef, "^refs/src/HEAD"], dir, true);
 		} catch (error) {
 			if (isSandboxPaused(error)) throw new SandboxPaused(`${error.message}. Run ${runId}'s changes were not applied; they are in the volume at ${dir}.`);
 			return notBack((error as Error).message);
@@ -925,8 +960,10 @@ export class ContainerSandbox implements Sandbox {
 		// is opened that already exists.
 		rmSync(runDir, { recursive: true, force: true });
 		mkdirSync(runDir);
+		readableByContainer(runDir, true);
 		// Readable by the container's uid 1000, which need not be the host user. A brief holds no credential.
 		for (const [name, content] of Object.entries(files)) writeFileSync(path.join(runDir, name), content, { encoding: "utf8", mode: 0o644, flag: "wx" });
+		for (const name of Object.keys(files)) readableByContainer(path.join(runDir, name), false);
 		const cleanup = () => {
 			try {
 				rmSync(runDir, { recursive: true, force: true });
