@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { TOKEN_VARS } from "../extensions/pstack/credentials.ts";
+import { GIT_GUARDS, TOKEN_VARS } from "../extensions/pstack/credentials.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "../extensions/pstack/probe.ts";
 import { engineTargets, fsProblem, mountsToWalk, mountTable, reachableEngines, TOKEN_TEXT, TOKEN_VARS as PROBE_TOKEN_VARS, walkMounts } from "../sandbox/probe.mjs";
 
@@ -377,11 +377,76 @@ test("an engine API that accepts a connection is a finding; a refused port or a 
 });
 
 test("a writable /session is a finding, and a linked worktree's files there are walked like any mount", () => {
-	const session = mkdtempSync(join(base, "session-"));
-	writeFileSync(join(session, ".git"), "gitdir: /home/z/repo/.git/worktrees/feature\n");
+	const { src, session } = linkedWorktree();
 	writeFileSync(join(session, ".git-credentials"), "https://me:secret@github.com\n");
 	const other = mkdtempSync(join(base, "other-home-"));
-	const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: session, PSTACK_PROBE_SESSION: session });
-	assert.deepEqual(found, [`${join(session, ".git-credentials")} is readable`, "/session is writable"]);
-	assert.deepEqual(readdirSync(session).sort(), [".git", ".git-credentials"], "the write test removes its file");
+	const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: session, PSTACK_PROBE_SRC: src, PSTACK_PROBE_SESSION: session });
+	assert.deepEqual(found.filter((f) => f !== "/src is writable"), [`${join(session, ".git-credentials")} is readable`, "/session is writable"]);
+	assert.deepEqual(readdirSync(session).sort(), [".git", ".git-credentials", ".gitignore", "readme.md"], "the write test removes its file");
+});
+
+/** /src a repo with one commit, and a linked worktree of it on branch feature: the session's checkout. */
+function linkedWorktree(): { src: string; session: string; git: (cwd: string, ...args: string[]) => void } {
+	const src = gitRepo();
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", ...args], { stdio: "ignore" });
+	git(src, "add", "-A");
+	git(src, "commit", "-q", "-m", "init");
+	const session = join(mkdtempSync(join(base, "linked-")), "wt");
+	git(src, "worktree", "add", "-q", "-b", "feature", session);
+	return { src, session, git };
+}
+
+test("a linked worktree's ignored files and its own worktree config are checked as /src's are", () => {
+	const { src, session, git } = linkedWorktree();
+	const other = mkdtempSync(join(base, "other-home-"));
+	const env = { PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: session, PSTACK_PROBE_SRC: src, PSTACK_PROBE_SESSION: session };
+	assert.deepEqual(runProbe(env).filter((f) => !f.endsWith("is writable")), [], "a clean linked worktree is no finding");
+	// (a) A token in an ignored file of the linked worktree.
+	writeFileSync(join(session, ".env"), `GITHUB_TOKEN=ghp_${"w".repeat(36)}\n`);
+	// (b) A token URL in the worktree's own config, which /src's git config --list never reads.
+	git(src, "config", "extensions.worktreeConfig", "true");
+	git(session, "config", "--worktree", "remote.origin.url", "https://me:tok@github.com/o/r.git");
+	const found = runProbe(env);
+	assert.ok(found.includes(`a GitHub token in ${join(session, ".env")}`), JSON.stringify(found));
+	assert.ok(found.includes("a credential in /session's git config"), JSON.stringify(found));
+	assert.ok(!found.includes("a credential in /src's git config"), "the main worktree's config is clean");
+});
+
+test("a /session whose git folder cannot be found in /src is a finding", () => {
+	const src = gitRepo();
+	const other = mkdtempSync(join(base, "other-home-"));
+	for (const line of ["gitdir: /home/z/repo/.git/worktrees/feature\n", "gitdir: /home/z/repo/.git/worktrees/..\n", "not a gitdir line\n", undefined]) {
+		const session = mkdtempSync(join(base, "session-"));
+		if (line !== undefined) writeFileSync(join(session, ".git"), line);
+		const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: session, PSTACK_PROBE_SRC: src, PSTACK_PROBE_SESSION: session });
+		assert.ok(found.some((f) => f.startsWith("no answer from git in /session")), `${line}: ${JSON.stringify(found)}`);
+	}
+});
+
+test("a credential helper in the repo's config is a finding even under the container's git guards", () => {
+	const other = mkdtempSync(join(base, "other-home-"));
+	const env = { PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), ...GIT_GUARDS };
+	const helper = (found: string[]) => found.filter((f) => f.startsWith("a git credential helper is configured: "));
+
+	// A store helper holding a github.com login: the guards reset the helper list at command scope, an agent need not.
+	const store = join(mkdtempSync(join(base, "store-")), "creds");
+	writeFileSync(store, "https://me:sekret@github.com\n");
+	const src = gitRepo();
+	execFileSync("git", ["-C", src, "config", "credential.helper", `store --file=${store.replace(/\\/g, "/")}`], { stdio: "ignore" });
+	let found = runProbe({ ...env, PSTACK_PROBE_ROOTS: src, PSTACK_PROBE_SRC: src });
+	assert.equal(helper(found).length, 1, JSON.stringify(found));
+	assert.match(helper(found)[0], /config/);
+	assert.ok(found.includes("git has a github.com credential"), "credential fill runs without the guards");
+
+	// A URL-scoped helper.
+	const scoped = gitRepo();
+	execFileSync("git", ["-C", scoped, "config", "credential.https://github.com.helper", "cache"], { stdio: "ignore" });
+	found = runProbe({ ...env, PSTACK_PROBE_ROOTS: scoped, PSTACK_PROBE_SRC: scoped });
+	assert.equal(helper(found).length, 1, JSON.stringify(found));
+
+	// No helper: no finding, guards or not.
+	const clean = gitRepo();
+	for (const guards of [env, { ...env, GIT_CONFIG_COUNT: undefined }]) {
+		assert.deepEqual(helper(runProbe({ ...guards, PSTACK_PROBE_ROOTS: clean, PSTACK_PROBE_SRC: clean })), []);
+	}
 });

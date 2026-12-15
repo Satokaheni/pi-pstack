@@ -258,6 +258,32 @@ async function engineFindings(env) {
 // Lets git read a checkout owned by another uid, and keeps the repo's fsmonitor from running.
 const gitIn = (dir) => ["-c", "safe.directory=*", "-c", "core.fsmonitor=false", ...(dir ? ["-C", dir] : [])];
 
+// pstack's own git guards set command-scope config through these, which would hide a helper an agent can simply unset.
+const COMMAND_CONFIG = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/i;
+
+/** Runs git with `env` minus command-scope config: the probe sees the repository as an agent that dropped it would. */
+function runGit(args, options = {}, env = process.env) {
+	const clean = Object.fromEntries(Object.entries(options.env ?? env).filter(([name]) => !COMMAND_CONFIG.test(name)));
+	return run("git", args, { ...options, env: clean });
+}
+
+// A worktree admin folder's name as git makes it: the worktree's base name, with a number added on a clash.
+const ADMIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * The git args for a linked worktree session: its admin folder in /src's git folder, named by the gitdir line of its
+ * .git file. That line holds a host path the container lacks, so only the name after worktrees/ is used. Throws when
+ * it cannot be found, so the checks fail closed.
+ */
+function sessionGitArgs(session, src) {
+	const line = /^gitdir: (.+?)\s*$/m.exec(readFileSync(join(session, ".git"), "utf8"));
+	const name = line && /(?:^|[\\/])worktrees[\\/]([^\\/]+)[\\/]?$/.exec(line[1])?.[1];
+	if (!name || !ADMIN_NAME.test(name) || name.includes("..")) throw new Error("no worktree name in its .git file");
+	const gitDir = join(src, ".git", "worktrees", name);
+	if (!existsSync(join(gitDir, "commondir"))) throw new Error(`${posix.join("/src/.git/worktrees", name)} is not a worktree's git folder`);
+	return [...gitIn(session), `--git-dir=${gitDir}`, `--work-tree=${session}`];
+}
+
 /** A host checkout mounted at `name` (/src, /session) must be read-only: by its mount options, and by a write that fails. */
 function checkReadOnly(dir, name, mount, found) {
 	if (mount && !mount.options.includes("ro")) found.push(`${name} is writable`);
@@ -274,22 +300,32 @@ function checkReadOnly(dir, name, mount, found) {
 	});
 }
 
-function checkSrc(src, srcMount, hasGit, found) {
-	const git = (...args) => {
-		const result = run("git", [...gitIn(src), ...args]);
-		// /src is always a checkout, so git failing there means the check did not run.
-		if (result?.status !== 0) throw new Error(`git ${args[0]} exited ${result?.status}`);
+/**
+ * A checkout's git config and untracked files, ignored ones included: /src, or /session through `gitArgs`, which name
+ * its git folder. Any credential config, any helper outside command scope, any token in a file is a finding.
+ */
+function checkCheckout(dir, name, gitArgs, found) {
+	const git = (args, ok = [0]) => {
+		const result = runGit([...gitArgs, ...args]);
+		// It is always a checkout, so git failing there means the check did not run.
+		if (!ok.includes(result?.status)) throw new Error(`git ${args[0]} exited ${result?.status}`);
 		return result.stdout;
 	};
-	checkReadOnly(src, "/src", srcMount, found);
-	if (!hasGit) return;
-	check(found, "git config in /src", () => {
-		if (git("config", "--list").split("\n").some((line) => CONFIG_CREDENTIAL.test(line) || TOKEN_TEXT.test(line))) found.push("a credential in /src's git config");
+	check(found, `git config in ${name}`, () => {
+		if (git(["config", "--list"]).split("\n").some((line) => CONFIG_CREDENTIAL.test(line) || TOKEN_TEXT.test(line))) found.push(`a credential in ${name}'s git config`);
 	});
-	check(found, "git ls-files in /src", () => {
+	check(found, `git credential helpers in ${name}`, () => {
+		// Plain and URL-scoped helpers. Exit 1 is none set.
+		for (const line of git(["config", "--show-scope", "--show-origin", "--get-regexp", "^credential\\.(.+\\.)?helper$"], [0, 1]).split("\n")) {
+			const [scope, origin, entry] = line.split("\t");
+			const value = entry?.slice(entry.indexOf(" ") + 1).trim();
+			if (scope && scope !== "command" && entry?.includes(" ") && value) found.push(`a git credential helper is configured: ${origin}`);
+		}
+	});
+	check(found, `git ls-files in ${name}`, () => {
 		// --others without an exclude filter lists every untracked file, ignored ones included.
-		for (const name of git("ls-files", "--others", "-z").split("\0").filter(Boolean)) {
-			const path = join(src, name);
+		for (const file of git(["ls-files", "--others", "-z"]).split("\0").filter(Boolean)) {
+			const path = join(dir, file);
 			const stat = lstatOr(found, path);
 			if (!stat?.isFile()) continue;
 			try {
@@ -299,6 +335,22 @@ function checkSrc(src, srcMount, hasGit, found) {
 			}
 		}
 	});
+}
+
+function checkSrc(src, srcMount, hasGit, found) {
+	checkReadOnly(src, "/src", srcMount, found);
+	if (hasGit) checkCheckout(src, "/src", gitIn(src), found);
+}
+
+/** A linked worktree session's checkout, checked as /src is, through its git folder in /src's. */
+function checkSession(session, src, sessionMount, hasGit, found) {
+	checkReadOnly(session, "/session", sessionMount, found);
+	if (!hasGit) return;
+	let gitArgs;
+	check(found, "git in /session", () => {
+		gitArgs = sessionGitArgs(session, src);
+	});
+	if (gitArgs) checkCheckout(session, "/session", gitArgs, found);
 }
 
 /** Runs one check; one that throws adds what could not be checked. */
@@ -322,13 +374,13 @@ export function probe(env = process.env) {
 	});
 	let hasGit = false;
 	check(found, "git --version", () => {
-		hasGit = run("git", ["--version"]) !== undefined;
+		hasGit = runGit(["--version"]) !== undefined;
 		if (!hasGit) found.push("git is missing, so /src could not be checked");
 	});
 	if (hasGit) {
 		check(found, "git credential fill", () => {
 			// In /src, so a helper the repository's own config names is tried too.
-			const result = run("git", [...gitIn(hasSrc ? src : undefined), "credential", "fill"], { input: "protocol=https\nhost=github.com\n\n", env: { ...env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" } });
+			const result = runGit([...gitIn(hasSrc ? src : undefined), "credential", "fill"], { input: "protocol=https\nhost=github.com\n\n", env: { ...env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" } });
 			if (result && /^password=/m.test(result.stdout)) found.push("git has a github.com credential");
 		});
 	}
@@ -356,10 +408,8 @@ export function probe(env = process.env) {
 		if (existsSync("/mnt/c") || run("cmd.exe", ["/c", "exit", "0"])?.status === 0) found.push("Windows programs can run");
 	});
 	if (hasSrc) checkSrc(src, table.findLast((mount) => mount.point === "/src"), hasGit, found);
-	// A linked worktree session's checkout. Its git folder is a host path the container does not have, so git cannot run
-	// there; its config is /src's, checked above, and the mount walk covers its files.
 	const session = test.session ?? "/session";
-	if (existsSync(session)) checkReadOnly(session, "/session", table.findLast((mount) => mount.point === "/session"), found);
+	if (existsSync(session)) checkSession(session, src, table.findLast((mount) => mount.point === "/session"), hasGit, found);
 	return [...new Set(found)];
 }
 
