@@ -40,8 +40,33 @@ export interface EffectHost {
 	sandbox(): Sandbox;
 	/** Why the epic's sandbox cannot be used now (a container epic with no container, say). Checked before every sandbox call. */
 	sandboxProblem(): string | undefined;
-	/** Saves the epic and returns notes for the orchestrator. */
-	commit(state: EpicState): string[];
+	/** Saves the epic and returns notes for the orchestrator. `saved` is false when it refused (another window drives the epic). */
+	commit(state: EpicState): { notes: string[]; saved: boolean };
+	/** Why this window must not act for the epic now (another window drives it), asked afresh; undefined when it may. */
+	elsewhere(): string | undefined;
+}
+
+/** A step that reaches outside pstack was stopped: another window drives the epic now. */
+class EpicLost extends Error {}
+
+/** What an effect does, for the line that says it was not done. */
+function effectName(effect: Effect): string {
+	switch (effect.type) {
+		case "notify":
+			return "a notice";
+		case "lessons":
+			return "Adding lessons";
+		case "run-tests":
+			return `Story ${effect.story}: its tests`;
+		case "run-check":
+			return `Story ${effect.story}: its ${effect.step} check`;
+		case "open-pr":
+			return `Story ${effect.story}: its PR`;
+		case "curator-edits":
+			return "The curator's edits";
+		case "create-issues":
+			return "The epic's issues";
+	}
 }
 
 const TEST_TIMEOUT = 600_000;
@@ -89,7 +114,13 @@ export class Effects {
 
 	async apply(effects: Effect[]): Promise<string[]> {
 		const lines: string[] = [];
-		for (const effect of effects) {
+		for (const [at, effect] of effects.entries()) {
+			// Each effect may reach outside pstack: a window that lost the epic stops here and says what it left.
+			const lost = effect.type === "notify" ? undefined : this.notDone();
+			if (lost) {
+				for (const left of effects.slice(at)) lines.push(left.type === "notify" ? left.text : `${effectName(left)}: ${lost}`);
+				break;
+			}
 			switch (effect.type) {
 				case "notify":
 					lines.push(effect.text);
@@ -118,6 +149,24 @@ export class Effects {
 			}
 		}
 		return lines;
+	}
+
+	/** `not done: epic <name> is driven by another Pi window` when this window must not act for the epic now. */
+	private notDone(): string | undefined {
+		const away = this.host.elsewhere();
+		return away && `not done: ${away}`;
+	}
+
+	/** Throws EpicLost before a step that reaches outside pstack, when another window drives the epic now. */
+	private guard(): void {
+		const lost = this.notDone();
+		if (lost) throw new EpicLost(lost);
+	}
+
+	/** Saves a step and applies its effects. A refused save applies nothing: its effects came from a state that was not kept. */
+	private async record(lines: string[], step: Step): Promise<string[]> {
+		const { notes, saved } = this.host.commit(step.state);
+		return saved ? [...lines, ...notes, ...(await this.apply(step.effects))] : [...lines, ...notes];
 	}
 
 	/** The pause text when `error` is SandboxPaused: nothing ran, so nothing is recorded. Undefined for any other error. */
@@ -161,6 +210,8 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: no test command could be found in ${s.worktree}.` : `Story ${id} has no worktree, so its tests cannot run.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, false, "no test command");
 		} else {
+			const away = this.notDone();
+			if (away) return [`Story ${id}: its tests: ${away}`];
 			let run: CommandResult;
 			try {
 				run = await this.host.sandbox().runCommand(command, s.worktree, TEST_TIMEOUT);
@@ -176,7 +227,7 @@ export class Effects {
 			lead = `Story ${id}: \`${command}\` ${passed ? "passed" : run.timedOut ? "timed out after 10 minutes" : `failed (exit ${run.code})`}.`;
 			step = recordTests(this.host.epic() as EpicState, this.host.config(), id, passed, run.output);
 		}
-		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+		return this.record([lead], step);
 	}
 
 	/** Runs a check step's command from the epic's own steps in the story's worktree. Exit 0 passes; a timeout fails. */
@@ -198,6 +249,8 @@ export class Effects {
 			lead = s.worktree ? `Story ${id}: the ${stepId} step has no command.` : `Story ${id} has no worktree, so its ${stepId} check cannot run.`;
 			step = record(false, "", `no ${stepId} command`);
 		} else {
+			const away = this.notDone();
+			if (away) return [`Story ${id}: its ${stepId} check: ${away}`];
 			let run: CommandResult;
 			let left: string | undefined;
 			try {
@@ -216,7 +269,7 @@ export class Effects {
 			const output = left ? `the check left files behind (${left}); a check must not write tracked or untracked files` : run.timedOut ? `timed out after ${TEST_TIMEOUT / 1000} s` : run.output;
 			step = record(passed && !left, output);
 		}
-		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+		return this.record([lead], step);
 	}
 
 	/**
@@ -228,6 +281,7 @@ export class Effects {
 		const dir = mkdtempSync(join(tmpdir(), "pstack-issues-"));
 		const urls: string[] = [];
 		const create = async (draft: IssueDraft, file: string): Promise<number> => {
+			this.guard();
 			writeFileSync(join(dir, file), draft.body);
 			const url = (await this.tool("gh", ["issue", "create", "--title", draft.title, "--body-file", join(dir, file)], root)).trim().split(/\r?\n/).at(-1) ?? "";
 			const number = /\/issues\/(\d+)$/.exec(url)?.[1];
@@ -251,11 +305,15 @@ export class Effects {
 			// The sub-issue API takes the issue's id, which is not its number.
 			const ids: string[] = [];
 			for (const number of storyNumbers) {
+				this.guard();
 				const id = (await this.tool("gh", ["api", `repos/{owner}/{repo}/issues/${number}`, "--jq", ".id"], root)).trim();
 				if (!/^\d+$/.test(id)) throw new Error(`gh api repos/{owner}/{repo}/issues/${number} --jq .id printed no issue id: ${id || "(nothing)"}`);
 				ids.push(id);
 			}
-			for (const id of ids) await this.tool("gh", ["api", "--method", "POST", `repos/{owner}/{repo}/issues/${epicNumber}/sub_issues`, "-F", `sub_issue_id=${id}`], root);
+			for (const id of ids) {
+				this.guard();
+				await this.tool("gh", ["api", "--method", "POST", `repos/{owner}/{repo}/issues/${epicNumber}/sub_issues`, "-F", `sub_issue_id=${id}`], root);
+			}
 			numbers = { epic: epicNumber, stories: made };
 		} catch (error) {
 			const at = (this.host.epic() as EpicState).phase;
@@ -271,7 +329,7 @@ export class Effects {
 			return [`Created ${urls.join(", ")}, but did not record them: ${errorText(error)}`];
 		}
 		const lead = `Created the epic issue ${urls[0]} and ${urls.length - 1} story issue(s), linked as its sub-issues.`;
-		return [lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+		return this.record([lead], step);
 	}
 
 	/** Runs git or gh and throws with its output when it fails. */
@@ -332,6 +390,7 @@ export class Effects {
 		let url: string;
 		const notes: string[] = [];
 		try {
+			this.guard();
 			// The host repo's branch must be the tree's before anything is pushed from it.
 			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
 			if (!s.prUrl) {
@@ -341,14 +400,20 @@ export class Effects {
 			if (s.prUrl && s.draft) {
 				// The story already has a draft PR: push the new commits, and mark it ready when the story passed.
 				// Credentialed calls run in the main checkout: linked worktrees share its refs, and a container story's tree is not on the host.
+				this.guard();
 				await this.tool("git", ["push", "--no-verify", "-u", "origin", `refs/heads/${s.branch}:refs/heads/${s.branch}`], this.host.mainRoot());
-				if (!draft) await this.tool("gh", ["pr", "ready", s.prUrl], this.host.mainRoot());
+				if (!draft) {
+					this.guard();
+					await this.tool("gh", ["pr", "ready", s.prUrl], this.host.mainRoot());
+				}
 				url = s.prUrl;
 			} else {
 				const body = prBody(state, s, reviewSummary(s), proofSummary(s, join(epicDir(this.host.mainRoot(), state.slug), "proof", id)));
+				this.guard();
 				url = await this.deps.openPr({ cwd: this.host.mainRoot(), branch: s.branch, base: s.base as string, title: s.spec.title, body, draft });
 			}
 		} catch (error) {
+			if (error instanceof EpicLost) return [...notes, `Story ${id}: its PR: ${error.message}`];
 			const why = this.pausedBy(error);
 			if (why) return [...notes, notPushed(why)];
 			const retry = draft ? "" : ` Fix the cause (gh auth status, the origin remote), then ask the user to type /story ${id} retry.`;
@@ -362,7 +427,7 @@ export class Effects {
 			return [`Story ${id}: opened ${url}, but did not record it: ${errorText(error)}`];
 		}
 		const lead = `Story ${id}: ${draft ? "draft PR" : "PR"} ${url} (base ${s.base}).`;
-		return [...notes, lead, ...this.host.commit(step.state), ...(await this.apply(step.effects))];
+		return this.record([...notes, lead], step);
 	}
 
 	/**
@@ -551,6 +616,11 @@ export class Effects {
 		const root = this.host.mainRoot();
 		const lines: string[] = [];
 		const attempt = async (done: string, what: string, file: string, args: string[]) => {
+			const lost = this.notDone();
+			if (lost) {
+				lines.push(`Did not ${what}: ${lost}`);
+				return;
+			}
 			const out = await this.deps.exec(file, args, root);
 			lines.push(out.error ? `Could not ${what}: ${`${out.stderr}${out.stdout}`.trim() || out.error.message}` : `${done}.`);
 		};
@@ -559,9 +629,10 @@ export class Effects {
 		if (s.worktree && s.branch) {
 			// Closing the PR and issue needs only the host; the worktree needs the sandbox.
 			const paused = this.host.sandboxProblem();
+			const lost = this.notDone();
 			let failed: string | undefined;
 			try {
-				failed = paused ? `Could not remove worktree ${s.worktree}: ${paused}` : await this.host.sandbox().removeWorktree(root, { branch: s.branch, dir: s.worktree });
+				failed = lost ? `Did not remove worktree ${s.worktree}: ${lost}` : paused ? `Could not remove worktree ${s.worktree}: ${paused}` : await this.host.sandbox().removeWorktree(root, { branch: s.branch, dir: s.worktree });
 			} catch (error) {
 				const why = this.pausedBy(error);
 				if (!why) throw error;

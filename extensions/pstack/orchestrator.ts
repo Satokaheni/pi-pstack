@@ -85,11 +85,18 @@ export interface Ownership {
 	owner: Owner;
 	/** Whether another window's owner is alive. By default its heartbeat file and its pid (owners.ts ownerAlive). */
 	alive?: (other: Owner) => boolean;
+	/** Whether a pid is alive (owners.ts pidAlive by default): just after waking, a live pid counts as a live owner. */
+	pidAlive?: (pid: number) => boolean;
 	now?: () => number;
 }
 
+/** A gap this long between two of this window's owner ticks means the machine slept. */
+const WAKE_GAP_MS = 60_000;
+/** How long after waking a stale owner whose pid is alive still counts as alive: it woke too, and gets time to beat. */
+const WAKE_GRACE_MS = 45_000;
+
 /** The refusal a window gives for every epic write while another window drives the epic. */
-export const drivenElsewhere = (epic: EpicState): string => `epic ${epic.name} is driven by another Pi window`;
+export const drivenElsewhere = (epic: { name: string }): string => `epic ${epic.name} is driven by another Pi window`;
 
 const RERUN_TIMEOUT = 120_000;
 // How long quit waits for a choice under way, so the container it starts is not left running.
@@ -141,7 +148,10 @@ export class Orchestrator {
 	/** The choices made so far: each gets a container of its own, so a probe never runs where an agent ran. */
 	private generation = 0;
 	/** The last ownership answer, reused for HEARTBEAT_MS so settings() (every tool call) does not take the lock each time. */
-	private ownerCheck: { slug: string; owns: boolean; at: number } | undefined;
+	private ownerCheck: { slug: string; owns: boolean; expires: number } | undefined;
+	/** When this window last ran its owner tick, and when it last woke from a sleep (a long gap between ticks). */
+	private lastTick: number | undefined;
+	private wokeAt: number | undefined;
 	/** The epic whose state this window has loaded and recovered as its owner. Claiming any other one is a takeover. */
 	private drives: string | undefined;
 	/** When a window that does not own the epic last read state.json. */
@@ -171,7 +181,8 @@ export class Orchestrator {
 				roles: () => this.settings().roles,
 				sandbox: () => this.sandbox(),
 				sandboxProblem: () => this.sandboxProblem(),
-				commit: (state) => this.commit(state),
+				commit: (state) => this.save(state),
+				elsewhere: () => this.elsewhere(),
 			},
 			deps,
 			pkgDir,
@@ -413,14 +424,19 @@ export class Orchestrator {
 		return epic !== undefined && epic.phase !== "done" && this.ownerCheck?.owns === false;
 	}
 
-	private owns(slug: string): boolean {
+	/** `fresh` asks again even when the last answer is recent: before a save, or a step that reaches outside pstack. */
+	private owns(slug: string, fresh = false): boolean {
 		const ownership = this.ownership;
 		const root = this.mainRoot;
 		if (!ownership || !root) return true;
 		const now = (ownership.now ?? Date.now)();
 		const last = this.ownerCheck;
-		if (last?.slug === slug && now - last.at < HEARTBEAT_MS) return last.owns;
-		const alive = ownership.alive ?? ((other: Owner) => ownerAlive(root, other, now, pidAlive));
+		if (!fresh && last?.slug === slug && now < last.expires) return last.owns;
+		const pid = ownership.pidAlive ?? pidAlive;
+		const beating = ownership.alive ?? ((other: Owner) => ownerAlive(root, other, now, pid));
+		// Just after a sleep every window's heartbeat is stale: an owner whose pid is alive gets WAKE_GRACE_MS to beat again.
+		const grace = this.wokeAt !== undefined && now - this.wokeAt < WAKE_GRACE_MS ? this.wokeAt + WAKE_GRACE_MS : undefined;
+		const alive = grace === undefined ? beating : (other: Owner) => beating(other) || pid(other.pid);
 		let owns: boolean;
 		try {
 			owns = claimEpic(root, slug, ownership.owner, now, alive);
@@ -428,8 +444,12 @@ export class Orchestrator {
 			// The lock did not come free: keep the last answer, and ask again at the next check.
 			return last?.slug === slug ? last.owns : false;
 		}
-		this.ownerCheck = { slug, owns, at: now };
+		this.ownerCheck = { slug, owns, expires: Math.min(now + HEARTBEAT_MS, grace ?? Infinity) };
 		if (!owns) this.drives = undefined;
+		if (!owns && last?.slug === slug && last.owns) {
+			const name = this.epic?.slug === slug ? this.epic.name : slug;
+			this.ui?.notify(`pstack: ${drivenElsewhere({ name })} now, so this window stopped driving it. What it was doing for the epic is not saved, and nothing more is done here.`, "warning");
+		}
 		if (owns && this.drives !== slug) {
 			this.drives = slug;
 			this.takeOver();
@@ -471,6 +491,9 @@ export class Orchestrator {
 	 */
 	checkOwner(): void {
 		if (!this.mainRoot) return;
+		const now = (this.ownership?.now ?? Date.now)();
+		if (this.lastTick !== undefined && now - this.lastTick > WAKE_GAP_MS) this.wokeAt = now;
+		this.lastTick = now;
 		const shown = this.epic;
 		if (this.readOnly() || !shown || shown.phase === "done") this.reread();
 		if (!this.ownsEpic() || this.epic !== shown) this.changed();
@@ -478,10 +501,18 @@ export class Orchestrator {
 
 	/** Saves the epic. In auto mode an epic awaiting approval is approved first. Returns notes for the orchestrator. */
 	private commit(state: EpicState): string[] {
-		// Only the window that drives the epic saves state.json. A claim made just now took the epic over and loaded
-		// state.json afresh, so the state this caller built from before must not be saved over it.
+		return this.save(state).notes;
+	}
+
+	/**
+	 * commit, saying whether state.json was written. Only the window that drives the epic saves it, asked afresh each time.
+	 * A claim made just now took the epic over and loaded state.json afresh, so state built from before is not saved over it.
+	 * A refused save's note says so; the caller must not act on the state it did not save.
+	 */
+	private save(state: EpicState): { notes: string[]; saved: boolean } {
 		const driving = this.drives === state.slug;
-		if (!this.owns(state.slug) || !driving) return [];
+		if (!this.owns(state.slug, true)) return { notes: [`not saved: ${drivenElsewhere(state)}`], saved: false };
+		if (!driving) return { notes: [`not saved: this window took epic ${state.name} over and read its state.json afresh`], saved: false };
 		const notes: string[] = [];
 		if (state.phase === "awaiting-approval" && !state.approved && this.auto() && !planPending(state)) {
 			state = approve(state, this.config);
@@ -490,7 +521,15 @@ export class Orchestrator {
 		this.epic = state;
 		saveEpic(this.mainRoot as string, state);
 		this.changed();
-		return notes;
+		return { notes, saved: true };
+	}
+
+	/** Why this window must not act for the epic now (asked afresh, not from the cache), or undefined when it drives it. */
+	private elsewhere(): string | undefined {
+		const epic = this.epic;
+		if (!epic || epic.phase === "done") return undefined;
+		const driving = this.drives === epic.slug;
+		return this.owns(epic.slug, true) && driving ? undefined : drivenElsewhere(epic);
 	}
 
 	/** Sends through the live session's Pi. Never throws: with no live session the message is dropped and logged. */
@@ -785,6 +824,9 @@ export class Orchestrator {
 			return giveUp(`Could not place the run's session: ${errorText(error)}`);
 		}
 
+		// The agent changes the story's worktree: asked afresh, in case another window took the epic over meanwhile.
+		const away = this.elsewhere();
+		if (away) return giveUp(away);
 		const state = recordSpawn(this.epic, stage, story, id);
 		if (story !== undefined && worktree) {
 			Object.assign(state.stories[story], { worktree: worktree.dir, branch: worktree.branch, base: worktree.base });
@@ -882,7 +924,10 @@ export class Orchestrator {
 			this.commit(step.state);
 			return undefined;
 		}
-		lines.push(...this.commit(step.state), ...(await this.effects.apply(step.effects)));
+		const { notes, saved } = this.save(step.state);
+		lines.push(...notes);
+		// Not saved (another window drives the epic now): what the step would do next is not done either.
+		if (saved) lines.push(...(await this.effects.apply(step.effects)));
 		if (blockers.length > 0) {
 			lines.push("Proven blockers, to paste into the author's brief:");
 			for (const b of blockers) {
@@ -1172,7 +1217,12 @@ export class Orchestrator {
 			ctx.ui.notify(errorText(error), "warning");
 			return;
 		}
-		const notes = this.commit(step.state);
+		// Asked afresh: the window may have lost the epic while the user answered.
+		const { notes, saved } = this.save(step.state);
+		if (!saved) {
+			ctx.ui.notify(`/story ${args.trim()}: ${notes.join(" ")}`, "warning");
+			return;
+		}
 		ctx.ui.notify(`/story ${args.trim()}: done.`, "info");
 		const cleanup = action === "drop" && before ? this.drop(id, before) : Promise.resolve([]);
 		const work = cleanup.then(async (lines) => [...notes, ...lines, ...(await this.effects.apply(step.effects))]);

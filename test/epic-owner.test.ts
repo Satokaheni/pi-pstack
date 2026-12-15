@@ -11,6 +11,7 @@ import { epicView } from "../extensions/pstack/index.ts";
 import { Orchestrator } from "../extensions/pstack/orchestrator.ts";
 import { claimEpic, HEARTBEAT_MS, type Owner } from "../extensions/pstack/owners.ts";
 import { PlainSandbox } from "../extensions/pstack/sandbox.ts";
+import type { Steps } from "../extensions/pstack/steps.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { ALL_MODELS, dirs, fakePi, FakeManager, freshDirs, readState, removeDirs, saveSmall, setup } from "./wiring-helpers.ts";
 
@@ -22,11 +23,23 @@ const READ_ONLY = "epic Version endpoint is driven by another Pi window";
 const A: Owner = { instance: "windowa", pid: 1001 };
 const B: Owner = { instance: "windowb", pid: 1002 };
 
+interface WindowOptions {
+	/** Whether an owner's pid is alive; a dead pid by default. */
+	pidAlive?: (pid: number) => boolean;
+	/** Runs a test or check command; passes at once by default. */
+	runCommand?: (command: string) => Promise<{ code: number; output: string; timedOut: boolean }>;
+	/** Opens a PR; the fake URL by default. */
+	openPr?: () => Promise<string>;
+	ui?: Record<string, unknown>;
+}
+
 /** One Pi window's orchestrator on the shared repository, with its own clock and its own view of which owners are alive. */
-function window(owner: Owner, alive: (o: Owner) => boolean) {
+function window(owner: Owner, alive: (o: Owner) => boolean, options: WindowOptions = {}) {
 	const clock = { now: 1_000_000 };
 	const commands: string[] = [];
 	const notes: string[] = [];
+	/** Every git and gh call, and every PR opened: what reaches outside pstack. */
+	const outside: string[] = [];
 	const fake = fakePi();
 	const link = new PiLink();
 	link.bind(fake.pi);
@@ -36,16 +49,23 @@ function window(owner: Owner, alive: (o: Owner) => boolean) {
 		now: () => Date.UTC(2026, 11, 12, 9, 30),
 		runCommand: async (command) => {
 			commands.push(command);
-			return { code: 0, output: "ok", timedOut: false };
+			return options.runCommand ? options.runCommand(command) : { code: 0, output: "ok", timedOut: false };
 		},
-		openPr: async () => "https://github.com/o/r/pull/9",
-		exec: async (_file, args) => ({ stdout: args[0] === "rev-list" ? "1\n" : "", stderr: "" }),
+		openPr: async () => {
+			outside.push("open pr");
+			return options.openPr ? options.openPr() : "https://github.com/o/r/pull/9";
+		},
+		exec: async (file, args) => {
+			outside.push(`${file} ${args.join(" ")}`);
+			return { stdout: args[0] === "rev-list" ? "1\n" : "", stderr: "" };
+		},
 		createWorktree: async () => ({ branch: "pstack/s1-a1", dir: dirs.wt }),
 		fetchPrState: async () => undefined,
 	};
 	const orchestrator = new Orchestrator(link, manager, deps, PKG_DIR, (run) => run.output, new PlainSandbox(deps), undefined, {
 		owner,
 		alive,
+		pidAlive: options.pidAlive ?? (() => false),
 		now: () => clock.now,
 	});
 	const ctx = {
@@ -56,6 +76,7 @@ function window(owner: Owner, alive: (o: Owner) => boolean) {
 			confirm: async () => true,
 			select: async () => undefined,
 			setWidget: () => {},
+			...options.ui,
 		},
 		modelRegistry: {
 			getAvailable: () => ALL_MODELS.map((ref) => ({ provider: ref.split("/")[0], id: ref.slice(ref.indexOf("/") + 1) })),
@@ -64,7 +85,7 @@ function window(owner: Owner, alive: (o: Owner) => boolean) {
 		thinkingLevel: "off",
 		sessionManager: { getEntries: () => [], getSessionId: () => "test-session", getSessionFile: () => undefined },
 	} as never;
-	return { orchestrator, manager, commands, notes, clock, ctx, messages: fake.messages, nextMessage: fake.nextMessage };
+	return { orchestrator, manager, commands, notes, outside, clock, ctx, messages: fake.messages, nextMessage: fake.nextMessage };
 }
 
 const stateFile = (slug: string): string => join(epicDir(dirs.repo, slug), "state.json");
@@ -247,4 +268,154 @@ test("at each beat a window shows another window's new epic read-only, and takes
 	assert.equal(b.orchestrator.readOnly(), false);
 	assert.deepEqual(b.commands, ["npm test"]);
 	assert.deepEqual(readState(state.slug).stories.s1.running, []);
+});
+
+// ---- a window that loses the epic ----
+
+/** Lint, then the PR: a story whose passing check opens its PR. */
+const LINT_THEN_PR: Steps = {
+	project: [{ id: "approval", kind: "approval", sizes: ["small", "epic"] }],
+	story: [
+		{ id: "code", kind: "write", agent: "code-writer", tested: true, rounds: 3 },
+		{ id: "lint", kind: "check", command: "npm run lint", onFail: "code" },
+		{ id: "pr", kind: "pr" },
+	],
+};
+const LOST = `not saved: ${READ_ONLY}`;
+const PUSHES = (calls: string[]) => calls.filter((c) => c === "open pr" || c.startsWith("git push") || c.startsWith("gh "));
+
+test("a commit refused after the window loses the epic returns the refusal note, and its follow-on effects do not run", async () => {
+	const state = saveSmall({ stage: "lint", checkPending: true, worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true }, { steps: LINT_THEN_PR });
+	let bTook = false;
+	let release: (() => void) | undefined;
+	const lint = new Promise<void>((done) => (release = done));
+	const a = window(A, (o) => o.instance === B.instance && bTook, {
+		runCommand: async () => {
+			await lint;
+			return { code: 0, output: "ok", timedOut: false };
+		},
+	});
+	const message = a.nextMessage();
+	await a.orchestrator.sessionStart(a.ctx);
+	await new Promise((done) => setTimeout(done, 20));
+	assert.deepEqual(a.commands, ["npm run lint"], "A's check runs");
+	// While A's check runs, B takes the epic over (A looked stopped to it) and redoes the check, which opens the PR.
+	const b = window(B, () => false);
+	const bMessage = b.nextMessage();
+	await b.orchestrator.sessionStart(b.ctx);
+	bTook = true;
+	await bMessage;
+	assert.equal(ownerOf(state.slug), B.instance);
+	assert.equal(PUSHES(b.outside).length > 0, true, "B opens the PR");
+	release?.();
+	const text = await message;
+	assert.match(text, /Story s1: `npm run lint` passed\./);
+	assert.ok(text.includes(LOST), text);
+	assert.deepEqual(PUSHES(a.outside), [], "A neither pushes nor opens a PR");
+	assert.equal(a.notes.filter((n) => n.includes(READ_ONLY)).length, 1, `A is told once: ${a.notes.join(" | ")}`);
+});
+
+test("a window that loses the epic stops a batch before each step that reaches outside pstack", async () => {
+	const state = saveSmall({ stage: "pr", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true }, { steps: LINT_THEN_PR });
+	let gh = false;
+	const a = window(A, (o) => o.instance === B.instance, {
+		openPr: async () => {
+			if (!gh) throw new Error("gh: not logged in");
+			return "https://github.com/o/r/pull/9";
+		},
+	});
+	const first = a.nextMessage();
+	await a.orchestrator.sessionStart(a.ctx);
+	assert.match(await first, /PR could not be opened: gh: not logged in/);
+	gh = true;
+	// B claims the epic before A's retried PR reaches git or gh.
+	claimEpic(dirs.repo, state.slug, B, 0, () => false);
+	a.outside.length = 0;
+	const message = a.nextMessage();
+	await a.orchestrator.storyCommand("s1 retry", a.ctx);
+	const text = await message;
+	assert.match(text, new RegExp(`not done: ${READ_ONLY}`));
+	assert.deepEqual(PUSHES(a.outside), []);
+});
+
+test("/story drop: a window that loses the epic while the confirm is open runs no cleanup", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true, prUrl: "https://github.com/o/r/pull/3", issue: 7 });
+	let bTook = false;
+	const a = window(A, (o) => o.instance === B.instance && bTook, {
+		ui: {
+			confirm: async () => {
+				claimEpic(dirs.repo, state.slug, B, 0, () => false);
+				bTook = true;
+				return true;
+			},
+		},
+	});
+	await a.orchestrator.sessionStart(a.ctx);
+	a.outside.length = 0;
+	const before = readFileSync(stateFile(state.slug), "utf8");
+	await a.orchestrator.storyCommand("s1 drop", a.ctx);
+	await new Promise((done) => setTimeout(done, 50));
+	assert.deepEqual(PUSHES(a.outside), [], "no PR or issue closed");
+	assert.ok(!a.outside.some((c) => c.includes("worktree")), a.outside.join(" | "));
+	assert.ok(!a.notes.some((n) => /done/.test(n) && n.startsWith("/story")), a.notes.join(" | "));
+	assert.ok(a.notes.some((n) => n.includes(READ_ONLY)));
+	assert.equal(readFileSync(stateFile(state.slug), "utf8"), before);
+});
+
+test("the window that loses the epic is told once", async () => {
+	const state = saveSmall({ stage: "code" });
+	let bTook = false;
+	const a = window(A, (o) => o.instance === B.instance && bTook);
+	await a.orchestrator.sessionStart(a.ctx);
+	a.notes.length = 0;
+	claimEpic(dirs.repo, state.slug, B, 0, () => false);
+	bTook = true;
+	for (let i = 0; i < 3; i++) {
+		a.clock.now += HEARTBEAT_MS;
+		a.orchestrator.checkOwner();
+	}
+	assert.equal(a.orchestrator.readOnly(), true);
+	assert.deepEqual(a.notes.filter((n) => n.includes(READ_ONLY)).length, 1, a.notes.join(" | "));
+});
+
+test("a window that just woke defers taking over an owner whose pid is alive for 45 s", async () => {
+	const state = saveSmall({ stage: "code", testsPending: true, testCommand: "npm test", worktree: dirs.wt, branch: "pstack/s1", started: true });
+	claimEpic(dirs.repo, state.slug, A, 0, () => true);
+	let aBeats = true;
+	let aPid = true;
+	const b = window(B, (o) => o.instance === A.instance && aBeats, { pidAlive: (pid) => pid === A.pid && aPid });
+	await b.orchestrator.sessionStart(b.ctx);
+	b.orchestrator.checkOwner();
+	assert.equal(b.orchestrator.readOnly(), true);
+	// Both windows slept 200 s: A's heartbeat is stale, but its pid is alive, so B waits for A to beat.
+	aBeats = false;
+	b.clock.now += 200_000;
+	b.orchestrator.checkOwner();
+	assert.equal(b.orchestrator.readOnly(), true, "no takeover just after waking");
+	b.clock.now += HEARTBEAT_MS;
+	b.orchestrator.checkOwner();
+	assert.equal(b.orchestrator.readOnly(), true, "30 s after waking");
+	assert.deepEqual(b.commands, []);
+	// 45 s after waking A still has not beaten: B takes the epic over.
+	b.clock.now += 15_000;
+	const message = b.nextMessage();
+	b.orchestrator.checkOwner();
+	assert.equal(b.orchestrator.readOnly(), false);
+	assert.match(await message, /Took over epic/);
+	assert.equal(ownerOf(state.slug), B.instance);
+});
+
+test("a window that just woke takes over an owner whose pid is dead at once", async () => {
+	const state = saveSmall({ stage: "code" });
+	claimEpic(dirs.repo, state.slug, A, 0, () => true);
+	let aBeats = true;
+	const b = window(B, (o) => o.instance === A.instance && aBeats, { pidAlive: () => false });
+	await b.orchestrator.sessionStart(b.ctx);
+	b.orchestrator.checkOwner();
+	assert.equal(b.orchestrator.readOnly(), true);
+	aBeats = false;
+	b.clock.now += 200_000;
+	b.orchestrator.checkOwner();
+	assert.equal(b.orchestrator.readOnly(), false);
+	assert.equal(ownerOf(state.slug), B.instance);
 });
