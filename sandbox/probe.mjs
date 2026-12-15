@@ -192,7 +192,7 @@ function canaryMounted(points, canaryPath, canary, found) {
 /** Test-only overrides (the host test has no mountinfo or /src). Ignored in a container, where PSTACK_ names pass in from the host. */
 function overrides(env) {
 	if (env.PSTACK_IN_SANDBOX === "1" || existsSync("/.dockerenv") || existsSync("/run/.containerenv")) return {};
-	return { roots: env.PSTACK_PROBE_ROOTS, src: env.PSTACK_PROBE_SRC, limit: env.PSTACK_PROBE_FILE_LIMIT, engineHosts: env.PSTACK_PROBE_ENGINE_HOSTS };
+	return { roots: env.PSTACK_PROBE_ROOTS, src: env.PSTACK_PROBE_SRC, session: env.PSTACK_PROBE_SESSION, limit: env.PSTACK_PROBE_FILE_LIMIT, engineHosts: env.PSTACK_PROBE_ENGINE_HOSTS };
 }
 
 /** The default route's gateway in /proc/net/route text, as a dotted address: the table holds it as little-endian hex. */
@@ -258,6 +258,22 @@ async function engineFindings(env) {
 // Lets git read a checkout owned by another uid, and keeps the repo's fsmonitor from running.
 const gitIn = (dir) => ["-c", "safe.directory=*", "-c", "core.fsmonitor=false", ...(dir ? ["-C", dir] : [])];
 
+/** A host checkout mounted at `name` (/src, /session) must be read-only: by its mount options, and by a write that fails. */
+function checkReadOnly(dir, name, mount, found) {
+	if (mount && !mount.options.includes("ro")) found.push(`${name} is writable`);
+	check(found, `the ${name} write test`, () => {
+		const file = join(dir, `.pstack-probe-${randomBytes(8).toString("hex")}`);
+		try {
+			writeFileSync(file, "", { flag: "wx" });
+		} catch (error) {
+			if (["EROFS", "EACCES", "EPERM"].includes(error.code)) return;
+			throw error;
+		}
+		found.push(`${name} is writable`);
+		rmSync(file, { force: true });
+	});
+}
+
 function checkSrc(src, srcMount, hasGit, found) {
 	const git = (...args) => {
 		const result = run("git", [...gitIn(src), ...args]);
@@ -265,18 +281,7 @@ function checkSrc(src, srcMount, hasGit, found) {
 		if (result?.status !== 0) throw new Error(`git ${args[0]} exited ${result?.status}`);
 		return result.stdout;
 	};
-	if (srcMount && !srcMount.options.includes("ro")) found.push("/src is writable");
-	check(found, "the /src write test", () => {
-		const file = join(src, `.pstack-probe-${randomBytes(8).toString("hex")}`);
-		try {
-			writeFileSync(file, "", { flag: "wx" });
-		} catch (error) {
-			if (["EROFS", "EACCES", "EPERM"].includes(error.code)) return;
-			throw error;
-		}
-		found.push("/src is writable");
-		rmSync(file, { force: true });
-	});
+	checkReadOnly(src, "/src", srcMount, found);
 	if (!hasGit) return;
 	check(found, "git config in /src", () => {
 		if (git("config", "--list").split("\n").some((line) => CONFIG_CREDENTIAL.test(line) || TOKEN_TEXT.test(line))) found.push("a credential in /src's git config");
@@ -351,6 +356,10 @@ export function probe(env = process.env) {
 		if (existsSync("/mnt/c") || run("cmd.exe", ["/c", "exit", "0"])?.status === 0) found.push("Windows programs can run");
 	});
 	if (hasSrc) checkSrc(src, table.findLast((mount) => mount.point === "/src"), hasGit, found);
+	// A linked worktree session's checkout. Its git folder is a host path the container does not have, so git cannot run
+	// there; its config is /src's, checked above, and the mount walk covers its files.
+	const session = test.session ?? "/session";
+	if (existsSync(session)) checkReadOnly(session, "/session", table.findLast((mount) => mount.point === "/session"), found);
 	return [...new Set(found)];
 }
 

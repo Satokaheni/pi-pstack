@@ -1,9 +1,9 @@
 // Which sandbox a session's agents run in, and whether an epic can run in it now: a probed container when an engine
 // answers, else the host.
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { type ContainerConfig, ContainerSandbox, execArgs, PROVIDER_KEYS, repoHash, sandboxEnv } from "./container.ts";
+import { type ContainerConfig, ContainerSandbox, execArgs, imageDirs, PROVIDER_KEYS, repoHash, sandboxEnv } from "./container.ts";
 import type { OrchestratorDeps } from "./effects.ts";
 import { defaultExec, type Engine, type ExecLike, type Mention, readIsolation, resolveEngine } from "./engine.ts";
 import { buildContext, ensureImage, piVersion } from "./image.ts";
@@ -71,6 +71,19 @@ function settingsPackages(settingsDir: string): string[] {
 	const packages = (readJson(join(settingsDir, "settings.json")) as { packages?: unknown } | undefined)?.packages;
 	if (!Array.isArray(packages)) return [];
 	return packages.flatMap((p) => (typeof p === "string" ? [p] : typeof p?.source === "string" ? [p.source] : []));
+}
+
+/** `sessionRoot` when it is a checkout other than the main one (a linked worktree), else undefined. */
+function linkedWorktree(mainRoot: string, sessionRoot: string | undefined): string | undefined {
+	if (sessionRoot === undefined) return undefined;
+	const real = (dir: string) => {
+		try {
+			return realpathSync(dir);
+		} catch {
+			return dir;
+		}
+	};
+	return real(sessionRoot) === real(mainRoot) ? undefined : sessionRoot;
 }
 
 /** Shuts down a container sandbox; never rejects, since a container already gone is the goal. */
@@ -156,6 +169,8 @@ export async function reapDeadContainers(o: {
 export async function chooseSandbox(o: {
 	home: string;
 	mainRoot: string;
+	/** The session's checkout (git's toplevel for its cwd): a linked worktree's is mounted at /session too. */
+	sessionRoot?: string;
 	pkgDir: string;
 	config: WorkflowConfig;
 	deps: OrchestratorDeps;
@@ -196,9 +211,11 @@ export async function chooseSandbox(o: {
 			name,
 			repoHash: hash,
 			mainRoot: o.mainRoot,
+			session: linkedWorktree(o.mainRoot, o.sessionRoot),
 			outbox: join(pstackDir, "outbox", name),
 			briefs: join(pstackDir, "briefs", name),
 			readOnly,
+			inImage: imageDirs(o.pkgDir, settingsDir),
 			keys: apiKeys(o.home),
 			// The status names allowed tools that run on the host; those refused in an isolated session do not run at all.
 			outside: o.config.orchestratorAllowTools.filter((tool) => !REFUSED_WHEN_ISOLATED.has(tool)),

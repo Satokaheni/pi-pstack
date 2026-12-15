@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,7 +14,7 @@ import { type PiLaunch, PlainSandbox, type Sandbox, SandboxPaused, type Tree } f
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
-import { ALL_MODELS, dirs, fakeContainer, freshDirs, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
+import { ALL_MODELS, dirs, fakeContainer, freshDirs, git, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
 import { SMALL } from "./workflow-helpers.ts";
 
 beforeEach(freshDirs);
@@ -791,6 +791,9 @@ class FakeContainer implements Sandbox {
 	finishPaused = false;
 	/** What keyProblem answers for every model: a provider with no API key. */
 	keyless: string | undefined;
+	/** The main checkout it mounts, and the host checkouts exports and in-place runs were given. */
+	mainRoot = "/host/repo";
+	readonly roots: string[] = [];
 	constructor(
 		private readonly dies?: Dies,
 		/** removePaused: removeWorktree throws SandboxPaused with `lost` still false. seedError: seedEpic fails as a command does. */
@@ -830,19 +833,22 @@ class FakeContainer implements Sandbox {
 		if (this.lost || this.quirks.removePaused) throw new SandboxPaused("the docker engine stopped answering");
 		return undefined;
 	}
-	async exportBranch(_mainRoot: string, tree: Tree): Promise<void> {
+	async exportBranch(mainRoot: string, tree: Tree): Promise<void> {
 		this.calls.push(`export ${tree.branch}`);
+		this.roots.push(mainRoot);
 		this.check("export");
 	}
 	async launchPi(): Promise<PiLaunch> {
 		throw new Error("FakeManager launches nothing");
 	}
-	async startInPlace(_mainRoot: string, _cwd: string, id: string): Promise<string> {
+	async startInPlace(mainRoot: string, _cwd: string, id: string): Promise<string> {
 		this.calls.push(`start in place ${id}`);
+		this.roots.push(mainRoot);
 		return `/work/runs/${id}`;
 	}
-	async finishInPlace(_mainRoot: string, id: string): Promise<string[]> {
+	async finishInPlace(mainRoot: string, id: string): Promise<string[]> {
 		this.calls.push(`finish in place ${id}`);
+		this.roots.push(mainRoot);
 		if (this.finishPaused) throw new SandboxPaused(`the docker engine stopped answering (gone). Run ${id}'s changes were not applied; they are in the volume at /work/runs/${id}.`);
 		return [`Applied run ${id}'s changes to the checkout (1 file).`];
 	}
@@ -1528,6 +1534,37 @@ test("a worktree run's branch is exported to the host when it finishes", async (
 		text.endsWith("the docker engine stopped answering (docker exited 125: Cannot connect to the Docker daemon). Branch pstack/s1-a1 was not brought to the host repo; it is in the container's volume at /work/trees/s1-a1."),
 		text,
 	);
+});
+
+test("a session in a linked worktree hands its checkout to the sandbox choice, with the main checkout as the repo", async () => {
+	git(dirs.repo, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "init");
+	const linked = join(dirs.wt, "feature");
+	git(dirs.repo, "worktree", "add", "-q", "-b", "feature", linked);
+	const asked: { mainRoot: string; sessionRoot?: string }[] = [];
+	const w = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async (o) => (asked.push({ mainRoot: o.mainRoot, sessionRoot: o.sessionRoot }), DOCKER(new FakeContainer())) } });
+	w.ctx.cwd = join(linked);
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(asked.length, 1);
+	assert.equal(realpathSync(asked[0].mainRoot), realpathSync(dirs.repo));
+	assert.equal(realpathSync(asked[0].sessionRoot as string), realpathSync(linked));
+});
+
+test("an own-session run's work goes to the container's main checkout, whatever cwd the model names", async () => {
+	const container = new FakeContainer();
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(container) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "fix it", prompt: "p", worktree: true, cwd: dirs.home });
+	let report = w.nextMessage();
+	w.manager.finish("a1", undefined);
+	assert.ok((await report).endsWith("Branch pstack/s1-a1 is in the host repo."));
+	await w.tool("task", { description: "edit it", prompt: "p", cwd: dirs.home });
+	report = w.nextMessage();
+	w.manager.finish("a2", undefined);
+	await report;
+	assert.deepEqual(container.roots, ["/host/repo", "/host/repo", "/host/repo"], "the export, the in-place start and its finish");
 });
 
 test("an in-place run starts in the container and its changes come back when it ends or stops", async () => {

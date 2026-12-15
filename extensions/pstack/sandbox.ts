@@ -38,6 +38,8 @@ export interface Sandbox {
 	readonly mode: SandboxMode;
 	/** True once its engine stopped answering: every call throws SandboxPaused from then on. */
 	readonly lost?: boolean;
+	/** A container's own: the main checkout it mounts at /src, where its exported branches and in-place results go. */
+	readonly mainRoot?: string;
 	status(): string;
 	runCommand(command: string, dir: string, timeoutMs: number): Promise<CommandResult>;
 	/** A local, credential-free git read in an agent tree (status, rev-list, rev-parse). */

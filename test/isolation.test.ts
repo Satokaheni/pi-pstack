@@ -361,3 +361,26 @@ test("the probe gets the host's tcp:// engine addresses, and nothing else by tha
 		}
 	}
 });
+
+test("a linked worktree session gets /session, and pstack's own files read at /opt/pstack", async () => {
+	const w = world();
+	const session = join(w.mainRoot, "..", "repo-feature");
+	mkdirSync(session);
+	const calls: Call[] = [];
+	const chosen = await chooseSandbox({ ...w, sessionRoot: session, config: DEFAULT_WORKFLOW, deps: deps(), run: engine(calls) });
+	const mounts = valuesOf((calls.find((c) => c.args[0] === "run") as Call).args, "--mount");
+	assert.ok(mounts.includes(`type=bind,src=${session},dst=/session,readonly`), mounts.join("\n"));
+	const sandbox = chosen.sandbox as ContainerSandbox;
+	assert.equal(sandbox.toSandboxPath(join(w.pkgDir, "skills", "orchestrate", "SKILL.md")), "/opt/pstack/skills/orchestrate/SKILL.md");
+	assert.equal(sandbox.toSandboxPath(join(w.home, ".pi", "agent", "npm", "node_modules", "pi-tuck", "README.md")), "/opt/pi-agent/npm/node_modules/pi-tuck/README.md");
+	const beside = join(w.pkgDir, "..", "secret.txt");
+	assert.throws(() => sandbox.toSandboxPath(beside), { message: `${beside} is outside the sandbox` });
+	assert.throws(() => sandbox.toSandboxPath(join(w.home, ".pi", "agent", "auth.json")), /is outside the sandbox/);
+
+	// A session in the main checkout mounts no /session.
+	const plain: Call[] = [];
+	await chooseSandbox({ ...world(), config: DEFAULT_WORKFLOW, deps: deps(), run: engine(plain) });
+	const w2 = world();
+	await chooseSandbox({ ...w2, sessionRoot: w2.mainRoot, config: DEFAULT_WORKFLOW, deps: deps(), run: engine(plain) });
+	for (const run of plain.filter((c) => c.args[0] === "run")) assert.ok(!valuesOf(run.args, "--mount").some((m) => m.includes("dst=/session")));
+});

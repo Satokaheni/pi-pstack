@@ -314,8 +314,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			new SubagentManager(({ provider, model, usage, note }) => {
 				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
 			});
-		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config, generation) =>
-			choose({ home: deps.home, mainRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
+		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config, generation, sessionRoot) =>
+			choose({ home: deps.home, mainRoot, sessionRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
 		);
 		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {} };
 		// Subagents report their PR; only the main session asks GitHub how it stands.
@@ -616,7 +616,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					} catch (error) {
 						return text(`Could not create a worktree in ${cwd}: ${(error as Error).message}`);
 					}
-					if (sandbox.mode === "container") bringBack = await exportOnEnd(sandbox, mainCheckoutRoot(cwd) ?? cwd, worktree);
+					// Into the checkout the container mounts, never one a model-chosen cwd names.
+					if (sandbox.mode === "container") bringBack = await exportOnEnd(sandbox, sandbox.mainRoot ?? mainCheckoutRoot(cwd) ?? cwd, worktree);
 				} else if (sandbox.mode === "container") {
 					try {
 						// A read-only helper reads the checkout through /src and writes nothing back.
@@ -625,7 +626,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 							const start = sandbox.startInPlace?.bind(sandbox);
 							const finish = sandbox.finishInPlace?.bind(sandbox);
 							if (!start || !finish) return text(OLD_SANDBOX_REASON);
-							const root = mainCheckoutRoot(cwd) ?? cwd;
+							// The container's own main checkout; the run's changes go back to the checkout its cwd is in.
+							const root = sandbox.mainRoot ?? mainCheckoutRoot(cwd) ?? cwd;
 							// An id of its own in the volume, which outlives this session and its run ids.
 							const runId = `${id}-${randomBytes(4).toString("hex")}`;
 							runCwd = await start(root, cwd, runId);

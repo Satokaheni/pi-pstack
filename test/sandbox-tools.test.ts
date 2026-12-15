@@ -85,6 +85,18 @@ test("orchestrator-mode bash runs in the container: bash -c through run-agent.sh
 	}
 });
 
+test("in a linked worktree session, bash starts in /session: in the session's folder, or at its root for a cwd outside it", async () => {
+	const root = checkout();
+	const session = join(root, "..", "feature");
+	mkdirSync(join(session, "sub"), { recursive: true });
+	const { sandbox, commands } = fakeContainer({ mainRoot: root, session });
+	await bashOperations(sandbox).exec("pwd", join(session, "sub"), { onData: () => {} });
+	await bashOperations(sandbox).exec("pwd", base, { onData: () => {} });
+	await bashOperations(sandbox).exec("pwd", join(root, "sub"), { onData: () => {} });
+	assert.deepEqual(commands.map((call) => call.dir), ["/session/sub", "/session", "/src/sub"]);
+	assert.equal(containerPath(sandbox, "/session/notes.txt"), "/session/notes.txt", "a /session path the model gives passes through");
+});
+
 test("bash's abort and timeout stop the run's process group in the container, under the same run id", async () => {
 	const root = checkout();
 	const { sandbox, commands, calls } = fakeContainer({ mainRoot: root, stream: () => "hang" });

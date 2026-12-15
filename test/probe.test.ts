@@ -375,3 +375,13 @@ test("an engine API that accepts a connection is a finding; a refused port or a 
 		server.close();
 	}
 });
+
+test("a writable /session is a finding, and a linked worktree's files there are walked like any mount", () => {
+	const session = mkdtempSync(join(base, "session-"));
+	writeFileSync(join(session, ".git"), "gitdir: /home/z/repo/.git/worktrees/feature\n");
+	writeFileSync(join(session, ".git-credentials"), "https://me:secret@github.com\n");
+	const other = mkdtempSync(join(base, "other-home-"));
+	const found = runProbe({ PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: session, PSTACK_PROBE_SESSION: session });
+	assert.deepEqual(found, [`${join(session, ".git-credentials")} is readable`, "/session is writable"]);
+	assert.deepEqual(readdirSync(session).sort(), [".git", ".git-credentials"], "the write test removes its file");
+});

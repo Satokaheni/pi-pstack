@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { CAPS } from "../sandbox/export-files.mjs";
-import { type ContainerConfig, ContainerSandbox, DENIED_PATHS, execArgs, OUTBOX_UMASK, openUmask, rawEntries, repoHash, runArgs, sandboxEnv, sandboxStartPoint } from "../extensions/pstack/container.ts";
+import { type ContainerConfig, ContainerSandbox, DENIED_PATHS, execArgs, imageDirs, OUTBOX_UMASK, openUmask, rawEntries, repoHash, runArgs, sandboxEnv, sandboxStartPoint } from "../extensions/pstack/container.ts";
 import { type ExecLike, defaultExec } from "../extensions/pstack/engine.ts";
 import { type SpawnOptions, SubagentManager } from "../extensions/pstack/runner.ts";
 import type { ToolOutput } from "../extensions/pstack/mechanics.ts";
@@ -202,6 +202,36 @@ test("toSandboxPath maps the checkout and read-only mounts and refuses the rest"
 	for (const outside of [join(home, ".claude", ".env"), join(home, "code", "repo-other", "x"), join(c.mainRoot, "..", "secret")]) {
 		assert.throws(() => sandbox.toSandboxPath(outside), { message: `${outside} is outside the sandbox` });
 	}
+});
+
+test("a session in a linked worktree gets it read-only at /session, and its paths map there before the main checkout's", () => {
+	// A linked worktree inside the main checkout, as .worktrees/<name> often is.
+	const session = join(config().mainRoot, ".worktrees", "feature");
+	const c = config({ session });
+	assert.ok(valuesOf(runArgs(c), "--mount").includes(`type=bind,src=${session},dst=/session,readonly`));
+	assert.ok(!valuesOf(runArgs(config()), "--mount").some((m) => m.includes("dst=/session")), "no /session for a session in the main checkout");
+	const odd = join(home, "wt,1");
+	assert.throws(() => runArgs(config({ session: odd })), { message: `${odd} contains a comma or quote, which a container mount can't carry` });
+	const sandbox = new ContainerSandbox(c, fakeRun(() => ({ code: 0, stdout: "" }), []));
+	assert.equal(sandbox.toSandboxPath(session), "/session");
+	assert.equal(sandbox.toSandboxPath(join(session, "src", "a.ts")), "/session/src/a.ts");
+	assert.equal(sandbox.toSandboxPath(join(c.mainRoot, "src", "a.ts")), "/src/src/a.ts");
+	assert.equal(sandbox.workRoot, "/session");
+	assert.equal(new ContainerSandbox(config(), fakeRun(() => ({ code: 0, stdout: "" }), [])).workRoot, "/src");
+});
+
+test("toSandboxPath maps pstack's own files and Pi's npm packages to their copies in the image, and nothing else beside them", () => {
+	const pkgDir = join(home, "tools", "pi-pstack");
+	const agentDir = join(home, ".pi", "agent");
+	const sandbox = new ContainerSandbox(config({ inImage: imageDirs(pkgDir, agentDir) }), fakeRun(() => ({ code: 0, stdout: "" }), []));
+	assert.equal(sandbox.toSandboxPath(join(pkgDir, "skills", "orchestrate", "SKILL.md")), "/opt/pstack/skills/orchestrate/SKILL.md");
+	assert.equal(sandbox.toSandboxPath(join(agentDir, "npm", "node_modules", "pi-tuck", "SKILL.md")), "/opt/pi-agent/npm/node_modules/pi-tuck/SKILL.md");
+	for (const outside of [join(home, "tools", "other", "x"), join(home, "tools", "pi-pstack-old", "x"), join(agentDir, "auth.json"), join(agentDir, "git", "x")]) {
+		assert.throws(() => sandbox.toSandboxPath(outside), { message: `${outside} is outside the sandbox` });
+	}
+	// pstack checked out as the repo itself reads as the checkout: /src holds its live files.
+	const own = new ContainerSandbox(config({ inImage: imageDirs(config().mainRoot, agentDir) }), fakeRun(() => ({ code: 0, stdout: "" }), []));
+	assert.equal(own.toSandboxPath(join(config().mainRoot, "skills", "orchestrate", "SKILL.md")), "/src/skills/orchestrate/SKILL.md");
 });
 
 test("status names the engine, and the tools that run outside", () => {
@@ -794,6 +824,40 @@ test("a clone the volume kept from an earlier session is reused, and concurrent 
 	assert.equal(calls.filter((c) => inContainer(c).includes("clone")).length, 1);
 });
 
+test("in a linked worktree session, a tree with no base starts at the session's branch, or its detached commit", async () => {
+	const session = join(home, "code", "repo-feature");
+	const sha = "b".repeat(40);
+	let branch = "refs/heads/feature/login\n";
+	const host: { args: string[]; cwd: string }[] = [];
+	const hostExec = async (_file: string, args: string[], cwd: string): Promise<ToolOutput> => {
+		host.push({ args, cwd });
+		if (args[0] === "symbolic-ref") return branch ? { stdout: branch, stderr: "" } : { stdout: "", stderr: "", error: Object.assign(new Error("exit 1"), { code: 1 }) };
+		return { stdout: `${sha}\n`, stderr: "" };
+	};
+	const calls: Call[] = [];
+	let serves = true;
+	const reply = (call: Call) => (inContainer(call).some((a) => a.includes(sha)) && inContainer(call).includes("fetch") && !serves ? { code: 128, stdout: "", stderr: `fatal: remote error: upload-pack: not our ref ${sha}\n` } : { code: 0, stdout: "" });
+	const sandbox = new ContainerSandbox(config({ session }), running(reply, calls), Date.now, home, hostExec);
+	await sandbox.createWorktree(session, "helper", "a5");
+	assert.deepEqual(inContainer(calls.at(-1) as Call), gitIn("-C", "/work/repo.git", "worktree", "add", "-b", "pstack/helper-a5", "/work/trees/helper-a5", "refs/src/heads/feature/login"));
+	assert.ok(host.every((h) => h.cwd === session), "the session's HEAD is read in the session's checkout");
+
+	// Detached: the commit is fetched from /src by its id.
+	branch = "";
+	calls.length = 0;
+	await sandbox.createWorktree(session, "helper", "a6", "HEAD");
+	assert.deepEqual(calls.slice(-2).map(inContainer), [
+		gitIn("-C", "/work/repo.git", "fetch", "--no-tags", "/src", `+${sha}:refs/src/detached`),
+		gitIn("-C", "/work/repo.git", "worktree", "add", "-b", "pstack/helper-a6", "/work/trees/helper-a6", sha),
+	]);
+	serves = false;
+	await assert.rejects(sandbox.createWorktree(session, "helper", "a7"), { message: `the session's HEAD is detached at ${sha}, which /src can't serve: fatal: remote error: upload-pack: not our ref ${sha}` });
+	// A base the run names is used as it is.
+	calls.length = 0;
+	await sandbox.createWorktree(session, "helper", "a8", "main");
+	assert.deepEqual(inContainer(calls.at(-1) as Call).at(-1), "refs/src/heads/main");
+});
+
 test("createWorktree fails with git's output, and refuses a start it cannot map", async () => {
 	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call).includes("worktree") ? { code: 128, stdout: "", stderr: "fatal: a branch named 'pstack/s1-x-a1' already exists\n" } : { code: 0, stdout: "" }), []));
 	await assert.rejects(sandbox.createWorktree(config().mainRoot, "s1 x", "a1", "main"), /already exists/);
@@ -1131,7 +1195,7 @@ const KEPT_DIR = (home: string) => join(home, ".pi", "agent", "pstack", "outbox"
  * Nothing reaches a network. `result` replaces the commit the container's commit-tree made (it gets the tree, the start
  * and that commit); `bundle` replaces the container's `git bundle create` (it gets the tree and the host path of the file).
  */
-function inPlace(o: { result?: (tree: string, start: string, made: string) => string; bundle?: (tree: string, output: string) => void; alive?: () => boolean; hooksPath?: string } = {}) {
+function inPlace(o: { result?: (tree: string, start: string, made: string) => string; bundle?: (tree: string, output: string) => void; alive?: () => boolean; hooksPath?: string; linked?: boolean } = {}) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pstack-inplace-")));
 	const [repo, work, briefs, outbox, home] = ["repo", "work", "briefs", "outbox", "home"].map((name) => join(dir, name));
 	for (const each of [repo, join(work, "runs"), outbox, home]) mkdirSync(each, { recursive: true });
@@ -1149,6 +1213,15 @@ function inPlace(o: { result?: (tree: string, start: string, made: string) => st
 	writeFileSync(join(repo, ".gitignore"), "*.log\n");
 	must(repo, "add", "-A");
 	must(repo, "commit", "-q", "-m", "init");
+	// `linked`: the session is in a linked worktree of the repo, on branch feature with a commit of its own.
+	let session: string | undefined;
+	if (o.linked) {
+		session = join(dir, "wt");
+		must(repo, "worktree", "add", "-q", "-b", "feature", session);
+		writeFileSync(join(session, "b.txt"), "feature\n");
+		must(session, "add", "-A");
+		must(session, "commit", "-q", "-m", "feature");
+	}
 	const host: { args: string[]; cwd: string }[] = [];
 	const hostExec = async (_file: string, args: string[], cwd: string): Promise<ToolOutput> => {
 		host.push({ args, cwd });
@@ -1206,7 +1279,7 @@ function inPlace(o: { result?: (tree: string, start: string, made: string) => st
 		if (g.includes("commit-tree") && o.result && out.status === 0) return { code: 0, stdout: `${o.result(toHost(g[1]), g[g.indexOf("-p") + 1], out.stdout.trim())}\n` };
 		return { code: out.status, stdout: out.stdout, stderr: out.stderr };
 	};
-	const c = config({ mainRoot: repo, briefs, outbox });
+	const c = config({ mainRoot: repo, briefs, outbox, session });
 	const sandbox = new ContainerSandbox(c, run, Date.now, home, hostExec);
 	/** A commit on `parent` in `tree` made with git's plumbing: each entry [mode, path, content], or [path] to delete. */
 	const craft = (tree: string, parent: string, entries: ([string, string, string] | [string])[]): string => {
@@ -1223,7 +1296,7 @@ function inPlace(o: { result?: (tree: string, start: string, made: string) => st
 	};
 	// Another session's sandbox on the same container: it has no starts in memory.
 	const fresh = () => new ContainerSandbox(c, run, Date.now, home, hostExec);
-	return { dir, repo, work, briefs, outbox, home, sandbox, fresh, host, commands, umasked, sent, must, craft, tree: (id: string) => join(work, "runs", id), done: () => rmSync(dir, { recursive: true, force: true }) };
+	return { dir, repo, session, work, briefs, outbox, home, sandbox, fresh, host, commands, umasked, sent, must, craft, tree: (id: string) => join(work, "runs", id), done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("git's raw change list is read whole or not at all", () => {
@@ -1289,6 +1362,43 @@ test("an in-place run starts from HEAD plus uncommitted and untracked files", as
 	}
 });
 
+test("a linked worktree session's in-place run starts from its own HEAD and dirty files, and its result applies there", async () => {
+	const s = inPlace({ linked: true });
+	try {
+		const wt = s.session as string;
+		const head = s.must(wt, "rev-parse", "HEAD").trim();
+		assert.notEqual(head, s.must(s.repo, "rev-parse", "HEAD").trim());
+		writeFileSync(join(wt, "a.txt"), "one\nsession\n");
+		writeFileSync(join(wt, "notes.md"), "untracked in the session\n");
+		writeFileSync(join(s.repo, "main-only.md"), "untracked in the main checkout\n");
+		const mainStatus = s.must(s.repo, "status", "--porcelain");
+
+		assert.equal(await s.sandbox.startInPlace(s.repo, wt, "l1-0000"), "/work/runs/l1-0000");
+		// The session's branch comes from /src, never /src's HEAD; the tree starts at the session's commit.
+		assert.deepEqual(s.commands.slice(1, 3), [
+			gitIn("-C", "/work/repo.git", "fetch", "--no-tags", "/src", "+refs/heads/feature:refs/src/heads/feature"),
+			gitIn("-C", "/work/repo.git", "worktree", "add", "--detach", "/work/runs/l1-0000", head),
+		]);
+		assert.ok(!s.commands.some((command) => command.includes("+HEAD:refs/src/HEAD")));
+		const tree = s.tree("l1-0000");
+		assert.equal(readFileSync(join(tree, "b.txt"), "utf8"), "feature\n");
+		assert.equal(readFileSync(join(tree, "a.txt"), "utf8"), "one\nsession\n");
+		assert.equal(readFileSync(join(tree, "notes.md"), "utf8"), "untracked in the session\n");
+		assert.ok(!existsSync(join(tree, "main-only.md")), "the main checkout's files stay out");
+
+		writeFileSync(join(tree, "c.txt"), "from the run\n");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "l1-0000"), [`Applied run l1-0000's changes to ${wt} (1 file).`]);
+		assert.equal(readFileSync(join(wt, "c.txt"), "utf8"), "from the run\n");
+		assert.ok(!existsSync(join(s.repo, "c.txt")));
+		assert.equal(s.must(s.repo, "status", "--porcelain"), mainStatus, "the main checkout is as it was");
+		// A run with its cwd in the main checkout still starts from the main checkout.
+		assert.equal(await s.sandbox.startInPlace(s.repo, s.repo, "m1-0000"), "/work/runs/m1-0000");
+		assert.ok(existsSync(join(s.tree("m1-0000"), "main-only.md")) && !existsSync(join(s.tree("m1-0000"), "b.txt")));
+	} finally {
+		s.done();
+	}
+});
+
 test("untracked files over the export limits stop an in-place start, saying which", async () => {
 	const s = inPlace();
 	try {
@@ -1336,10 +1446,10 @@ test("a run's tree comes back as a commit on its start, and the host applies the
 				gitIn("-C", tree, "-c", "user.name=pstack", "-c", "user.email=pstack@localhost", "-c", "commit.gpgsign=false", "commit-tree", made[made.indexOf("commit-tree") + 1], "-p", start, "-m", "pstack-result"),
 				gitIn("-C", tree, "update-ref", "refs/pstack/result/a1-1111", s.must(s.repo, "rev-parse", "refs/pstack/runs/a1-1111").trim()),
 				["mkdir", "-p", "/outbox/runs/a1-1111"],
-				gitIn("-C", tree, "bundle", "create", "/outbox/runs/a1-1111/result.bundle", "refs/pstack/result/a1-1111", "^refs/src/HEAD"),
+				gitIn("-C", tree, "bundle", "create", "/outbox/runs/a1-1111/result.bundle", "refs/pstack/result/a1-1111", "--not", "--glob=refs/src/*"),
 			],
 		);
-		assert.deepEqual(s.umasked, [["mkdir", "-p", "/outbox/runs/a1-1111"], gitIn("-C", tree, "bundle", "create", "/outbox/runs/a1-1111/result.bundle", "refs/pstack/result/a1-1111", "^refs/src/HEAD")], "only the outbox writes run with umask 000");
+		assert.deepEqual(s.umasked, [["mkdir", "-p", "/outbox/runs/a1-1111"], gitIn("-C", tree, "bundle", "create", "/outbox/runs/a1-1111/result.bundle", "refs/pstack/result/a1-1111", "--not", "--glob=refs/src/*")], "only the outbox writes run with umask 000");
 		// The host fetched the one commit, checked, under refs/pstack/, never a branch, a tag or FETCH_HEAD.
 		const fetch = s.host.find((h) => h.args.includes("fetch")) as { args: string[] };
 		assert.deepEqual([...fetch.args.slice(4, 10), fetch.args.at(-1)], ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "+refs/pstack/result/a1-1111:refs/pstack/unapplied/a1-1111"]);

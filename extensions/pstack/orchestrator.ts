@@ -51,7 +51,7 @@ import { configDirs, loadRoles, type Role } from "./roles.ts";
 import { isSandboxPaused, PlainSandbox, type Sandbox, SandboxPaused } from "./sandbox.ts";
 import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
-import { ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
+import { checkoutRoot, ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
 import { DEFAULT_WORKFLOW, EPIC_PAUSED, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
 
 export interface RoleTaskParams {
@@ -107,6 +107,8 @@ export class Orchestrator {
 	/** Called after the epic, auto mode or orchestrator mode changes, so the dashboard redraws. Set by the live session. */
 	onChange: (() => void) | undefined;
 	private mainRoot: string | undefined;
+	/** The session's own checkout: a linked worktree's folder, or the main checkout. */
+	private sessionRoot: string | undefined;
 	private config: WorkflowConfig = structuredClone(DEFAULT_WORKFLOW);
 	private autoOverride: boolean | undefined;
 	private removedTools: string[] = [];
@@ -135,7 +137,7 @@ export class Orchestrator {
 		/** The host sandbox: plain epics, and the session until a container is chosen. */
 		private readonly plain: Sandbox = new PlainSandbox(deps),
 		/** chooseSandbox for a repository; without it the session stays on the host. */
-		private readonly chooser?: (mainRoot: string, config: WorkflowConfig, generation: number) => Promise<Chosen>,
+		private readonly chooser?: (mainRoot: string, config: WorkflowConfig, generation: number, sessionRoot?: string) => Promise<Chosen>,
 	) {
 		this.chosen = { sandbox: plain, status: plain.status() };
 		this.effects = new Effects(
@@ -237,7 +239,7 @@ export class Orchestrator {
 		const config = this.config;
 		const generation = ++this.generation;
 		const settled: Promise<Chosen> = Promise.resolve()
-			.then(() => chooser(root, config, generation))
+			.then(() => chooser(root, config, generation, this.sessionRoot))
 			.catch((error): Chosen => ({ sandbox: this.plain, status: notIsolated(error) }))
 			.then(async (chosen) => {
 				if (this.choosing === settled) this.choosing = undefined;
@@ -355,6 +357,7 @@ export class Orchestrator {
 
 	private root(cwd: string): string | undefined {
 		this.mainRoot = mainCheckoutRoot(cwd) ?? this.mainRoot;
+		this.sessionRoot = checkoutRoot(cwd) ?? this.sessionRoot;
 		return this.mainRoot;
 	}
 

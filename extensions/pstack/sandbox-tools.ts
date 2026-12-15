@@ -24,7 +24,7 @@ import { MAX_EXEC_OUTPUT } from "./engine.ts";
 import { pathUnder, type Sandbox } from "./sandbox.ts";
 
 /** The container's own folders: a path the model gives under one of them passes through unchanged. */
-const MOUNTS = ["/work", "/src"];
+const MOUNTS = ["/work", "/src", "/session"];
 /** The largest file read can bring out: the engine's stdout keeps MAX_EXEC_OUTPUT characters, and base64 makes 3 bytes 4. */
 const MAX_READ_BYTES = Math.floor((MAX_EXEC_OUTPUT * 3) / 4);
 /** How many bytes Pi's image check looks at. */
@@ -36,8 +36,8 @@ const GREP_MAX_LINE_LENGTH = 500;
 const LS_DEFAULT_LIMIT = 500;
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
-/** What the tools use of a container sandbox. */
-export type ToolContainer = Pick<ContainerSandbox, "exec" | "stream" | "toSandboxPath">;
+/** What the tools use of a container sandbox. A core made before a /reload may have no workRoot. */
+export type ToolContainer = Pick<ContainerSandbox, "exec" | "stream" | "toSandboxPath"> & Partial<Pick<ContainerSandbox, "workRoot">>;
 
 /**
  * The sandbox as a ToolContainer, by shape rather than class: a /reload loads container.ts again, and a core made before
@@ -74,12 +74,12 @@ export function containerPath(s: ToolContainer, hostPath: string): string {
 	}
 }
 
-/** Where bash starts: the session's folder in the checkout, else the checkout itself. */
+/** Where bash starts: the session's folder in the checkout, else the session's checkout itself (/session in a linked worktree). */
 function workDir(s: ToolContainer, cwd: string): string {
 	try {
 		return s.toSandboxPath(cwd);
 	} catch {
-		return "/src";
+		return s.workRoot ?? "/src";
 	}
 }
 

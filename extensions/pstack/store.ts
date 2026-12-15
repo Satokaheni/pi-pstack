@@ -26,6 +26,16 @@ export function mainCheckoutRoot(cwd: string): string | undefined {
 	return common ? dirname(common) : undefined;
 }
 
+/** The checkout `cwd` is in: a linked worktree's own folder, or the main checkout. `undefined` outside git. */
+export function checkoutRoot(cwd: string): string | undefined {
+	try {
+		const out = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		return out ? resolve(out) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Keeps `.pi/pstack/` out of `git status` without touching the tracked .gitignore. */
 export function ensureExcluded(mainRoot: string): void {
 	const common = gitCommonDir(mainRoot);

@@ -275,6 +275,8 @@ export type StreamReply = { stdout?: string; stderr?: string; code: number | nul
  */
 export function fakeContainer(o: {
 	mainRoot: string;
+	/** A linked worktree session's checkout: /session. */
+	session?: string;
 	volume?: Record<string, string | Buffer>;
 	rg?: (call: ContainerCall) => { code: number | null; stdout: string; stderr?: string };
 	stream?: (call: ContainerCall) => StreamReply;
@@ -352,6 +354,7 @@ export function fakeContainer(o: {
 		name: CONTAINER,
 		repoHash: "0123456789ab",
 		mainRoot: o.mainRoot,
+		session: o.session,
 		outbox: join(o.mainRoot, "..", "outbox"),
 		briefs: join(o.mainRoot, "..", "briefs"),
 		readOnly: [],

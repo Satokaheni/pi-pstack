@@ -20,18 +20,26 @@ export interface ContainerConfig {
 	name: string;
 	repoHash: string;
 	mainRoot: string;
+	/** The session's linked worktree, when the session is not in the main checkout: mounted read-only at /session. */
+	session?: string;
 	/** Read-write for the container: the host only reads from it, never writes. */
 	outbox: string;
 	/** This container's own host folder of run briefs, mounted read-only at /briefs, so nothing can be planted in it. */
 	briefs: string;
 	/** /roles/user. */
 	readOnly: { host: string; sandbox: string }[];
+	/** Host folders whose files the image holds at another path (imageDirs): read there, never mounted. */
+	inImage?: { host: string; sandbox: string }[];
 	/** ANTHROPIC_API_KEY / OPENAI_API_KEY */
 	keys: Record<string, string>;
 	/** orchestratorAllowTools, for status(). */
 	outside: string[];
 }
 
+/** pi-pstack's tracked files in the image. */
+export const PSTACK_IN_IMAGE = "/opt/pstack";
+/** Where a session in a linked worktree sees it. */
+export const SESSION = "/session";
 const RUN_AGENT = "/opt/pstack/sandbox/run-agent.sh";
 const EXPORT_FILES = "/opt/pstack/sandbox/export-files.mjs";
 const REPO = "/work/repo.git";
@@ -119,6 +127,17 @@ function readableByContainer(file: string, folder: boolean): void {
 	if (process.platform !== "win32") chmodSync(file, folder ? 0o755 : 0o644);
 }
 
+/**
+ * The host folders the image holds a copy of: pi-pstack at /opt/pstack, and the npm packages Pi installs into its agent
+ * folder (`agentDir`/npm) at the image's /opt/pi-agent/npm. Briefs and the main session's file tools read them there.
+ */
+export function imageDirs(pkgDir: string, agentDir: string): { host: string; sandbox: string }[] {
+	return [
+		{ host: pkgDir, sandbox: PSTACK_IN_IMAGE },
+		{ host: path.join(agentDir, "npm"), sandbox: "/opt/pi-agent/npm" },
+	];
+}
+
 export function repoHash(mainRoot: string): string {
 	return createHash("sha256").update(realpathSync(mainRoot)).digest("hex").slice(0, 12);
 }
@@ -147,6 +166,7 @@ export function runArgs(c: ContainerConfig): string[] {
 		"--mount", "type=volume,src=pstack-cache,dst=/cache",
 		"--mount", `type=volume,src=pstack-repo-${c.repoHash},dst=/work`,
 		"--mount", bind(c.mainRoot, "/src", true),
+		...(c.session ? ["--mount", bind(c.session, SESSION, true)] : []),
 		"--mount", bind(c.outbox, "/outbox", false),
 		"--mount", bind(c.briefs, "/briefs", true),
 		...c.readOnly.flatMap((r) => ["--mount", bind(r.host, r.sandbox, true)]),
@@ -348,6 +368,8 @@ export class ContainerSandbox implements Sandbox {
 	private lostWhy: string | undefined;
 	/** Each in-place run's start commit in its tree, by run id. */
 	private readonly starts = new Map<string, string>();
+	/** Each in-place run's host checkout, by run id: the main checkout, or the session's linked worktree. Its result applies there. */
+	private readonly checkouts = new Map<string, string>();
 
 	constructor(
 		private readonly c: ContainerConfig,
@@ -367,6 +389,16 @@ export class ContainerSandbox implements Sandbox {
 
 	get engine(): Engine {
 		return this.c.engine;
+	}
+
+	/** The main checkout this container mounts at /src: the host repo exports and in-place runs go to, whatever cwd a model names. */
+	get mainRoot(): string {
+		return this.c.mainRoot;
+	}
+
+	/** Where the session's own checkout is in the container: /session for a linked worktree, else /src. */
+	get workRoot(): string {
+		return this.c.session ? SESSION : "/src";
 	}
 
 	/** True once the engine stopped answering or the sandbox was shut down: every call throws SandboxPaused from then on. */
@@ -634,9 +666,13 @@ export class ContainerSandbox implements Sandbox {
 		return this.cloning;
 	}
 
-	/** A worktree in the repo volume, from the host's refs as /src has them now. `base` is a host ref. */
+	/**
+	 * A worktree in the repo volume, from the host's refs as /src has them now. `base` is a host ref. With none, the tree
+	 * starts at the session's HEAD: a linked worktree's branch, or its commit when detached.
+	 */
 	async createWorktree(_mainRoot: string, label: string, id: string, base?: string): Promise<Tree> {
-		const start = sandboxStartPoint(base);
+		const own = !base || base === "HEAD" ? await this.sessionHead() : undefined;
+		let start = own ? undefined : sandboxStartPoint(base);
 		const name = `${slugify(label)}-${id}`;
 		const branch = checkBranch(`pstack/${name}`);
 		const dir = `${TREES}/${name}`;
@@ -645,8 +681,31 @@ export class ContainerSandbox implements Sandbox {
 		await this.ensureCloned();
 		// /src's HEAD too: the clone's own HEAD is the one it had when cloned.
 		await this.mustGit(["-C", REPO, "fetch", "/src", "+refs/heads/*:refs/src/heads/*", "+refs/remotes/origin/*:refs/src/origin/*", "+HEAD:refs/src/HEAD"], "/work");
-		await this.mustGit(["-C", REPO, "worktree", "add", "-b", branch, dir, start], "/work");
+		// The session's branch lives in the main repo's refs, so it came with the fetch above; a detached commit is fetched by its id.
+		if (own) start = own.branch ? `refs/src/heads/${own.branch}` : await this.fetchCommit(own.sha);
+		await this.mustGit(["-C", REPO, "worktree", "add", "-b", branch, dir, start as string], "/work");
 		return { branch, dir };
+	}
+
+	/**
+	 * A linked worktree session's HEAD, read on the host: its branch when it is on one git and the container both accept,
+	 * and its commit. Undefined for a session in the main checkout.
+	 */
+	private async sessionHead(): Promise<{ branch?: string; sha: string } | undefined> {
+		if (!this.c.session) return undefined;
+		const sha = (await this.hostGit(["rev-parse", "--verify", "HEAD"], this.c.session)).trim();
+		if (!SHA.test(sha)) throw new Error(`the session's HEAD is ${sha || "missing"}, not a commit`);
+		const ref = await this.hostExec("git", ["symbolic-ref", "-q", "HEAD"], this.c.session);
+		const full = ref.error ? "" : ref.stdout.trim();
+		const branch = full.startsWith("refs/heads/") ? full.slice("refs/heads/".length) : undefined;
+		return { branch: branch && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) && !branch.includes("..") ? branch : undefined, sha };
+	}
+
+	/** Fetches one commit from /src into the clone by its id, as refs/src/detached; refuses, saying why, when /src cannot serve it. */
+	private async fetchCommit(sha: string): Promise<string> {
+		const out = await this.git(["-C", REPO, "fetch", "--no-tags", "/src", `+${sha}:refs/src/detached`], "/work");
+		if (out.error) throw new Error(`the session's HEAD is detached at ${sha}, which /src can't serve: ${outputOf(out)}`);
+		return sha;
 	}
 
 	/**
@@ -720,21 +779,28 @@ export class ContainerSandbox implements Sandbox {
 
 	/**
 	 * Copies the checkout's HEAD, tracked diff and non-ignored untracked files into /work/runs/<id>, commits them as the
-	 * start. Returns the tree dir: cwd's place in it. The host sends the diff and the files through the read-only briefs
-	 * mount, never the outbox, and removes them once the container has them.
+	 * start. Returns the tree dir: cwd's place in it. The checkout is the one cwd is in: the session's linked worktree
+	 * (/session) or the main checkout (/src). The host sends the diff and the files through the read-only briefs mount,
+	 * never the outbox, and removes them once the container has them.
 	 */
 	async startInPlace(mainRoot: string, cwd: string, id: string): Promise<string> {
 		checkRunId(id);
-		const inSrc = this.toSandboxPath(cwd);
-		if (inSrc !== "/src" && !inSrc.startsWith("/src/")) throw new Error(`${cwd} is not in the checkout`);
+		const inSandbox = this.toSandboxPath(cwd);
+		const under = (mount: string) => inSandbox === mount || inSandbox.startsWith(`${mount}/`);
+		const linked = this.c.session !== undefined && under(SESSION);
+		const mount = linked ? SESSION : "/src";
+		if (!under(mount)) throw new Error(`${cwd} is not in the checkout`);
 		if (pathUnder(this.c.mainRoot, "/src", mainRoot) !== "/src") throw new Error(`${mainRoot} is not the checkout this container mounts at /src`);
-		const head = (await this.hostGit(["rev-parse", "--verify", "HEAD"], mainRoot)).trim();
+		const checkout = linked ? (this.c.session as string) : mainRoot;
+		const own = linked ? await this.sessionHead() : undefined;
+		const head = own?.sha ?? (await this.hostGit(["rev-parse", "--verify", "HEAD"], checkout)).trim();
 		if (!SHA.test(head)) throw new Error(`the checkout's HEAD is ${head || "missing"}, not a commit`);
-		const files = await this.untrackedFiles(mainRoot);
+		const files = await this.untrackedFiles(checkout);
 		const dir = `${RUNS}/${id}`;
 		// A run by an id used before is a new run: the old one's record must not become its base.
 		for (const ref of [`refs/pstack/runs/${id}`, `refs/pstack/unapplied/${id}`]) await this.hostGit(["update-ref", "-d", ref], mainRoot);
 		this.starts.delete(id);
+		this.checkouts.delete(id);
 		await this.ready();
 		await this.ensureCloned();
 		this.briefsFolder();
@@ -746,20 +812,24 @@ export class ContainerSandbox implements Sandbox {
 		try {
 			const patch = path.join(briefDir, "start.patch");
 			// git writes the patch itself, so its bytes stay as they are whatever the files' encoding.
-			await this.hostGit(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=all", ...PREFIXES, `--output=${patch}`, head], mainRoot);
+			await this.hostGit(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=all", ...PREFIXES, `--output=${patch}`, head], checkout);
 			readableByContainer(patch, false);
 			const size = statSync(patch).size;
 			if (size > RESULT_MAX) throw new Error(`the checkout's uncommitted changes make a ${size}-byte patch, more than the ${RESULT_MAX} bytes that can go into the container. Commit them, or run the task with worktree: true.`);
 			writeFileSync(path.join(briefDir, "start-files.json"), JSON.stringify({ files }), { encoding: "utf8", mode: 0o644, flag: "wx" });
 			readableByContainer(path.join(briefDir, "start-files.json"), false);
-			// The clone gets /src's HEAD now; the tree starts at the commit the diff was made against.
-			await this.mustGit(["-C", REPO, "fetch", "/src", "+HEAD:refs/src/HEAD"], "/work");
+			// The clone gets the checkout's HEAD now: /src's, or the session's branch (in the main repo's refs) or detached
+			// commit. The tree starts at the commit the diff was made against.
+			if (!own) await this.mustGit(["-C", REPO, "fetch", "/src", "+HEAD:refs/src/HEAD"], "/work");
+			else if (own.branch) await this.mustGit(["-C", REPO, "fetch", "--no-tags", "/src", `+refs/heads/${own.branch}:refs/src/heads/${own.branch}`], "/work");
+			else await this.fetchCommit(own.sha);
 			await this.mustGit(["-C", REPO, "worktree", "add", "--detach", dir, head], "/work");
 			if (size > 0) await this.mustGit(["-C", dir, "apply", "-p1", "--binary", "--whitespace=nowarn", `/briefs/${id}/start.patch`], dir);
 			if (files.length > 0) await this.mustRun(["node", "-e", WRITE_FILES, `/briefs/${id}/start-files.json`, dir]);
 			await this.mustGit(["-C", dir, "add", "-A"], dir);
 			await this.mustGit(["-C", dir, ...IDENT, "commit", "-q", "--no-verify", "--allow-empty", "-m", "pstack-start"], dir);
 			this.starts.set(id, (await this.mustGit(["-C", dir, "rev-parse", "HEAD"], dir)).trim());
+			this.checkouts.set(id, checkout);
 		} finally {
 			try {
 				rmSync(briefDir, { recursive: true, force: true });
@@ -767,7 +837,7 @@ export class ContainerSandbox implements Sandbox {
 				// A briefs folder left behind is harmless: the container cannot write it.
 			}
 		}
-		return `${dir}${inSrc.slice("/src".length)}`;
+		return `${dir}${inSandbox.slice(mount.length)}`;
 	}
 
 	/** The start an in-place run's next finish diffs against: its start commit, or the result of its last applied finish. */
@@ -792,6 +862,8 @@ export class ContainerSandbox implements Sandbox {
 	 */
 	async finishInPlace(mainRoot: string, runId: string, start?: string): Promise<string[]> {
 		checkRunId(runId);
+		// The checkout the run started from: a linked worktree's result applies there. Its refs are the main repo's.
+		const checkout = this.checkouts.get(runId) ?? mainRoot;
 		const dir = `${RUNS}/${runId}`;
 		const where = `Its work is in the volume at ${dir}.`;
 		const notBack = (why: string) => [`Could not bring run ${runId}'s changes back: ${why}. ${where}`];
@@ -799,17 +871,17 @@ export class ContainerSandbox implements Sandbox {
 		const hostRef = `refs/pstack/unapplied/${runId}`;
 		const appliedRef = `refs/pstack/runs/${runId}`;
 		// No such ref is no record; a ref that is there must be a commit.
-		const record = await this.hostExec("git", ["for-each-ref", "--format=%(refname) %(objectname) %(objecttype)", appliedRef], mainRoot);
-		if (record.error) return notBack(`pstack could not read its record ${appliedRef} in ${mainRoot}: ${outputOf(record)}`);
+		const record = await this.hostExec("git", ["for-each-ref", "--format=%(refname) %(objectname) %(objecttype)", appliedRef], checkout);
+		if (record.error) return notBack(`pstack could not read its record ${appliedRef} in ${checkout}: ${outputOf(record)}`);
 		const recorded = record.stdout.split("\n").find((line) => line.startsWith(`${appliedRef} `))?.split(" ");
-		if (recorded && (recorded[2] !== "commit" || !SHA.test(recorded[1]))) return notBack(`its record ${appliedRef} in ${mainRoot} is not a commit`);
+		if (recorded && (recorded[2] !== "commit" || !SHA.test(recorded[1]))) return notBack(`its record ${appliedRef} in ${checkout} is not a commit`);
 		const applied = recorded?.[1];
 		let from: string;
 		try {
 			await this.ready();
 			if (start !== undefined) {
 				if (!SHA.test(start)) return notBack(`${start} is not a full commit id`);
-				if (applied && start !== applied) return notBack(`${start} is not where its last applied finish left it, ${applied} (${appliedRef} in ${mainRoot})`);
+				if (applied && start !== applied) return notBack(`${start} is not where its last applied finish left it, ${applied} (${appliedRef} in ${checkout})`);
 				if ((await this.git(["-C", dir, "cat-file", "-e", `${start}^{commit}`], dir)).error) return notBack(`${start} is not a commit in its tree`);
 				from = start;
 			} else {
@@ -823,8 +895,9 @@ export class ContainerSandbox implements Sandbox {
 			const result = (await this.mustGit(["-C", dir, ...IDENT, "commit-tree", tree, "-p", from, "-m", "pstack-result"], dir)).trim();
 			await this.mustGit(["-C", dir, "update-ref", resultRef, result], dir);
 			await this.mustRun(openUmask(["mkdir", "-p", `/outbox/runs/${runId}`]));
-			// The start is not on the host yet: the bundle carries it, from /src's HEAD on.
-			await this.mustGit(["-C", dir, "bundle", "create", `/outbox/runs/${runId}/result.bundle`, resultRef, "^refs/src/HEAD"], dir, true);
+			// The start is not on the host yet: the bundle carries it, from the host's refs as fetched from /src on (/src's
+			// HEAD, or a linked worktree's branch or commit), which the host has.
+			await this.mustGit(["-C", dir, "bundle", "create", `/outbox/runs/${runId}/result.bundle`, resultRef, "--not", "--glob=refs/src/*"], dir, true);
 		} catch (error) {
 			if (isSandboxPaused(error)) throw new SandboxPaused(`${error.message}. Run ${runId}'s changes were not applied; they are in the volume at ${dir}.`);
 			return notBack((error as Error).message);
@@ -844,42 +917,42 @@ export class ContainerSandbox implements Sandbox {
 			}
 			if (why) return notBack(why);
 			// Only the one ref comes in, under refs/pstack/ (no tags, no submodules), and every object is checked.
-			const fetched = await this.hostExec("git", [...PROTECT, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", copy, `+${resultRef}:${hostRef}`], mainRoot);
+			const fetched = await this.hostExec("git", [...PROTECT, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", copy, `+${resultRef}:${hostRef}`], checkout);
 			if (fetched.error) return notBack(`git fetch of its result failed: ${outputOf(fetched)}`);
-			const kept = `It is kept at ${hostRef} in ${mainRoot}.`;
-			const type = await this.hostExec("git", ["cat-file", "-t", hostRef], mainRoot);
-			const line = (await this.hostExec("git", ["rev-list", "--parents", "-n", "1", hostRef], mainRoot)).stdout.trim().split(/\s+/);
-			const known = !(await this.hostExec("git", ["cat-file", "-e", `${from}^{commit}`], mainRoot)).error;
+			const kept = `It is kept at ${hostRef} in ${checkout}.`;
+			const type = await this.hostExec("git", ["cat-file", "-t", hostRef], checkout);
+			const line = (await this.hostExec("git", ["rev-list", "--parents", "-n", "1", hostRef], checkout)).stdout.trim().split(/\s+/);
+			const known = !(await this.hostExec("git", ["cat-file", "-e", `${from}^{commit}`], checkout)).error;
 			if (type.error || type.stdout.trim() !== "commit" || line.length !== 2 || line[1] !== from || !known) {
 				return [`Run ${runId}'s result was not applied: it is not one commit on its start ${from}. ${kept} ${where}`];
 			}
 			const result = line[0];
-			const checked = await this.resultProblem(mainRoot, from, result);
+			const checked = await this.resultProblem(checkout, from, result);
 			if ("problem" in checked) return [`Run ${runId}'s changes were not applied: ${checked.problem} ${kept} Compare it with ${from} before you take any of it.`];
 			const patch = path.join(tmp, "result.patch");
-			const made = await this.hostExec("git", ["diff", ...DIFF_FLAGS, ...PREFIXES, "--binary", "--no-color", `--output=${patch}`, from, result], mainRoot);
+			const made = await this.hostExec("git", ["diff", ...DIFF_FLAGS, ...PREFIXES, "--binary", "--no-color", `--output=${patch}`, from, result], checkout);
 			if (made.error) return notBack(`git diff of its result failed: ${outputOf(made)}`);
 			// An empty hooks folder of the host's own: no hook in the checkout runs.
 			const hooks = path.join(tmp, "hooks").replace(/\\/g, "/");
 			mkdirSync(hooks);
-			const apply = (how: string[]) => this.hostExec("git", [...PROTECT, "-c", `core.hooksPath=${hooks}`, "apply", "-p1", "--whitespace=nowarn", ...how, "--binary", patch], mainRoot);
+			const apply = (how: string[]) => this.hostExec("git", [...PROTECT, "-c", `core.hooksPath=${hooks}`, "apply", "-p1", "--whitespace=nowarn", ...how, "--binary", patch], checkout);
 			const count = `${checked.files} file${checked.files === 1 ? "" : "s"}`;
 			// The next finish starts from an applied result: the host's record first, then this session's memory, so the two agree.
 			const moveStart = async (line: string): Promise<string[]> => {
-				const moved = await this.hostExec("git", ["update-ref", appliedRef, result], mainRoot);
+				const moved = await this.hostExec("git", ["update-ref", appliedRef, result], checkout);
 				if (moved.error) {
 					return [line, `pstack could not record the new start of run ${runId} at ${appliedRef}: ${outputOf(moved)}. Its next finish starts from ${from} again, so it brings these edits again; its result is at ${hostRef}.`];
 				}
 				this.starts.set(runId, result);
-				await this.hostExec("git", ["update-ref", "-d", hostRef], mainRoot);
+				await this.hostExec("git", ["update-ref", "-d", hostRef], checkout);
 				return [line];
 			};
-			if (!(await apply([])).error) return moveStart(`Applied run ${runId}'s changes to ${mainRoot} (${count}).`);
+			if (!(await apply([])).error) return moveStart(`Applied run ${runId}'s changes to ${checkout} (${count}).`);
 			// The user changed the same files meanwhile: git merges with the start's blobs, which the bundle brought.
 			const merged = await apply(["--3way"]);
-			if (!merged.error) return moveStart(`Applied run ${runId}'s changes to ${mainRoot} with a three-way merge (${count}); git also staged these edits in your index.`);
+			if (!merged.error) return moveStart(`Applied run ${runId}'s changes to ${checkout} with a three-way merge (${count}); git also staged these edits in your index.`);
 			return [
-				`Run ${runId}'s changes did not apply cleanly to ${mainRoot}; git apply --3way said: ${outputOf(merged).slice(-2000)}. Files it merged with conflicts have conflict markers. The whole patch is kept at ${this.keep(patch, runId)}, and the result at ${hostRef}.`,
+				`Run ${runId}'s changes did not apply cleanly to ${checkout}; git apply --3way said: ${outputOf(merged).slice(-2000)}. Files it merged with conflicts have conflict markers. The whole patch is kept at ${this.keep(patch, runId)}, and the result at ${hostRef}.`,
 			];
 		} finally {
 			rmSync(tmp, { recursive: true, force: true });
@@ -1001,7 +1074,7 @@ export class ContainerSandbox implements Sandbox {
 		try {
 			return this.toSandboxPath(cwd);
 		} catch (error) {
-			if (/^\/(work|src)(\/|$)/.test(cwd)) return cwd;
+			if (/^\/(work|src|session)(\/|$)/.test(cwd)) return cwd;
 			throw error;
 		}
 	}
@@ -1139,8 +1212,18 @@ export class ContainerSandbox implements Sandbox {
 		return out.stdout;
 	}
 
+	/**
+	 * The session's linked worktree first (it may be inside the main checkout), then the main checkout, the read-only
+	 * mounts, and the folders the image holds a copy of.
+	 */
 	toSandboxPath(hostPath: string): string {
-		const found = pathUnder(this.c.mainRoot, "/src", hostPath) ?? this.c.readOnly.map((r) => pathUnder(r.host, r.sandbox, hostPath)).find((p) => p !== undefined);
+		const places = [
+			...(this.c.session ? [{ host: this.c.session, sandbox: SESSION }] : []),
+			{ host: this.c.mainRoot, sandbox: "/src" },
+			...this.c.readOnly,
+			...(this.c.inImage ?? []),
+		];
+		const found = places.map((r) => pathUnder(r.host, r.sandbox, hostPath)).find((p) => p !== undefined);
 		if (found === undefined) throw new Error(`${hostPath} is outside the sandbox`);
 		return found;
 	}

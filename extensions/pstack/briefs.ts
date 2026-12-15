@@ -1,6 +1,7 @@
 // What the extension adds to a role's brief, and the texts it builds from epic state (status, PR summaries, curator diffs).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PSTACK_IN_IMAGE } from "./container.ts";
 import { limitOf, storyTestCommand, type EpicState, type StoryState } from "./epic.ts";
 import type { Role } from "./roles.ts";
 import { pathUnder, type Sandbox } from "./sandbox.ts";
@@ -38,13 +39,14 @@ const asIs = (host: string): string => host;
 
 /**
  * How briefs name a host path. In plain mode, as it is. In a container: the epic folder in the repo volume, pstack's own
- * files in the image, the rest through the read-only mounts; a path that maps to none (a worktree, already a sandbox path) as it is.
+ * files in the image (even when pstack is the checkout itself), the rest as the sandbox maps it (the mounts, other Pi
+ * packages in the image); a path that maps to none (a worktree, already a sandbox path) as it is.
  */
 export function briefPaths(sandbox: Sandbox, mainRoot: string, slug: string, pkgDir: string): (host: string) => string {
 	if (sandbox.mode === "plain") return asIs;
 	const epic = epicDir(mainRoot, slug);
 	return (host) => {
-		const mapped = pathUnder(epic, `/work/epics/${slug}`, host) ?? pathUnder(pkgDir, "/opt/pstack", host);
+		const mapped = pathUnder(epic, `/work/epics/${slug}`, host) ?? pathUnder(pkgDir, PSTACK_IN_IMAGE, host);
 		if (mapped !== undefined) return mapped;
 		try {
 			return sandbox.toSandboxPath(host);
