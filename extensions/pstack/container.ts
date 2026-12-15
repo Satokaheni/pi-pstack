@@ -887,6 +887,24 @@ export class ContainerSandbox implements Sandbox {
 	}
 
 	/**
+	 * Takes back an in-place run that an earlier process started, from its record: its start and the host checkout its
+	 * changes apply to. Touches no ref: once a finish has applied, the host's record (refs/pstack/runs/<runId>) is still
+	 * what the next finish diffs against. Throws for a bad value, or when this process already knows the run differently.
+	 */
+	adoptRun(runId: string, start: string, checkout: string): void {
+		checkRunId(runId);
+		if (!/^[0-9a-f]{40}$/.test(start)) throw new Error(`${start} is not a full commit id`);
+		if (!path.isAbsolute(checkout)) throw new Error(`${checkout} is not an absolute path`);
+		const knownStart = this.starts.get(runId);
+		const knownCheckout = this.checkouts.get(runId);
+		if ((knownStart !== undefined && knownStart !== start) || (knownCheckout !== undefined && knownCheckout !== checkout)) {
+			throw new Error(`run ${runId} is already known in this session with another start or checkout`);
+		}
+		this.starts.set(runId, start);
+		this.checkouts.set(runId, checkout);
+	}
+
+	/**
 	 * Removes an in-place run's tree, /work/runs/<runId>, from the clone; when git cannot (the folder is not a worktree it
 	 * knows), the folder goes and git forgets any stale entry. removeWorktree takes only /work/trees.
 	 */

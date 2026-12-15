@@ -254,34 +254,73 @@ test("the run carries the record's sandboxRunId from the start", async () => {
 	await run.done;
 });
 
-/** A container that records the in-place calls it gets. */
-function inPlaceContainer(calls: string[]): Sandbox {
-	return {
+const START = "d".repeat(40);
+const RECORD = { sandboxRunId: "a1-0123abcd", sandboxStart: START, checkout: "/host/wt" };
+
+/**
+ * A container that records the in-place calls it gets and keeps starts and checkouts in memory as ContainerSandbox does:
+ * a finish with no start it knows (none given, none in memory) is refused, as in a new process.
+ */
+function inPlaceContainer(calls: string[]) {
+	const starts = new Map<string, string>();
+	const checkouts = new Map<string, string>();
+	const sandbox = {
 		mode: "container",
-		startInPlace: async (_mainRoot: string, _cwd: string, id: string) => (calls.push(`start ${id}`), `/work/runs/${id}/sub`),
-		finishInPlace: async (_mainRoot: string, id: string) => (calls.push(`finish ${id}`), [`Applied run ${id}'s changes.`]),
-		startOf: (id: string) => (id.startsWith("a1-") ? "d".repeat(40) : undefined),
-		checkoutOf: () => "/host/repo",
-	} as unknown as Sandbox;
+		startInPlace: async (mainRoot: string, _cwd: string, id: string) => {
+			calls.push(`start ${id}`);
+			starts.set(id, START);
+			checkouts.set(id, mainRoot);
+			return `/work/runs/${id}/sub`;
+		},
+		finishInPlace: async (mainRoot: string, id: string, start?: string) => {
+			const from = start ?? starts.get(id);
+			if (!from) return [`Could not bring run ${id}'s changes back: its start is not recorded in this session.`];
+			calls.push(`finish ${id} from ${from} into ${checkouts.get(id) ?? mainRoot}`);
+			return [`Applied run ${id}'s changes.`];
+		},
+		startOf: (id: string) => starts.get(id),
+		checkoutOf: (id: string) => checkouts.get(id),
+		adoptRun: (id: string, start: string, checkout: string) => {
+			calls.push(`adopt ${id}`);
+			starts.set(id, start);
+			checkouts.set(id, checkout);
+		},
+	};
+	return { sandbox: sandbox as unknown as Sandbox, starts };
 }
 
 test("a new in-place run gets a fresh sandbox run id and starts its tree", async () => {
 	const calls: string[] = [];
-	const place = await inPlaceRun(inPlaceContainer(calls), "/host/repo", "/host/repo/sub", "a1");
+	const place = await inPlaceRun(inPlaceContainer(calls).sandbox, "/host/repo", "/host/repo/sub", "a1");
 	assert.match(place.sandboxRunId, /^a1-[0-9a-f]{8}$/);
 	assert.equal(place.runCwd, `/work/runs/${place.sandboxRunId}/sub`);
 	assert.deepEqual(calls, [`start ${place.sandboxRunId}`]);
 	assert.deepEqual(await place.bringBack(), [`Applied run ${place.sandboxRunId}'s changes.`]);
 });
 
-test("a continued in-place run reuses its sandbox run id and tree and never calls startInPlace", async () => {
+test("a fake container with no start for a run refuses its finish, as a new process does", async () => {
+	const { sandbox } = inPlaceContainer([]);
+	assert.deepEqual(await sandbox.finishInPlace?.("/host/repo", "a1-0123abcd"), ["Could not bring run a1-0123abcd's changes back: its start is not recorded in this session."]);
+});
+
+test("a continued in-place run in a new process adopts its record, reuses its tree, never calls startInPlace, and brings its work back", async () => {
 	const calls: string[] = [];
-	const place = await inPlaceRun(inPlaceContainer(calls), "/host/repo", "/work/runs/a1-0123abcd/sub", "a1", "a1-0123abcd");
+	const place = await inPlaceRun(inPlaceContainer(calls).sandbox, "/host/repo", "/work/runs/a1-0123abcd/sub", "a1", RECORD);
 	assert.equal(place.sandboxRunId, "a1-0123abcd");
 	assert.equal(place.runCwd, "/work/runs/a1-0123abcd/sub");
-	assert.deepEqual(calls, [], "startInPlace would delete the run's refs");
+	assert.deepEqual(calls, ["adopt a1-0123abcd"], "startInPlace would delete the run's refs");
 	assert.deepEqual(await place.bringBack(), ["Applied run a1-0123abcd's changes."]);
-	assert.deepEqual(calls, ["finish a1-0123abcd"]);
+	assert.deepEqual(calls, ["adopt a1-0123abcd", `finish a1-0123abcd from ${START} into /host/wt`], "from the recorded start, into the recorded checkout");
 	// The recorded cwd must be in that run's own tree.
-	await assert.rejects(inPlaceRun(inPlaceContainer(calls), "/host/repo", "/work/runs/a2-0123abcd", "a1", "a1-0123abcd"), /not in run a1-0123abcd's tree/);
+	await assert.rejects(inPlaceRun(inPlaceContainer(calls).sandbox, "/host/repo", "/work/runs/a2-0123abcd", "a1", RECORD), /not in run a1-0123abcd's tree/);
+});
+
+test("a continued in-place run in the same process keeps the start the sandbox already has", async () => {
+	const calls: string[] = [];
+	const { sandbox, starts } = inPlaceContainer(calls);
+	// An applied finish moved this process's start past the one the record holds.
+	starts.set("a1-0123abcd", "e".repeat(40));
+	const place = await inPlaceRun(sandbox, "/host/repo", "/work/runs/a1-0123abcd", "a1", RECORD);
+	await place.bringBack();
+	assert.deepEqual(calls, [`finish a1-0123abcd from ${"e".repeat(40)} into /host/repo`], "no adopt: memory is as new as the record or newer");
 });

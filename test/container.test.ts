@@ -1855,6 +1855,54 @@ test("the host applies a run's lines as they are, whatever apply.whitespace says
 	}
 });
 
+test("a run a new process adopts from its record brings its work back to its checkout; after an applied finish the host's record wins", async () => {
+	const s = inPlace({ linked: true });
+	try {
+		const wt = s.session as string;
+		await s.sandbox.startInPlace(s.repo, wt, "l5-5555");
+		const start = s.sandbox.startOf("l5-5555") as string;
+		assert.equal(s.sandbox.checkoutOf("l5-5555"), wt);
+		writeFileSync(join(s.tree("l5-5555"), "x.txt"), "ex\n");
+
+		// A new process knows nothing of the run until it adopts the record.
+		const next = s.fresh();
+		assert.deepEqual(await next.finishInPlace(s.repo, "l5-5555"), ["Could not bring run l5-5555's changes back: its start is not recorded in this session. Its work is in the volume at /work/runs/l5-5555."]);
+		next.adoptRun("l5-5555", start, wt);
+		assert.deepEqual(await next.finishInPlace(s.repo, "l5-5555"), [`Applied run l5-5555's changes to ${wt} (1 file).`]);
+		assert.equal(readFileSync(join(wt, "x.txt"), "utf8"), "ex\n");
+		assert.ok(!existsSync(join(s.repo, "x.txt")), "into the recorded checkout, not the main one");
+		const first = s.must(wt, "rev-parse", "refs/pstack/runs/l5-5555").trim();
+
+		// Another process adopts the same record, whose start is now behind: the applied result is the base, so only the new edit comes.
+		writeFileSync(join(s.tree("l5-5555"), "y.txt"), "why\n");
+		const later = s.fresh();
+		later.adoptRun("l5-5555", start, wt);
+		assert.deepEqual(await later.finishInPlace(s.repo, "l5-5555"), [`Applied run l5-5555's changes to ${wt} (1 file).`]);
+		assert.equal(readFileSync(join(wt, "y.txt"), "utf8"), "why\n");
+		const second = s.must(wt, "rev-parse", "refs/pstack/runs/l5-5555").trim();
+		assert.equal(s.must(wt, "rev-parse", `${second}^`).trim(), first);
+		// Its memory moved on with the applied finish: the old start is refused now, the current one is taken again.
+		assert.throws(() => later.adoptRun("l5-5555", start, wt), /already known in this session/);
+		later.adoptRun("l5-5555", second, wt);
+	} finally {
+		s.done();
+	}
+});
+
+test("adoptRun refuses a bad run id, start or checkout, and another checkout for a run it knows", () => {
+	const sandbox = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: "" }), []));
+	const sha = "0123456789abcdef0123456789abcdef01234567";
+	assert.throws(() => sandbox.adoptRun("../a1", sha, "/host/repo"), { message: "../a1 is not a valid run id" });
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", sha.toUpperCase(), "/host/repo"), /is not a full commit id/);
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", "main", "/host/repo"), /is not a full commit id/);
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", sha, "repo"), { message: "repo is not an absolute path" });
+	sandbox.adoptRun("a1-0123abcd", sha, "/host/repo");
+	sandbox.adoptRun("a1-0123abcd", sha, "/host/repo");
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", sha, "/host/other"), /already known in this session/);
+	assert.equal(sandbox.startOf("a1-0123abcd"), sha);
+	assert.equal(sandbox.checkoutOf("a1-0123abcd"), "/host/repo");
+});
+
 test("a run id used again starts afresh: the old run's record is not its base", async () => {
 	const s = inPlace();
 	try {

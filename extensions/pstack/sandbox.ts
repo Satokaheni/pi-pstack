@@ -71,6 +71,8 @@ export interface Sandbox {
 	startOf?(runId: string): string | undefined;
 	/** A container's own: the host checkout that run's changes apply to. */
 	checkoutOf?(runId: string): string | undefined;
+	/** A container's own: takes back a run an earlier process started, from its recorded start and checkout. Throws with why. */
+	adoptRun?(runId: string, start: string, checkout: string): void;
 	/** A container's own: removes that run's tree, /work/runs/<runId>, from the volume. Rejects with why. */
 	removeRun?(runId: string): Promise<void>;
 	/** Where the run's Pi saves its session, as that Pi sees it. A path only: it makes nothing. */

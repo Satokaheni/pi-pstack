@@ -135,31 +135,43 @@ async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree): Prom
 	};
 }
 
+/** A container in-place run's record, enough to continue it: its id in the volume, its start and the host checkout. */
+export interface InPlaceRecord {
+	sandboxRunId: string;
+	sandboxStart: string;
+	checkout: string;
+}
+
 /**
  * Where a container in-place run works, and what brings its changes back to the checkout when it ends. A new run gets an
  * id of its own in the volume, which outlives the session and its run ids, and a tree made from the checkout. A continued
- * run (`sandboxRunId` given) works on in its own tree from its recorded `cwd`: startInPlace is never called for it, since
- * it deletes the run's refs.
+ * run works on in its own tree from its recorded `cwd`: startInPlace is never called for it, since it deletes the run's
+ * refs. A sandbox that does not know the run (a new process) adopts its recorded start and checkout; one that does keeps
+ * its own, which is as new or newer. Once a finish has applied, the host's record of it wins over either.
  */
 export async function inPlaceRun(
 	sandbox: Sandbox,
 	root: string,
 	cwd: string,
 	id: string,
-	sandboxRunId?: string,
+	continued?: InPlaceRecord,
 ): Promise<{ runCwd: string; sandboxRunId: string; bringBack: () => Promise<string[]> }> {
 	const start = sandbox.startInPlace?.bind(sandbox);
 	const finish = sandbox.finishInPlace?.bind(sandbox);
 	if (!start || !finish) throw new Error(OLD_SANDBOX_REASON);
 	let runId: string;
 	let runCwd: string;
-	if (sandboxRunId === undefined) {
+	if (continued === undefined) {
 		runId = `${id}-${randomBytes(4).toString("hex")}`;
 		runCwd = await start(root, cwd, runId);
 	} else {
-		const tree = `/work/runs/${sandboxRunId}`;
-		if (cwd !== tree && !cwd.startsWith(`${tree}/`)) throw new Error(`${cwd} is not in run ${sandboxRunId}'s tree`);
-		runId = sandboxRunId;
+		runId = continued.sandboxRunId;
+		const tree = `/work/runs/${runId}`;
+		if (cwd !== tree && !cwd.startsWith(`${tree}/`)) throw new Error(`${cwd} is not in run ${runId}'s tree`);
+		if (sandbox.startOf?.(runId) === undefined) {
+			if (!sandbox.adoptRun) throw new Error(OLD_SANDBOX_REASON);
+			sandbox.adoptRun(runId, continued.sandboxStart, continued.checkout);
+		}
 		runCwd = cwd;
 	}
 	const bringBack = async () => {
