@@ -11,7 +11,7 @@ import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult, IssueDraft } from "./results.ts";
 import { parseRole, type Role } from "./roles.ts";
-import { type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
+import { isSandboxPaused, type Sandbox, type Tree } from "./sandbox.ts";
 import { findStep } from "./steps.ts";
 import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
@@ -122,7 +122,7 @@ export class Effects {
 
 	/** The pause text when `error` is SandboxPaused: nothing ran, so nothing is recorded. Undefined for any other error. */
 	private pausedBy(error: unknown): string | undefined {
-		return error instanceof SandboxPaused ? (this.host.sandboxProblem() ?? error.message) : undefined;
+		return isSandboxPaused(error) ? (this.host.sandboxProblem() ?? error.message) : undefined;
 	}
 
 	private async once(story: string, kind: "run-tests" | "run-check" | "open-pr", work: () => Promise<string[]>): Promise<string[]> {
@@ -431,7 +431,7 @@ export class Effects {
 			await this.host.sandbox().exportBranch(this.host.mainRoot(), { branch: s.branch, dir: s.worktree }, s.startSha);
 			return undefined;
 		} catch (error) {
-			if (error instanceof SandboxPaused) throw error;
+			if (isSandboxPaused(error)) throw error;
 			return `Story ${id}: could not export branch ${s.branch} to the host repo: ${errorText(error).replace(/[.\s]*$/, "")}. It is exported again before its push.`;
 		}
 	}

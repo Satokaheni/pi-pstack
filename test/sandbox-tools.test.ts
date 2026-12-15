@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { createFindToolDefinition, createLsToolDefinition, createReadToolDefinition } from "@earendil-works/pi-coding-agent";
 import { streamExec } from "../extensions/pstack/engine.ts";
-import { SandboxPaused } from "../extensions/pstack/sandbox.ts";
-import { bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations } from "../extensions/pstack/sandbox-tools.ts";
+import { PausedSandbox } from "../extensions/pstack/isolation.ts";
+import { isSandboxPaused, PlainSandbox, SandboxPaused } from "../extensions/pstack/sandbox.ts";
+import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, type ToolContainer } from "../extensions/pstack/sandbox-tools.ts";
 import { CONTAINER, type ContainerCall, fakeContainer, type StreamReply } from "./wiring-helpers.ts";
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), "pstack-tools-")));
@@ -27,7 +28,8 @@ const ctx = (cwd: string) => ({ cwd }) as never;
 const textOf = (result: { content: { type: string; text?: string }[] }) => result.content.map((c) => c.text ?? `[${c.type}]`).join("\n");
 const run = (tool: { execute: (...args: never[]) => Promise<unknown> }, params: Record<string, unknown>, cwd: string) =>
 	(tool.execute as (...args: unknown[]) => Promise<{ content: { type: string; text?: string; data?: string }[] }>)("call", params, undefined, undefined, ctx(cwd));
-const runOf = (call: ContainerCall) => call.command[call.command.indexOf("/opt/pstack/sandbox/run-agent.sh") + 1];
+const runOf = (call: ContainerCall) => call.runId as string;
+const stopOf = (calls: string[][], runId: string) => calls.some((args) => args.join(" ") === `exec ${CONTAINER} /opt/pstack/sandbox/stop-agent.sh ${runId}`);
 
 test("streamExec streams stdout and stderr as they come, with no shell, and a kill by the signal is a null code", async () => {
 	const out: string[] = [];
@@ -64,8 +66,7 @@ test("orchestrator-mode bash runs in the container: bash -c through run-agent.sh
 		assert.deepEqual(chunks, ["hello\n", "warn\n"]);
 		const [call] = commands;
 		assert.equal(call.dir, "/src/sub");
-		assert.deepEqual(call.command.slice(0, 1), ["/opt/pstack/sandbox/run-agent.sh"]);
-		assert.deepEqual(call.command.slice(2), ["bash", "-c", "echo hello; ls ~/.claude"]);
+		assert.deepEqual(call.command, ["bash", "-c", "echo hello; ls ~/.claude"], "through run-agent.sh");
 		assert.match(runOf(call), /^[A-Za-z0-9._-]+$/);
 		// Names only on the command line; the values are the PSTACK_ ones, never the host's or Pi's environment.
 		assert.ok(call.envNames.includes("PSTACK_IN_SANDBOX") && call.envNames.includes("PSTACK_TEST_NAME"));
@@ -86,16 +87,15 @@ test("orchestrator-mode bash runs in the container: bash -c through run-agent.sh
 test("bash's abort and timeout stop the run's process group in the container, under the same run id", async () => {
 	const root = checkout();
 	const { sandbox, commands, calls } = fakeContainer({ mainRoot: root, stream: () => "hang" });
-	const stopOf = (runId: string) => calls.some((args) => args.join(" ") === `exec ${CONTAINER} /opt/pstack/sandbox/stop-agent.sh ${runId}`);
 
 	const abort = new AbortController();
 	const aborted = bashOperations(sandbox).exec("sleep 100", root, { onData: () => {}, signal: abort.signal });
 	setTimeout(() => abort.abort(), 20);
 	await assert.rejects(aborted, { message: "aborted" });
-	assert.ok(stopOf(runOf(commands[0])), "the abort ran stop-agent.sh for the run");
+	assert.ok(stopOf(calls, runOf(commands[0])), "the abort ran stop-agent.sh for the run");
 
 	await assert.rejects(bashOperations(sandbox).exec("sleep 100", root, { onData: () => {}, timeout: 0.05 }), { message: "timeout:0.05" });
-	assert.ok(stopOf(runOf(commands[1])), "the timeout ran stop-agent.sh for the run");
+	assert.ok(stopOf(calls, runOf(commands[1])), "the timeout ran stop-agent.sh for the run");
 	assert.notEqual(runOf(commands[0]), runOf(commands[1]));
 	assert.equal(sandbox.lost, false);
 });
@@ -227,7 +227,7 @@ test("grep runs rg in the container with -e and --, and formats and limits its m
 	assert.equal(text, "sub/a.ts:1: export const a = 1;\nnotes.txt:2: line two\nnotes.txt-3- more\n\n[2 matches limit reached. Use limit=4 for more, or refine pattern]");
 	const call = commands.find((c) => c.command.includes("rg")) as ContainerCall;
 	assert.equal(call.dir, "/src");
-	assert.deepEqual(call.command.slice(2), ["rg", "--no-config", "--json", "--line-number", "--color=never", "--hidden", "--ignore-case", "--fixed-strings", "-g", "*.ts", "--context", "1", "-e", "--pre=/bin/sh", "--", "."]);
+	assert.deepEqual(call.command, ["rg", "--no-config", "--json", "--line-number", "--color=never", "--hidden", "--ignore-case", "--fixed-strings", "-g", "*.ts", "--context", "1", "-e", "--pre=/bin/sh", "--", "."]);
 
 	// A file is searched by its container path, and shown by its name.
 	commands.length = 0;
@@ -259,4 +259,77 @@ test("grep stops rg in the container once the limit is proven, and an abort stop
 	reply = { stdout: `${match("./a", 1, "x")}\n${match("./a", 2, "x")}\n`, code: null };
 	assert.match(textOf(await run(grep, { pattern: "x", limit: 1 }, root)), /^a:1: x\n\n\[1 matches limit reached/);
 	assert.equal(stopped(), 2);
+});
+
+test("read, ls and find run through run-agent.sh: an abort stops the command in the container, and a timeout says so", async () => {
+	const root = checkout();
+	const { sandbox, commands, calls } = fakeContainer({ mainRoot: root, hang: (call) => call.command[0] === "base64" || call.command[0] === "node" });
+	// The operations get the call's signal, as index.ts makes them per call.
+	const tools = [
+		(signal: AbortSignal) => [createReadToolDefinition(root, { operations: readOperations(sandbox, signal) }), { path: "notes.txt" }] as const,
+		(signal: AbortSignal) => [createLsToolDefinition(root, { operations: lsOperations(sandbox, { signal }) }), {}] as const,
+	];
+	for (const make of tools) {
+		const abort = new AbortController();
+		const [tool, params] = make(abort.signal);
+		const pending = (tool.execute as (...a: unknown[]) => Promise<unknown>)("call", params, abort.signal, undefined, ctx(root));
+		setTimeout(() => abort.abort(), 20);
+		await assert.rejects(pending, /Operation aborted/);
+		const hung = commands.at(-1) as ContainerCall;
+		assert.ok(hung.runId, "the command ran through run-agent.sh");
+		// Pi's tool settles at once; the stop in the container follows.
+		for (let i = 0; i < 50 && !stopOf(calls, runOf(hung)); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.ok(stopOf(calls, runOf(hung)), `stop-agent.sh stopped ${hung.command[0]} in the container`);
+	}
+
+	// A timeout comes back as one, with the run stopped in the container.
+	calls.length = 0;
+	const timed = await sandbox.exec(["base64", "-w0", "--", "/src/notes.txt"], "/", { timeoutMs: 30 });
+	assert.equal(timed.timedOut, true);
+	assert.ok(stopOf(calls, runOf(commands.at(-1) as ContainerCall)));
+	const stub: ToolContainer = {
+		exec: async () => ({ code: null, stdout: "", stderr: "", truncated: false, aborted: false, timedOut: true }),
+		stream: async () => ({ code: 0, aborted: false, timedOut: false }),
+		toSandboxPath: (p: string) => sandbox.toSandboxPath(p),
+	};
+	await assert.rejects(readOperations(stub).access(join(root, "notes.txt")), { message: "test timed out in the container" });
+	await assert.rejects(findOperations(stub).glob("*", root, { ignore: [], limit: 5 }), { message: "rg timed out in the container" });
+});
+
+test("ls cuts the listing at its limit inside the container, sorted and without unstatable entries, as the built-in does", async () => {
+	const root = checkout();
+	for (const name of ["B.md", "a.md", "c.md"]) writeFileSync(join(root, "sub", "deep", name), "");
+	const { sandbox, commands } = fakeContainer({ mainRoot: root });
+	const ls = createLsToolDefinition(root, { operations: lsOperations(sandbox, { limit: 2 }) });
+	assert.equal(textOf(await run(ls, { path: "sub/deep", limit: 2 }, root)), "a.md\nB.md\n\n[2 entries limit reached. Use limit=4 for more]");
+	assert.deepEqual(commands[0].command.slice(-3), ["--", "/src/sub/deep", "2"]);
+	const exact = createLsToolDefinition(root, { operations: lsOperations(sandbox, { limit: 3 }) });
+	assert.equal(textOf(await run(exact, { path: "sub/deep", limit: 3 }, root)), "a.md\nB.md\nc.md", "exactly the limit shows no notice");
+});
+
+test("a sandbox is told by its shape, not its class, so a core made before a /reload still works", () => {
+	const root = checkout();
+	const { sandbox } = fakeContainer({ mainRoot: root });
+	// Another module load's ContainerSandbox: the same shape from a different class.
+	class OlderContainer {
+		readonly mode = "container";
+		exec = sandbox.exec.bind(sandbox);
+		stream = sandbox.stream.bind(sandbox);
+		toSandboxPath = sandbox.toSandboxPath.bind(sandbox);
+		status = () => "isolated: docker";
+	}
+	const older = new OlderContainer();
+	assert.equal(asToolContainer(older as never), older);
+	assert.equal(asToolContainer(sandbox), sandbox);
+	const plain = new PlainSandbox({} as never);
+	assert.equal(asToolContainer(plain), undefined, "a plain sandbox is refused");
+	assert.equal(asToolContainer({ ...plain, mode: "plain", exec: () => {}, stream: () => {}, toSandboxPath: () => "" } as never), undefined, "a plain mode is refused whatever it has");
+	assert.equal(asToolContainer(new PausedSandbox("paused")), undefined, "a paused sandbox has no exec");
+
+	class OlderPaused extends Error {
+		override name = "SandboxPaused";
+	}
+	assert.equal(isSandboxPaused(new OlderPaused("the engine stopped answering")), true);
+	assert.equal(isSandboxPaused(new SandboxPaused("x")), true);
+	assert.equal(isSandboxPaused(new Error("x")), false);
 });

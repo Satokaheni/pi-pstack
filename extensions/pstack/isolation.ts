@@ -10,6 +10,7 @@ import { buildContext, ensureImage, piVersion } from "./image.ts";
 import type { CommandResult, ToolOutput } from "./mechanics.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "./probe.ts";
 import { type PiLaunch, PlainSandbox, type Sandbox, type SandboxMode, SandboxPaused, type Tree } from "./sandbox.ts";
+import { REFUSED_WHEN_ISOLATED } from "./orchestrator-mode.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
 export interface Chosen {
@@ -65,9 +66,11 @@ function settingsPackages(settingsDir: string): string[] {
 
 /** Shuts down a container sandbox; never rejects, since a container already gone is the goal. */
 export async function shutdownSandbox(sandbox: Sandbox): Promise<void> {
-	if (!(sandbox instanceof ContainerSandbox)) return;
+	// By shape, not class: a core made before a /reload holds the older module's ContainerSandbox.
+	const shutdown = (sandbox as { shutdown?: unknown }).shutdown;
+	if (sandbox.mode !== "container" || typeof shutdown !== "function") return;
 	try {
-		await sandbox.shutdown();
+		await shutdown.call(sandbox);
 	} catch {
 		// The engine is gone, and the container with it.
 	}
@@ -188,7 +191,8 @@ export async function chooseSandbox(o: {
 			briefs: join(pstackDir, "briefs", name),
 			readOnly,
 			keys: apiKeys(o.home),
-			outside: o.config.orchestratorAllowTools,
+			// The status names allowed tools that run on the host; those refused in an isolated session do not run at all.
+			outside: o.config.orchestratorAllowTools.filter((tool) => !REFUSED_WHEN_ISOLATED.has(tool)),
 		};
 		const run = o.run ?? defaultExec;
 		sandbox = new ContainerSandbox(config, run, o.deps.now, o.home, o.deps.exec);

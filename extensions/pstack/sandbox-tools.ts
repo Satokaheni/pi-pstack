@@ -18,9 +18,9 @@ import {
 	truncateHead,
 	truncateLine,
 } from "@earendil-works/pi-coding-agent";
-import type { ContainerSandbox } from "./container.ts";
+import { type ContainerSandbox, firstLine } from "./container.ts";
 import { MAX_EXEC_OUTPUT } from "./engine.ts";
-import { pathUnder } from "./sandbox.ts";
+import { pathUnder, type Sandbox } from "./sandbox.ts";
 
 /** The container's own folders: a path the model gives under one of them passes through unchanged. */
 const MOUNTS = ["/work", "/src"];
@@ -31,15 +31,37 @@ const IMAGE_SNIFF_BYTES = 4100;
 // The built-in grep's defaults; truncateLine cuts at GREP_MAX_LINE_LENGTH.
 const GREP_DEFAULT_LIMIT = 100;
 const GREP_MAX_LINE_LENGTH = 500;
+// The built-in ls's default limit.
+const LS_DEFAULT_LIMIT = 500;
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-const firstLine = (text: string): string => text.trim().split(/\r?\n/)[0] ?? "";
+
+/** What the tools use of a container sandbox. */
+export type ToolContainer = Pick<ContainerSandbox, "exec" | "stream" | "toSandboxPath">;
+
+/**
+ * The sandbox as a ToolContainer, by shape rather than class: a /reload loads container.ts again, and a core made before
+ * it holds the older class's instances. Undefined for anything else, a plain or paused sandbox included.
+ */
+export function asToolContainer(sandbox: Sandbox): ToolContainer | undefined {
+	const s = sandbox as Partial<Record<keyof ToolContainer, unknown>>;
+	const shaped = typeof s.exec === "function" && typeof s.stream === "function" && typeof s.toSandboxPath === "function";
+	return sandbox.mode === "container" && shaped ? (sandbox as unknown as ToolContainer) : undefined;
+}
+
+/** A file tool's command: an abort or a timeout is reported as one, never as an exit code. */
+async function execTool(s: ToolContainer, command: string[], dir: string, signal: AbortSignal | undefined): ReturnType<ToolContainer["exec"]> {
+	const out = await s.exec(command, dir, { signal });
+	if (out.aborted) throw new Error("Operation aborted");
+	if (out.timedOut) throw new Error(`${command[0]} timed out in the container`);
+	return out;
+}
 
 /**
  * The container path for a path a tool resolved on the host (against its cwd, ~ expanded): the checkout maps to /src.
  * /work/... and /src/... pass through, as does what a Windows host makes of them (C:\work\...). Anything else throws
  * "<path> is outside the sandbox".
  */
-export function containerPath(s: ContainerSandbox, hostPath: string): string {
+export function containerPath(s: ToolContainer, hostPath: string): string {
 	try {
 		return s.toSandboxPath(hostPath);
 	} catch (outside) {
@@ -52,7 +74,7 @@ export function containerPath(s: ContainerSandbox, hostPath: string): string {
 }
 
 /** Where bash starts: the session's folder in the checkout, else the checkout itself. */
-function workDir(s: ContainerSandbox, cwd: string): string {
+function workDir(s: ToolContainer, cwd: string): string {
 	try {
 		return s.toSandboxPath(cwd);
 	} catch {
@@ -60,15 +82,20 @@ function workDir(s: ContainerSandbox, cwd: string): string {
 	}
 }
 
-/** A path the model gave, as Pi's own tools resolve it: a leading @ dropped, ~ expanded, relative to the tool's cwd. */
-function resolveToolPath(given: string, cwd: string): string {
-	const bare = given.replace(UNICODE_SPACES, " ").replace(/^@/, "");
+/**
+ * A path the model gave, as Pi's own tools resolve it: a leading @ dropped, a Git Bash drive path (/c/...) read as one on
+ * Windows, ~ expanded, relative to the tool's cwd.
+ */
+export function resolveToolPath(given: string, cwd: string): string {
+	let bare = given.replace(UNICODE_SPACES, " ").replace(/^@/, "");
+	const drive = process.platform === "win32" ? /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(bare) : null;
+	if (drive) bare = `${drive[1].toUpperCase()}:\\${(drive[2] ?? "").replaceAll("/", "\\")}`;
 	const expanded = bare === "~" || /^~[\\/]/.test(bare) ? path.join(homedir(), bare.slice(1)) : bare;
 	return path.resolve(cwd, expanded);
 }
 
 /** bash -c in the container, through run-agent.sh; an abort or the timeout stops its whole process group there. */
-export function bashOperations(s: ContainerSandbox): BashOperations {
+export function bashOperations(s: ToolContainer): BashOperations {
 	return {
 		// The host environment Pi offers is left out: stream() passes only the PSTACK_ names.
 		exec: async (command, cwd, { onData, signal, timeout }) => {
@@ -84,10 +111,10 @@ export function bashOperations(s: ContainerSandbox): BashOperations {
 }
 
 /** A file's bytes, as base64 through the engine's stdout, so images and binary files arrive intact. */
-async function readBytes(s: ContainerSandbox, hostPath: string): Promise<Buffer> {
-	const out = await s.exec(["base64", "-w0", "--", containerPath(s, hostPath)]);
+async function readBytes(s: ToolContainer, hostPath: string, signal: AbortSignal | undefined): Promise<Buffer> {
+	const out = await execTool(s, ["base64", "-w0", "--", containerPath(s, hostPath)], "/", signal);
 	if (out.code !== 0) throw new Error(`Could not read ${hostPath}: ${firstLine(out.stderr) || `exit ${out.code ?? "none"}`}`);
-	if (out.stdout.length >= MAX_EXEC_OUTPUT) throw new Error(`${hostPath} is over ${formatSize(MAX_READ_BYTES)}, more than read can bring out of the container. Use bash with sed or head.`);
+	if (out.truncated) throw new Error(`${hostPath} is over ${formatSize(MAX_READ_BYTES)}, more than read can bring out of the container. Use bash with sed or head.`);
 	return Buffer.from(out.stdout.trim(), "base64");
 }
 
@@ -103,20 +130,20 @@ async function imageType(data: Buffer): Promise<string | null | undefined> {
 	}
 }
 
-/** Made per tool call: the image check and the read share one copy of the file. */
-export function readOperations(s: ContainerSandbox): ReadOperations {
+/** Made per tool call, with its signal: the image check and the read share one copy of the file. */
+export function readOperations(s: ToolContainer, signal?: AbortSignal): ReadOperations {
 	const fetched = new Map<string, Promise<Buffer>>();
 	const bytes = (hostPath: string): Promise<Buffer> => {
 		let found = fetched.get(hostPath);
 		if (!found) {
-			found = readBytes(s, hostPath);
+			found = readBytes(s, hostPath, signal);
 			fetched.set(hostPath, found);
 		}
 		return found;
 	};
 	return {
 		access: async (hostPath) => {
-			const out = await s.exec(["test", "-r", containerPath(s, hostPath)]);
+			const out = await execTool(s, ["test", "-r", containerPath(s, hostPath)], "/", signal);
 			if (out.code !== 0) throw new Error(`File not found or not readable: ${hostPath}`);
 		},
 		readFile: bytes,
@@ -127,29 +154,36 @@ export function readOperations(s: ContainerSandbox): ReadOperations {
 interface Listing {
 	exists: boolean;
 	dir?: boolean;
-	/** Each entry's name and whether it is a folder; null when it cannot be stat'ed, as a broken link. */
-	entries?: [string, boolean | null][];
+	/** Each entry's name and whether it is a folder. */
+	entries?: [string, boolean][];
 	readError?: string;
 }
 
-/** One reply per listed folder: whether it exists, whether it is a folder, and its entries with their kinds. */
+/**
+ * One reply per listed folder: whether it exists, whether it is a folder, and its entries with their kinds. Entries that
+ * cannot be stat'ed are dropped and the rest sorted as the built-in ls does, then cut at the limit plus one, so the reply
+ * stays bounded and Pi can still tell that the limit cut the listing.
+ */
 const LS_SCRIPT = `const fs = require("fs"), path = require("path");
-const p = process.argv[1];
+const p = process.argv[1], limit = Number(process.argv[2]);
 let r;
 try { r = { exists: true, dir: fs.statSync(p).isDirectory() }; } catch { r = { exists: false }; }
 if (r.dir) {
 	try {
-		r.entries = fs.readdirSync(p).map((n) => { try { return [n, fs.statSync(path.join(p, n)).isDirectory()]; } catch { return [n, null]; } });
+		const kind = (d) => { if (!d.isSymbolicLink()) return d.isDirectory(); try { return fs.statSync(path.join(p, d.name)).isDirectory(); } catch { return null; } };
+		r.entries = fs.readdirSync(p, { withFileTypes: true }).map((d) => [d.name, kind(d)]).filter((e) => e[1] !== null)
+			.sort((a, b) => a[0].toLowerCase().localeCompare(b[0].toLowerCase())).slice(0, limit + 1);
 	} catch (e) { r.readError = e.message; }
 }
 process.stdout.write(JSON.stringify(r));`;
 
-/** Made per tool call: one exec lists the folder, and Pi's per-entry stats are answered from it. */
-export function lsOperations(s: ContainerSandbox): LsOperations {
+/** Made per tool call, with its limit and signal: one exec lists the folder, and Pi's per-entry stats are answered from it. */
+export function lsOperations(s: ToolContainer, o: { limit?: number; signal?: AbortSignal } = {}): LsOperations {
+	const limit = Math.max(1, Math.floor(o.limit ?? LS_DEFAULT_LIMIT));
 	const listings = new Map<string, Promise<Listing>>();
-	const kinds = new Map<string, boolean | null>();
+	const kinds = new Map<string, boolean>();
 	const fetch = async (hostPath: string): Promise<Listing> => {
-		const out = await s.exec(["node", "-e", LS_SCRIPT, "--", containerPath(s, hostPath)]);
+		const out = await execTool(s, ["node", "-e", LS_SCRIPT, "--", containerPath(s, hostPath), String(limit)], "/", o.signal);
 		let listing: Listing;
 		try {
 			if (out.code !== 0) throw new Error();
@@ -172,7 +206,6 @@ export function lsOperations(s: ContainerSandbox): LsOperations {
 		exists: async (hostPath) => (await list(hostPath)).exists,
 		stat: async (hostPath) => {
 			const known = kinds.get(hostPath);
-			if (known === null) throw new Error(`Cannot stat ${hostPath}`);
 			if (known !== undefined) return { isDirectory: () => known };
 			const listing = await list(hostPath);
 			if (!listing.exists) throw new Error(`Path not found: ${hostPath}`);
@@ -186,10 +219,10 @@ export function lsOperations(s: ContainerSandbox): LsOperations {
 	};
 }
 
-/** rg --files in the search folder, matched by the model's glob as the built-in find does; Pi applies the limit it asks for. */
-export function findOperations(s: ContainerSandbox): FindOperations {
+/** Made per tool call, with its signal: rg --files in the search folder, matched by the model's glob as the built-in find does. */
+export function findOperations(s: ToolContainer, signal?: AbortSignal): FindOperations {
 	return {
-		exists: async (hostPath) => (await s.exec(["test", "-e", containerPath(s, hostPath)])).code === 0,
+		exists: async (hostPath) => (await execTool(s, ["test", "-e", containerPath(s, hostPath)], "/", signal)).code === 0,
 		glob: async (pattern, cwd, { ignore, limit }) => {
 			// rg's paths never start with ./, so ./src/*.ts would find nothing.
 			const glob = pattern.replace(/^(?:\.\/)+/, "");
@@ -198,7 +231,7 @@ export function findOperations(s: ContainerSandbox): FindOperations {
 			if (glob === glob.toLowerCase()) args.push("--glob-case-insensitive");
 			// Each glob as -g's value, and -- before the folder, so nothing the model wrote reads as an rg flag.
 			args.push("-g", glob, ...ignore.flatMap((g) => ["-g", `!${g}`]), "--", ".");
-			const out = await s.exec(args, containerPath(s, cwd));
+			const out = await execTool(s, args, containerPath(s, cwd), signal);
 			const files = out.stdout
 				.split("\n")
 				.map((line) => line.replace(/\r$/, "").replace(/^\.\//, ""))
@@ -218,13 +251,13 @@ function rgText(data: { text?: unknown; bytes?: unknown } | undefined): string {
 }
 
 /** grep's execute: runs rg in the container with the tool's flags and returns rg's text output, truncated as the built-in does. */
-export function containerGrep(s: ContainerSandbox): ToolDefinition["execute"] {
+export function containerGrep(s: ToolContainer): ToolDefinition["execute"] {
 	return async (_toolCallId, params, signal, _onUpdate, ctx) => {
 		const { pattern, path: searchDir, glob, ignoreCase, literal, context, limit } = params as GrepToolInput;
 		if (signal?.aborted) throw new Error("Operation aborted");
 		const hostPath = resolveToolPath(searchDir || ".", ctx.cwd);
 		const searchPath = containerPath(s, hostPath);
-		const kind = await s.exec(["stat", "-L", "-c", "%F", "--", searchPath]);
+		const kind = await execTool(s, ["stat", "-L", "-c", "%F", "--", searchPath], "/", signal);
 		if (kind.code !== 0) throw new Error(`Path not found: ${hostPath}`);
 		const isDirectory = kind.stdout.trim() === "directory";
 		const contextValue = context && context > 0 ? Math.min(Math.floor(context), Number.MAX_SAFE_INTEGER) : 0;

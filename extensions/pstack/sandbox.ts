@@ -17,6 +17,9 @@ export class SandboxPaused extends Error {
 	override name = "SandboxPaused";
 }
 
+/** By name, not class: a /reload loads this module again, and a core made before it throws the older class. */
+export const isSandboxPaused = (error: unknown): error is SandboxPaused => error instanceof Error && error.name === "SandboxPaused";
+
 export interface Tree {
 	branch: string;
 	dir: string;

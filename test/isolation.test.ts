@@ -120,6 +120,14 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 	assert.ok(!calls.some((c) => c.args[0] === "rm"), "the container stays");
 });
 
+test("the status names only the allowed tools that run on the host, not those refused in an isolated session", async () => {
+	const w = world();
+	const config = { ...DEFAULT_WORKFLOW, orchestratorAllowTools: ["mcp_search", "edit", "write", "powershell"] };
+	const chosen = await chooseSandbox({ ...w, config, deps: deps(), run: engine([]) });
+	assert.equal(chosen.status, "isolated: docker (outside: mcp_search)");
+	assert.equal(chosen.sandbox.status(), "isolated: docker (outside: mcp_search)");
+});
+
 test("chooseSandbox falls back with 'not isolated: probe found <what>'", async () => {
 	const cases: [Reply, string][] = [
 		[{ code: 0, stdout: '{"found":["~/.ssh is readable","GH_TOKEN is set"]}' }, "not isolated: probe found ~/.ssh is readable, GH_TOKEN is set"],

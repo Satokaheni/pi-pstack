@@ -28,7 +28,6 @@ import {
 } from "./dashboard.ts";
 import { type Core, cores, PiLink } from "./core.ts";
 import { workflowBrief } from "./briefs.ts";
-import { ContainerSandbox } from "./container.ts";
 import { captureUserConfig, emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
@@ -39,13 +38,13 @@ import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
-import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, toolBlocked } from "./orchestrator-mode.ts";
+import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 import { PlainSandbox, type Sandbox } from "./sandbox.ts";
-import { bashOperations, containerGrep, findOperations, lsOperations, readOperations } from "./sandbox-tools.ts";
+import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
 import { DEFAULT_WORKFLOW, DUCK_STAGE, EPIC_PAUSED, loadWorkflow } from "./workflow.ts";
@@ -62,8 +61,7 @@ const REMOTE_REASON = "pstack never merges PRs or deletes remote branches; the u
 const ROLE_HELPER_REASON =
 	"A role subagent's task starts only a read-only helper, in this worktree, on the role's own model: it takes no model, role or worktree. Do the writing yourself.";
 const POWERSHELL_REASON = "use bash: in an isolated session the shell runs in a Linux container";
-/** Tools that would write the host's files: refused while the session is isolated, since nothing runs them in the container. */
-const HOST_WRITERS = new Set(["edit", "write"]);
+const OLD_CORE_REASON = "this session's orchestrator was made by an older pstack that cannot say where its tools run; restart Pi to use them";
 const HELPER_REASON =
 	"You are a read-only helper: you keep only read-only tools, and bash cannot change files. Report what you found; the orchestrator delegates changes.";
 
@@ -332,6 +330,17 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		dashboard?.refresh();
 	});
 
+	/**
+	 * Where the main session's own tools run now: undefined for the host, a sandbox, or why they cannot run. A core made by
+	 * an older pstack (before a /reload) has no toolSandbox, so with orchestrator mode on its tools are refused.
+	 */
+	const toolPlace = async (): Promise<Sandbox | string | undefined> => {
+		const orchestrator = core?.orchestrator;
+		if (!orchestrator?.mode) return undefined;
+		if (typeof orchestrator.toolSandbox !== "function") return OLD_CORE_REASON;
+		return orchestrator.toolSandbox();
+	};
+
 	pi.on("tool_call", async (event, ctx) => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
 		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
@@ -352,8 +361,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		}
 		const blocked = core?.orchestrator.toolCall(event);
 		if (blocked) return blocked;
-		// A core made by an older pstack (before a /reload) has no toolSandbox.
-		if (HOST_WRITERS.has(event.toolName) && (await core?.orchestrator.toolSandbox?.()) !== undefined) {
+		// powershell refuses in its own execute, with the way to go instead.
+		if (event.toolName !== "powershell" && REFUSED_WHEN_ISOLATED.has(event.toolName) && (await toolPlace()) !== undefined) {
 			return { block: true, reason: `${event.toolName} is not available in an isolated session` };
 		}
 		return undefined;
@@ -365,12 +374,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			core?.orchestrator.mode ? { ...context, env: withoutCredentials(context.env, emptyGhConfigDir(deps.home)) } : context;
 		// In orchestrator mode the tools run where the epic's (or the session's) container is, asked at each call: undefined
 		// is the host. A pause, or requireIsolation with no container, refuses the call; it never falls back to the host.
-		const container = async (tool: string): Promise<ContainerSandbox | undefined> => {
-			// A core made by an older pstack (before a /reload) has no toolSandbox.
-			const where = await core?.orchestrator.toolSandbox?.();
+		const container = async (tool: string): Promise<ToolContainer | undefined> => {
+			const where = await toolPlace();
 			if (where === undefined) return undefined;
 			if (typeof where === "string") throw new Error(where);
-			if (where instanceof ContainerSandbox) return where;
+			const found = asToolContainer(where);
+			if (found) return found;
 			throw new Error(`${tool} cannot run in this session's sandbox (${where.status()})`);
 		};
 		const bash = createBashToolDefinition(process.cwd());
@@ -402,8 +411,10 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			defaultActive: false,
 			execute: async (id, params, signal, onUpdate, ctx) => {
 				const sandbox = await container("read");
+				// Refused before Pi resolves it, so Pi never asks the host whether a path outside the sandbox exists.
+				if (sandbox) containerPath(sandbox, resolveToolPath(String(params.path ?? ""), ctx.cwd));
 				const autoResizeImages = pi.getSettings?.()?.images?.autoResize ?? true;
-				const live = createReadToolDefinition(ctx.cwd, { autoResizeImages, operations: sandbox ? readOperations(sandbox) : undefined });
+				const live = createReadToolDefinition(ctx.cwd, { autoResizeImages, operations: sandbox ? readOperations(sandbox, signal) : undefined });
 				return live.execute(id, params, signal, onUpdate, ctx);
 			},
 		});
@@ -423,7 +434,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			defaultActive: false,
 			execute: async (id, params, signal, onUpdate, ctx) => {
 				const sandbox = await container("find");
-				return createFindToolDefinition(ctx.cwd, sandbox ? { operations: findOperations(sandbox) } : undefined).execute(id, params, signal, onUpdate, ctx);
+				return createFindToolDefinition(ctx.cwd, sandbox ? { operations: findOperations(sandbox, signal) } : undefined).execute(id, params, signal, onUpdate, ctx);
 			},
 		});
 		const ls = createLsToolDefinition(process.cwd());
@@ -432,7 +443,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			defaultActive: false,
 			execute: async (id, params, signal, onUpdate, ctx) => {
 				const sandbox = await container("ls");
-				return createLsToolDefinition(ctx.cwd, sandbox ? { operations: lsOperations(sandbox) } : undefined).execute(id, params, signal, onUpdate, ctx);
+				return createLsToolDefinition(ctx.cwd, sandbox ? { operations: lsOperations(sandbox, { limit: params.limit, signal }) } : undefined).execute(id, params, signal, onUpdate, ctx);
 			},
 		});
 	}

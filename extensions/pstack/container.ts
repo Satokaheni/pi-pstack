@@ -67,7 +67,7 @@ const TOOL_TIMEOUT_MS = 120_000;
 // An engine restart removes the container, so a start is trusted this long and then checked again.
 const RECHECK_MS = 10_000;
 const SHUT_DOWN = "the sandbox is shut down";
-const firstLine = (text: string): string => text.trim().split(/\r?\n/)[0];
+export const firstLine = (text: string): string => text.trim().split(/\r?\n/)[0];
 
 export function repoHash(mainRoot: string): string {
 	return createHash("sha256").update(realpathSync(mainRoot)).digest("hex").slice(0, 12);
@@ -352,26 +352,61 @@ export class ContainerSandbox implements Sandbox {
 		return { code: timedOut ? null : out.code, output: `${out.stdout}${out.stderr ?? ""}`.slice(-MAX_OUTPUT), timedOut };
 	}
 
-	/** A file tool's command, as argv with no shell and no environment. A failed exit is a result; a lost engine throws SandboxPaused. */
-	async exec(command: string[], dir = "/"): Promise<{ code: number | null; stdout: string; stderr: string }> {
-		await this.ready();
-		const out = await this.engineCall(execArgs(this.c, { dir, env: {}, interactive: false }, command), TOOL_TIMEOUT_MS);
-		return { code: out.code, stdout: out.stdout, stderr: out.stderr ?? "" };
+	/**
+	 * A file tool's command (test, base64, the listing script, rg --files), as argv with no shell and no environment.
+	 * Stdout keeps its first MAX_EXEC_OUTPUT bytes; `truncated` says more came. Aborts and times out as stream does.
+	 */
+	async exec(
+		command: string[],
+		dir = "/",
+		o: { signal?: AbortSignal; timeoutMs?: number } = {},
+	): Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean; aborted: boolean; timedOut: boolean }> {
+		const out: Buffer[] = [];
+		const err: Buffer[] = [];
+		let kept = 0;
+		let truncated = false;
+		const onData = (data: Buffer) => {
+			const room = MAX_EXEC_OUTPUT - kept;
+			if (data.length > room) truncated = true;
+			if (room <= 0) return;
+			const part = data.length > room ? data.subarray(0, room) : data;
+			out.push(part);
+			kept += part.length;
+		};
+		let errKept = 0;
+		const onStderr = (data: Buffer) => {
+			if (errKept >= MAX_OUTPUT) return;
+			err.push(data);
+			errKept += data.length;
+		};
+		const ran = await this.runInContainer(command, dir, {}, { onData, onStderr, signal: o.signal, timeoutMs: o.timeoutMs ?? TOOL_TIMEOUT_MS });
+		return { ...ran, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8"), truncated };
 	}
 
 	/**
-	 * A command whose output streams to `onData` (stderr to `onStderr` when given), run through run-agent.sh so an abort
-	 * or the timeout stops its whole group in the container. A failed exit is confirmed by an inspect, as engineCall does.
+	 * A command whose output streams to `onData` (stderr to `onStderr` when given): the main session's bash and grep.
+	 * It gets the PSTACK_ names only; it calls no model, so no API key.
 	 */
-	async stream(
+	stream(
 		command: string[],
 		dir: string,
 		o: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeoutMs?: number },
 	): Promise<{ code: number | null; aborted: boolean; timedOut: boolean }> {
+		return this.runInContainer(command, dir, sandboxEnv(process.env, {}), o);
+	}
+
+	/**
+	 * Runs through run-agent.sh, so an abort or the timeout stops the command's whole group in the container, not only the
+	 * engine client. A failed exit is confirmed by an inspect, as engineCall does.
+	 */
+	private async runInContainer(
+		command: string[],
+		dir: string,
+		env: Record<string, string>,
+		o: { onData: (data: Buffer) => void; onStderr?: (data: Buffer) => void; signal?: AbortSignal; timeoutMs?: number },
+	): Promise<{ code: number | null; aborted: boolean; timedOut: boolean }> {
 		await this.ready();
 		const runId = `tool-${randomBytes(8).toString("hex")}`;
-		// The main session's commands call no model, so they get no API key; nothing else of the host's environment goes in.
-		const env = sandboxEnv(process.env, {});
 		const stop = new AbortController();
 		let timedOut = false;
 		const onAbort = () => stop.abort();

@@ -48,7 +48,7 @@ import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts"
 import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
-import { PlainSandbox, type Sandbox, SandboxPaused } from "./sandbox.ts";
+import { isSandboxPaused, PlainSandbox, type Sandbox, SandboxPaused } from "./sandbox.ts";
 import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 import { ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
@@ -191,13 +191,16 @@ export class Orchestrator {
 
 	/**
 	 * Where the main session's own tools (bash, read, grep, find, ls) run now: a container sandbox, undefined for the host,
-	 * or why they cannot run. Asked per call, since a pause or /isolation changes it. Only orchestrator mode off, or a plain
-	 * epic and session without requireIsolation, leaves them on the host; a paused container epic refuses them.
+	 * or why they cannot run. Asked per call, since a pause or /isolation changes it. A container epic's paused sandbox
+	 * refuses them; a plain epic keeps them on the host unless requireIsolation refuses it; with no epic, the session's.
 	 */
 	async toolSandbox(): Promise<Sandbox | string | undefined> {
 		if (!this.mode) return undefined;
 		const own = await this.ownSandbox();
-		if (this.epic && this.epic.phase !== "done" && this.epic.isolation === "container") return this.sandboxProblem() ?? this.sandbox();
+		const epic = this.epic && this.epic.phase !== "done" ? this.epic : undefined;
+		if (epic?.isolation === "container") return this.sandboxProblem() ?? this.sandbox();
+		// A plain epic's work is on the host, so its tools stay there; under requireIsolation it is refused.
+		if (epic) return this.config.requireIsolation ? this.sandboxProblem() : undefined;
 		return typeof own === "string" || own.mode === "container" ? own : undefined;
 	}
 
@@ -623,7 +626,7 @@ export class Orchestrator {
 			try {
 				worktree = await this.effects.makeWorktree(story, s, id);
 			} catch (error) {
-				if (error instanceof SandboxPaused) return this.sandboxProblem() ?? error.message;
+				if (isSandboxPaused(error)) return this.sandboxProblem() ?? error.message;
 				return `Could not create the worktree for story ${story}: ${errorText(error)}`;
 			}
 			made = worktree;
@@ -638,7 +641,7 @@ export class Orchestrator {
 			if (findStep(this.epic.steps, stage)?.kind === "proof" && story !== undefined) mkdirSync(join(epicDir(root, this.epic.slug), "proof", story), { recursive: true });
 			await sandbox.seedEpic(root, this.epic.slug);
 		} catch (error) {
-			if (error instanceof SandboxPaused) return giveUp(this.sandboxProblem() ?? error.message);
+			if (isSandboxPaused(error)) return giveUp(this.sandboxProblem() ?? error.message);
 			return giveUp(`Could not copy the epic folder into the sandbox: ${errorText(error)}`);
 		}
 		// A run that ended while git or the sandbox worked may have changed the epic (a dependency dropped, say), or the engine may be gone.
@@ -724,7 +727,7 @@ export class Orchestrator {
 		try {
 			step = await this.recordChecked(run, meta, lines, (found) => (blockers = found));
 		} catch (error) {
-			if (!(error instanceof SandboxPaused)) throw error;
+			if (!isSandboxPaused(error)) throw error;
 			// The sandbox went away: what the run did cannot be copied, rerun or checked, so it counts for nothing.
 			blockers = [];
 			step = recordPaused(this.epic, stage, story, run.id, this.sandboxProblem() ?? error.message);
@@ -762,7 +765,7 @@ export class Orchestrator {
 		try {
 			lines.push(...(await this.sandbox().syncEpic(this.mainRoot as string, epic().slug)));
 		} catch (error) {
-			if (error instanceof SandboxPaused) throw error;
+			if (isSandboxPaused(error)) throw error;
 			lines.push(`Could not copy the epic folder out of the sandbox: ${errorText(error)}`);
 		}
 		const { stage, story, role } = meta;

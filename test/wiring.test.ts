@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { detectTestCommand, resolveTestCommand } from "../extensions/pstack/briefs.ts";
 import { ContainerSandbox } from "../extensions/pstack/container.ts";
+import { cores } from "../extensions/pstack/core.ts";
 import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
 import type { Chosen } from "../extensions/pstack/isolation.ts";
 import type { CommandResult, ToolOutput } from "../extensions/pstack/mechanics.ts";
@@ -1262,8 +1263,8 @@ test("orchestrator-mode bash runs in the container", async () => {
 	assert.match(await tool("bash", { command: "cat ~/.claude/.env" }), /ran in the container/);
 	assert.equal(box.commands.length, 1);
 	assert.equal(box.commands[0].dir, "/src");
-	assert.deepEqual(box.commands[0].command.slice(2), ["bash", "-c", "cat ~/.claude/.env"]);
-	assert.equal(box.commands[0].command[0], "/opt/pstack/sandbox/run-agent.sh");
+	assert.deepEqual(box.commands[0].command, ["bash", "-c", "cat ~/.claude/.env"]);
+	assert.ok(box.commands[0].runId, "through run-agent.sh");
 });
 
 test("read and ls map host paths under the checkout to /src", async () => {
@@ -1277,7 +1278,8 @@ test("read and ls map host paths under the checkout to /src", async () => {
 	assert.equal(await tool("find", { pattern: "*.md" }), "README.md");
 	assert.deepEqual(
 		box.commands.map((c) => c.command.at(-1)),
-		["/src/README.md", "/src/README.md", "/src/README.md", "/src/README.md", "/src", "/src", "."],
+		// read twice (test -r, base64), ls (its limit last), find (test -e, rg).
+		["/src/README.md", "/src/README.md", "/src/README.md", "/src/README.md", "500", "/src", "."],
 	);
 });
 
@@ -1368,5 +1370,59 @@ test("in an isolated session powershell is refused for bash, and edit and write 
 	}
 	await command("orchestrator", "off");
 	assert.equal(await emit("tool_call", { type: "tool_call", toolName: "edit", toolCallId: "t2", input: { path: "README.md" } }, ctx), undefined);
+	assert.deepEqual(box.calls, []);
+});
+
+/** workflow.json for these tests: edit and write allowed in orchestrator mode, so only isolation can refuse them. */
+function allowWriters(extra: Record<string, unknown> = {}): void {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), JSON.stringify({ orchestratorAllowTools: ["edit", "write"], ...extra }));
+}
+
+test("a plain epic keeps the orchestrator's tools on the host, even with a session container", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	allowWriters();
+	saveSmall({ stage: "impl", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const { start, tool, emit, ctx } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	assert.equal(await tool("read", { path: "README.md" }), README);
+	assert.match(await tool("bash", { command: "echo on-the-host" }), /on-the-host/);
+	assert.equal(await emit("tool_call", { type: "tool_call", toolName: "edit", toolCallId: "t1", input: { path: "README.md" } }, ctx), undefined);
+	assert.deepEqual(box.calls, [], "the container was never asked");
+});
+
+test("a plain epic under requireIsolation refuses the tools, even with a session container", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	allowWriters({ requireIsolation: true });
+	saveSmall({ stage: "impl", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const { start, tool, emit, ctx } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	await assert.rejects(tool("read", { path: "README.md" }), { message: PLAIN_REFUSED });
+	await assert.rejects(tool("bash", { command: "ls" }), { message: PLAIN_REFUSED });
+	assert.deepEqual(await emit("tool_call", { type: "tool_call", toolName: "write", toolCallId: "t1", input: { path: "x" } }, ctx), {
+		block: true,
+		reason: "write is not available in an isolated session",
+	});
+	assert.deepEqual(box.calls, []);
+});
+
+test("a core made before a /reload, which cannot say where its tools run, refuses them in orchestrator mode", async () => {
+	writeFileSync(join(dirs.repo, "README.md"), README);
+	allowWriters();
+	const box = fakeContainer({ mainRoot: dirs.repo });
+	const { start, tool, emit, ctx, command } = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(box.sandbox) } });
+	await start();
+	const orchestrator = cores().get(dirs.repo)?.orchestrator as unknown as Record<string, unknown>;
+	orchestrator.toolSandbox = undefined;
+	await assert.rejects(tool("read", { path: "README.md" }), /older pstack/);
+	await assert.rejects(tool("ls", {}), /older pstack/);
+	assert.deepEqual(await emit("tool_call", { type: "tool_call", toolName: "edit", toolCallId: "t1", input: { path: "x" } }, ctx), {
+		block: true,
+		reason: "edit is not available in an isolated session",
+	});
+	await command("orchestrator", "off");
+	assert.equal(await tool("read", { path: "README.md" }), README, "orchestrator mode off keeps the host's tools");
 	assert.deepEqual(box.calls, []);
 });
