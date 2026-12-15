@@ -10,6 +10,10 @@ import { after, test } from "node:test";
 
 const dir = mkdtempSync(join(tmpdir(), "pstack-trusted-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
+// A temp folder of its own: test files run in parallel, and another file's hooks folders would change the counts below.
+const temp = join(dir, "tmp");
+mkdirSync(temp);
+for (const name of ["TEMP", "TMP", "TMPDIR"]) process.env[name] = temp;
 // A home of its own: nothing here touches the user's real ~/.gitconfig, ~/.ssh or gh config.
 const home = join(dir, "home");
 mkdirSync(join(home, ".ssh"), { recursive: true });
