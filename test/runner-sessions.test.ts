@@ -51,6 +51,23 @@ const options = (sandbox: Sandbox, over: Partial<SpawnOptions> = {}): SpawnOptio
 const toolLine = (n: number) => JSON.stringify({ type: "tool_execution_start", toolName: "read", toolCallId: `t${n}`, args: { path: `f${n}.ts` } });
 const prints = (...lines: string[]) => `process.stdout.write(${JSON.stringify(lines.map((l) => `${l}\n`).join(""))})`;
 
+test("text that is not ASCII survives a pipe chunk that ends inside a character", async () => {
+	const text = "café 日本 🦆";
+	const line = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } });
+	// Each stream in two writes, the first ending after the first byte of the é.
+	const script = `
+		const send = (stream, text) => {
+			const bytes = Buffer.from(text);
+			const cut = bytes.indexOf("é") + 1;
+			stream.write(bytes.subarray(0, cut), () => setTimeout(() => stream.write(bytes.subarray(cut)), 100));
+		};
+		send(process.stdout, ${JSON.stringify(`${line}\n`)});
+		send(process.stderr, ${JSON.stringify(text)});`;
+	const run = await new SubagentManager(() => {}).start("a1", options(scriptSandbox(script))).done;
+	assert.equal(run.output, text);
+	assert.equal(run.stderr, text);
+});
+
 test("the runner passes --session with the run's session file and never --no-session", async () => {
 	const launched: Launched[] = [];
 	const manager = new SubagentManager(() => {});

@@ -598,14 +598,15 @@ export class SubagentManager {
 			},
 		);
 
-		child.stdout?.on("data", (chunk: Buffer) => {
-			const lines = chunk.toString().split("\n");
+		// setEncoding keeps a character that a chunk ends inside for the next one.
+		child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+			const lines = chunk.split("\n");
 			lines[0] = buffer + lines[0];
 			buffer = lines.pop() ?? "";
 			for (const line of lines) events.handle(line);
 		});
-		child.stderr?.on("data", (chunk: Buffer) => {
-			run.stderr = (run.stderr + chunk.toString()).slice(-8000);
+		child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+			run.stderr = (run.stderr + chunk).slice(-8000);
 		});
 
 		let over = false;
