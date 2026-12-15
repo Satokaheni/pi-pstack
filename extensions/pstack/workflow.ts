@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { DEFAULT_LIMITS } from "./guards.ts";
 import { DEFAULT_STEPS, type Steps, workflowProblems } from "./steps.ts";
 
 /** The rubber duck's stage: outside the epic, never gated by approval, no loop. */
@@ -47,6 +48,8 @@ const WorkflowFileSchema = Type.Object({
 	testCommand: Type.String(),
 	sandboxes: Type.Record(Type.String(), Type.Array(Type.String())),
 	lessonsPerBrief: Type.Integer({ minimum: 0 }),
+	/** The most turns and US dollars one subagent may use before pstack stops it; 0 is no limit. */
+	subagentLimits: Type.Object({ turns: Type.Integer({ minimum: 0 }), cost: Type.Number({ minimum: 0 }) }, { additionalProperties: false }),
 	/** Extra tools the orchestrator may use besides its read-only set, such as read-only MCP tools. */
 	orchestratorAllowTools: Type.Array(Type.String()),
 	/** The orchestrator's provider to the rubber duck role from another model family. */
@@ -70,6 +73,7 @@ const DEFAULT_FILE: WorkflowFile = {
 	testCommand: "detect",
 	sandboxes: {},
 	lessonsPerBrief: 10,
+	subagentLimits: { ...DEFAULT_LIMITS },
 	orchestratorAllowTools: [],
 	rubberDuck: { anthropic: "rubber-duck-openai", openai: "rubber-duck-anthropic" },
 	requireIsolation: false,

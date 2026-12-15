@@ -1,5 +1,6 @@
 // Deep research: which tools its personas get, what a researcher may read, the lookup of a finished report, the notes a prompt carries and the report file.
-import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseFrontmatter } from "./frontmatter.ts";
 import { slugify, type SubagentRun } from "./runner.ts";
@@ -178,10 +179,10 @@ export function nextStep(run: SubagentRun, answer: boolean): string | undefined 
 /** Windows paths differ in letter case between the same folder's spellings. */
 const samePlace = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
 
-/** Throws when a folder on the way to the research folder exists and is not where it should be under the real root. */
-function assertInRoot(root: string, realRoot: string, folder: string): void {
-	for (let i = 1; i <= RESEARCH_PARTS.length; i++) {
-		const parts = RESEARCH_PARTS.slice(0, i);
+/** Throws when a folder on the way to `folder`, its parts under the root, exists and is not where it should be under the real root. */
+function assertInRoot(root: string, realRoot: string, folder: string, folderParts: readonly string[]): void {
+	for (let i = 1; i <= folderParts.length; i++) {
+		const parts = folderParts.slice(0, i);
 		const here = join(root, ...parts);
 		try {
 			lstatSync(here);
@@ -198,14 +199,33 @@ function assertInRoot(root: string, realRoot: string, folder: string): void {
 	}
 }
 
-/** Writes the report under `root`/.pi/pstack/research as `<UTC date>-<slug>.md`, never over a file; returns the path. */
-export function saveReport(root: string, title: string, report: string, now: number): string {
-	const folder = join(root, ...RESEARCH_PARTS);
+/** Makes the folder with these parts under the root, and returns it. Throws rather than follow a link out of the root. */
+function folderUnder(root: string, parts: readonly string[]): string {
+	const folder = join(root, ...parts);
 	const realRoot = realpathSync.native(root);
 	// Before anything is created through a link, and again after, in case another process made the link meanwhile.
-	assertInRoot(root, realRoot, folder);
+	assertInRoot(root, realRoot, folder, parts);
 	mkdirSync(folder, { recursive: true });
-	assertInRoot(root, realRoot, folder);
+	assertInRoot(root, realRoot, folder, parts);
+	return folder;
+}
+
+/**
+ * Writes a run's whole report, for an agent that was shown only its start; returns the path. Under `root` it replaces
+ * the run's earlier report. A subagent has no root to keep files in: its helpers' reports go to a new temp folder.
+ */
+export function keepReport(root: string | undefined, id: string, report: string): string {
+	const folder = root === undefined ? mkdtempSync(join(tmpdir(), "pstack-report-")) : folderUnder(root, [".pi", "pstack", "reports"]);
+	const file = join(folder, `${id}.md`);
+	// The entry itself goes, so a link there is never written through.
+	rmSync(file, { force: true });
+	writeFileSync(file, report, { flag: "wx" });
+	return file;
+}
+
+/** Writes the report under `root`/.pi/pstack/research as `<UTC date>-<slug>.md`, never over a file; returns the path. */
+export function saveReport(root: string, title: string, report: string, now: number): string {
+	const folder = folderUnder(root, RESEARCH_PARTS);
 	const slug = /[a-z0-9]/.test(title.toLowerCase()) ? slugify(title).replace(/-+$/, "") : "report";
 	const stem = `${new Date(now).toISOString().slice(0, 10)}-${slug}`;
 	for (let n = 1; ; n++) {

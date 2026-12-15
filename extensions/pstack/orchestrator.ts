@@ -419,6 +419,18 @@ export class Orchestrator {
 		return { config: this.config, roles };
 	}
 
+	private lastLimits = DEFAULT_WORKFLOW.subagentLimits;
+
+	/** The limits on a subagent started now. A workflow.json that does not load keeps those last read. */
+	subagentLimits(): WorkflowConfig["subagentLimits"] {
+		try {
+			this.lastLimits = loadWorkflow(this.dirs(), { stepRules: false }).subagentLimits;
+		} catch {
+			// What is wrong with the file is said where its steps are read.
+		}
+		return this.lastLimits;
+	}
+
 	/** The settings last read, to tell the user what changed. */
 	private lastSettings: Map<string, string> | undefined;
 
@@ -426,6 +438,7 @@ export class Orchestrator {
 		const now = new Map<string, string>([
 			["autoMode", String(this.config.autoMode)],
 			["orchestratorAllowTools", `[${this.config.orchestratorAllowTools.join(", ")}]`],
+			["subagentLimits", `${this.config.subagentLimits.turns} turns, $${this.config.subagentLimits.cost}`],
 		]);
 		for (const [name, role] of roles) now.set(`role ${name}`, `${role.model}${role.thinking ? `:${role.thinking}` : ""}${role.readonly ? " readonly" : ""}`);
 		const before = this.lastSettings;

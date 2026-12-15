@@ -15,6 +15,8 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	getAgentDir,
+	type ToolCallEvent,
+	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -44,10 +46,11 @@ import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import type { Board } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
+import { limitsFromEnv, RepeatCalls } from "./guards.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, restrictedTools, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
-import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, nextStep, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
+import { cloneLinksAsFiles, finishedReport, keepReport, limitedTools, localPaths, nextStep, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -129,7 +132,8 @@ function modelRules(): { file: string; text: string } | undefined {
 	return undefined;
 }
 
-function report(run: SubagentRun): string {
+/** The run's outcome, and `output` as its report. */
+function reportOf(run: SubagentRun, output: string): string {
 	const elapsed = formatElapsed((run.endedAt ?? Date.now()) - run.startedAt);
 	const lines = [
 		`Subagent ${run.id} "${run.label}" (${run.agent}) is ${run.status} after ${elapsed}, ${run.turns} turns, ${formatCost(run.cost)}, model ${shortModel(run.model, run.thinking) || "default"}.`,
@@ -141,9 +145,24 @@ function report(run: SubagentRun): string {
 		if (run.error) lines.push(`Error: ${run.error}`);
 		if (run.stderr.trim()) lines.push(`stderr (tail):\n${run.stderr.trim().slice(-2000)}`);
 	}
-	const output = run.output || "(no report)";
-	lines.push("", "Report:", output.length > REPORT_CAP ? `${output.slice(0, REPORT_CAP)}\n[report truncated]` : output);
+	lines.push("", "Report:", output);
 	return lines.join("\n");
+}
+
+/** For the user: the run's whole report. */
+const wholeReport = (run: SubagentRun): string => reportOf(run, run.output || "(no report)");
+
+/** For an agent: a long report is cut, and the rest is in a file under `root` (a temp folder without one). */
+function report(run: SubagentRun, root: string | undefined): string {
+	if (run.output.length <= REPORT_CAP) return wholeReport(run);
+	let rest: string;
+	try {
+		rest = `The whole report is in ${keepReport(root, run.id, run.output)}; read the rest there if you need it.`;
+	} catch (error) {
+		rest = `The rest could not be saved: ${errorText(error)}`;
+	}
+	const count = (n: number) => n.toLocaleString("en-US");
+	return reportOf(run, `${run.output.slice(0, REPORT_CAP)}\n[pstack: this is the first ${count(REPORT_CAP)} of ${count(run.output.length)} characters. ${rest}]`);
 }
 
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
@@ -230,19 +249,24 @@ export async function inPlaceRun(
 	return { runCwd, sandboxRunId: runId, bringBack };
 }
 
+/** What the main session can do with its own run that a limit stopped. */
+const afterLimit = (id: string): string =>
+	`pstack: its conversation is saved. If it was getting somewhere, call task with followUp "${id}" to let it go on or to ask for what it has; it then gets the full limits again. If it was going round in circles, start a new task that is smaller or clearer instead.`;
+
 /**
  * A run's report, with what came back to the host once it ended (done, failed or stopped); its record then says so.
  * `answer`: the run answered a follow-up.
  */
 async function reportWith(core: Core | undefined, finished: SubagentRun, bringBack?: () => Promise<BroughtBack>, answer = false): Promise<string> {
 	// Only the main session, which has a core, has save_report.
-	const next = core ? nextStep(finished, answer) : undefined;
+	const next = core ? (finished.limited ? afterLimit(finished.id) : nextStep(finished, answer)) : undefined;
+	const shown = report(finished, core?.key);
 	const ending = next ? ["", next] : [];
-	if (!bringBack) return [report(finished), ...ending].join("\n");
+	if (!bringBack) return [shown, ...ending].join("\n");
 	const { lines, back } = await bringBack();
 	// A core made by an older pstack (before a /reload) records no work that is still coming back.
 	if (back) core?.resume?.broughtBack?.(finished.id);
-	return [report(finished), "", ...lines, ...ending].join("\n");
+	return [shown, "", ...lines, ...ending].join("\n");
 }
 
 /** Shows a subagent's report in whichever session is live now. */
@@ -402,7 +426,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		? (overrides.manager ??
 			new SubagentManager(({ provider, model, usage, note }) => {
 				pi.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note });
-			}))
+			}, undefined, { limits: () => limitsFromEnv(process.env) }))
 		: undefined;
 	const runs = (): SubagentManager => {
 		if (!manager) throw new Error("pstack: no session has started yet");
@@ -583,15 +607,15 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				},
 				undefined,
 				// Every window on this checkout reserves run ids from one counter there.
-				{ idRoot: root && savesRuns() ? root : undefined },
+				{ idRoot: root && savesRuns() ? root : undefined, limits: () => orchestrator.subagentLimits() },
 			);
 		const owner = processOwner();
-		const orchestrator = new Orchestrator(
+		const orchestrator: Orchestrator = new Orchestrator(
 			link,
 			m,
 			deps,
 			PKG_DIR,
-			report,
+			(run) => report(run, key),
 			plain,
 			(mainRoot, config, generation, sessionRoot) =>
 				choose({ home: deps.home, mainRoot, sessionRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
@@ -771,7 +795,27 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		return orchestrator.toolSandbox();
 	};
 
+	// The reminders that calls drew, by call id, until their results come.
+	const repeats = new RepeatCalls();
+	const reminders = new Map<string, string>();
 	pi.on("tool_call", async (event, ctx) => {
+		// A call that another tool makes is that tool's doing, not the model's.
+		const reminder = event.parentToolCallId ? undefined : repeats.note(event.toolName, event.input);
+		const decision = await checkCall(event, ctx);
+		if (reminder === undefined) return decision;
+		// A refused call has no result to add to.
+		if (decision?.block) return { ...decision, reason: `${decision.reason}\n\n${reminder}` };
+		reminders.set(event.toolCallId, reminder);
+		return decision;
+	});
+	pi.on("tool_result", (event) => {
+		const reminder = reminders.get(event.toolCallId);
+		if (reminder === undefined) return undefined;
+		reminders.delete(event.toolCallId);
+		// Pi drops the structured content when a handler replaces only the content.
+		return { content: [...event.content, { type: "text" as const, text: reminder }], ...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }) };
+	});
+	const checkCall = async (event: ToolCallEvent, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> => {
 		// Every pstack session, in any mode: the user merges PRs and deletes remote branches.
 		if (isForbiddenTool(event.toolName)) return { block: true, reason: `${REMOTE_REASON} Refused the tool ${event.toolName}.` };
 		if (event.toolName === "bash" || event.toolName === "powershell") {
@@ -801,7 +845,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			return { block: true, reason: `${event.toolName} is not available in an isolated session` };
 		}
 		return undefined;
-	});
+	};
+
 
 	if (!subagentId) {
 		// The main session's shells run without GitHub credentials while it orchestrates. Subagents start without them.
@@ -913,6 +958,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		repeats.reset();
+		reminders.clear();
 		// A core made by an older pstack (before a /reload) has no restrictTools: it set the tools at session start.
 		const orchestrating = core?.orchestrator.mode && typeof core.orchestrator.restrictTools === "function" ? core.orchestrator : undefined;
 		if (helperTools || orchestrating) {
@@ -1451,7 +1498,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const showAgents = async (ctx: ExtensionContext) => {
 		if (!ctx.hasUI || !dashboard) return;
 		const result = await dashboard.openAgents(ctx.ui);
-		if (result) await ctx.ui.editor(`${result.report.id} ${result.report.label}`, report(result.report));
+		if (result) await ctx.ui.editor(`${result.report.id} ${result.report.label}`, wholeReport(result.report));
 	};
 
 	pi.registerCommand("agents", {

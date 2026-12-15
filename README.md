@@ -271,11 +271,25 @@ Neither kind of subagent has a shell, or an edit or write tool. Repositories and
 
 To use others, add them to the list (see [pi-web-access](https://www.npmjs.com/package/pi-web-access)). Without this setting, a failed Exa search can go to another provider and use a paid key you have in Pi, such as OpenAI's. The setting limits search only: opening a YouTube link can use a Gemini or Perplexity key if you have one set.
 
+## Loops, limits and long reports
+
+- **Loops.** When an agent makes the same tool call with the same arguments 3, 5 or 8 times in a row, pstack adds a reminder to the result. It never blocks the call.
+- **Limits.** pstack stops a subagent at 300 turns or $10, whichever comes first. It waits for the turn to end, so a run can go over by about a turn. The subagent shows as failed, with the limit it reached. Its conversation is saved, so a [follow-up](#follow-ups) can let it go on, with the full limits again. An epic role stopped this way counts as a run without a result, unless it had already submitted one.
+- **Long reports.** The agent that started a subagent sees the first 48 KB of its report, and the path of a file with all of it. The main session's files are in `.pi/pstack/reports/`. Opening a report on the Agents tab shows all of it.
+
+Change the limits with `subagentLimits` in `workflow.json`. `0` means no limit:
+
+```json
+{ "version": 2, "subagentLimits": { "turns": 150, "cost": 3 } }
+```
+
+A change applies to the next subagent that starts. A subagent's own helpers are counted separately, each with the same limits. For a model without prices in Pi, only the turn limit works.
+
 ## Workflow file
 
 `workflow.json` says which steps an epic runs, in what order, and who does each one. The package's [`workflow.json`](workflow.json) is the default, and it runs the flow described in [The orchestrator](#the-orchestrator).
 
-The file has `"version": 2` and two step lists. `project` steps run once per epic. `story` steps run for each story, in waves. The other settings (`maxParallelStories`, `autoMode`, `testCommand`, `sandboxes`, `lessonsPerBrief`, `orchestratorAllowTools`, `rubberDuck`) sit at the top level.
+The file has `"version": 2` and two step lists. `project` steps run once per epic. `story` steps run for each story, in waves. The other settings (`maxParallelStories`, `autoMode`, `testCommand`, `sandboxes`, `lessonsPerBrief`, [`subagentLimits`](#loops-limits-and-long-reports), `orchestratorAllowTools`, `rubberDuck`) sit at the top level.
 
 Each step has:
 
