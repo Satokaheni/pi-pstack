@@ -228,3 +228,50 @@ test("prune keeps an own record 6 days after it ended and removes it after 8; ke
 		["old", "duck", "role-done"],
 	);
 });
+
+test("loadRuns keeps sandboxRunId a3-0123abcd on record a3 and drops a3-xyz or a4-0123abcd", () => {
+	writeRuns([
+		record("a3", { sandboxRunId: "a3-0123abcd" }),
+		record("a4", { sandboxRunId: "a4-xyz" }),
+		record("a5", { sandboxRunId: "a4-0123abcd" }),
+		{ ...record("a6"), sandboxRunId: 7 },
+	]);
+	const { runs, dropped } = loadRuns(root, agents);
+	assert.deepEqual(dropped, [], "the field is dropped, not the record");
+	assert.deepEqual(
+		runs.map((r) => [r.id, r.sandboxRunId]),
+		[
+			["a3", "a3-0123abcd"],
+			["a4", undefined],
+			["a5", undefined],
+			["a6", undefined],
+		],
+	);
+	assert.ok(!("sandboxRunId" in runs[1]));
+});
+
+test("loadRuns keeps a 40-hex sandboxStart and drops any other", () => {
+	const sha = "0123456789abcdef0123456789abcdef01234567";
+	writeRuns([
+		record("a1", { sandboxStart: sha }),
+		record("a2", { sandboxStart: sha.toUpperCase() }),
+		record("a3", { sandboxStart: sha.slice(1) }),
+		record("a4", { sandboxStart: `${sha}0` }),
+	]);
+	const { runs, dropped } = loadRuns(root, agents);
+	assert.deepEqual(dropped, []);
+	assert.deepEqual(
+		runs.map((r) => r.sandboxStart),
+		[sha, undefined, undefined, undefined],
+	);
+});
+
+test("loadRuns keeps an absolute checkout and drops a relative one", () => {
+	writeRuns([record("a1", { checkout: root }), record("a2", { checkout: "repo" }), { ...record("a3"), checkout: ["x"] }]);
+	const { runs, dropped } = loadRuns(root, agents);
+	assert.deepEqual(dropped, []);
+	assert.deepEqual(
+		runs.map((r) => r.checkout),
+		[root, undefined, undefined],
+	);
+});

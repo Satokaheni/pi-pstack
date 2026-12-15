@@ -32,6 +32,12 @@ export interface RunRecord {
 	endedAt?: number;
 	lastActivity: number;
 	lastTool?: string;
+	/** A container in-place run's id in the volume (`<id>-<8 hex>`): its tree is /work/runs/<sandboxRunId>. */
+	sandboxRunId?: string;
+	/** The commit that run's next finish diffs against, as the container recorded it. */
+	sandboxStart?: string;
+	/** The host checkout that run's changes apply to: the main checkout or the session's linked worktree. */
+	checkout?: string;
 }
 
 export const SESSIONS_DIR = ".pi/pstack/sessions";
@@ -45,8 +51,17 @@ const OPTIONAL_STRINGS = ["model", "thinking", "worktree", "branch", "epic", "st
 const BOOLEANS = ["readonly", "readonlyHelper", "background"] as const;
 const NUMBERS = ["startedAt", "lastActivity"] as const;
 const SAFE_ID = /^[A-Za-z0-9._-]+$/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
 
 const runsFile = (mainRoot: string): string => path.join(mainRoot, ".pi", "pstack", "runs.json");
+
+/**
+ * True in the main session's own Pi, whose runs save their sessions and get records. A helper a subagent starts (depth
+ * above 0, or any Pi inside a container) keeps `--no-session`, no record and ids of its own.
+ */
+export function savesRuns(env: NodeJS.ProcessEnv = process.env): boolean {
+	return Number(env.PSTACK_DEPTH ?? 0) === 0 && env.PSTACK_IN_SANDBOX !== "1";
+}
 
 export function hostSessionFile(mainRoot: string, id: string): string {
 	return path.join(mainRoot, SESSIONS_DIR, `${id}.jsonl`);
@@ -99,11 +114,24 @@ function isRecord(e: Record<string, unknown>, mainRoot: string, knownAgents: Set
 	);
 }
 
+/** The optional fields that tie a record to its container run, each kept only when valid: a bad one is dropped, not the record. */
+function withValidSandboxFields(e: Record<string, unknown>): RunRecord {
+	const r = { ...e } as unknown as RunRecord & Record<string, unknown>;
+	const valid = {
+		sandboxRunId: (v: unknown) => typeof v === "string" && v.startsWith(`${r.id}-`) && /^[0-9a-f]{8}$/.test(v.slice(r.id.length + 1)),
+		sandboxStart: (v: unknown) => typeof v === "string" && FULL_SHA.test(v),
+		checkout: (v: unknown) => typeof v === "string" && path.isAbsolute(v),
+	};
+	for (const [key, ok] of Object.entries(valid)) if (key in r && !ok(r[key])) delete r[key];
+	return r;
+}
+
 /**
  * Reads runs.json as untrusted data: an agent in the user's checkout could have edited it.
  * An entry with a wrong field, an unknown agent, state or kind, an id that is not a plain token,
  * or a session file other than `<id>.jsonl` directly inside a sessions folder is left out and named in `dropped` (its id, or `#<index>` when it has none).
- * A file that is not a JSON array gives no runs and `dropped: ["runs.json"]`. Never writes.
+ * A file that is not a JSON array gives no runs and `dropped: ["runs.json"]`. A bad `sandboxRunId`, `sandboxStart` or
+ * `checkout` is left out of its record, which is kept. Never writes.
  */
 export function loadRuns(mainRoot: string, knownAgents: Set<string>): { runs: RunRecord[]; dropped: string[] } {
 	let text: string;
@@ -123,7 +151,7 @@ export function loadRuns(mainRoot: string, knownAgents: Set<string>): { runs: Ru
 	const dropped: string[] = [];
 	entries.forEach((e: unknown, i) => {
 		const entry = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : undefined;
-		if (entry && isRecord(entry, mainRoot, knownAgents)) runs.push(entry as unknown as RunRecord);
+		if (entry && isRecord(entry, mainRoot, knownAgents)) runs.push(withValidSandboxFields(entry));
 		else dropped.push(typeof entry?.id === "string" ? entry.id : `#${i}`);
 	});
 	return { runs, dropped };

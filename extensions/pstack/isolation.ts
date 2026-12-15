@@ -309,6 +309,18 @@ export class PausedSandbox implements Sandbox {
 	toSandboxPath(): string {
 		throw new SandboxPaused(this.why);
 	}
+
+	sessionFile(): string {
+		throw new SandboxPaused(this.why);
+	}
+
+	async sessionExists(): Promise<boolean> {
+		throw new SandboxPaused(this.why);
+	}
+
+	async removeSession(): Promise<void> {
+		throw new SandboxPaused(this.why);
+	}
 }
 
 /** What /isolation prints: the status, the engine and the lines that named it, skipped packages, and role files that name the other engine. */

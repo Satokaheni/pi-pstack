@@ -260,6 +260,7 @@ test("status names the engine, and the tools that run outside", () => {
 
 const inspect = ["container", "inspect", "-f", "{{.State.Running}}", "pstack-0123456789ab-42"];
 const setup = ["exec", "pstack-0123456789ab-42", "/opt/pstack/sandbox/agent-dir.sh"];
+const sessionsDir = ["exec", "pstack-0123456789ab-42", "mkdir", "-p", "/work/.pstack/sessions"];
 
 test("ensureStarted leaves a running container alone, replaces a stopped one, and starts a missing one", async () => {
 	const scenario = async (state: Reply) => {
@@ -269,8 +270,8 @@ test("ensureStarted leaves a running container alone, replaces a stopped one, an
 		return calls.map((c) => c.args);
 	};
 	assert.deepEqual(await scenario({ code: 0, stdout: "true\n" }), [inspect]);
-	assert.deepEqual(await scenario({ code: 0, stdout: "false\n" }), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup]);
-	assert.deepEqual(await scenario({ code: 1, stdout: "", stderr: "Error: No such container" }), [inspect, runArgs(config()), setup]);
+	assert.deepEqual(await scenario({ code: 0, stdout: "false\n" }), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup, sessionsDir]);
+	assert.deepEqual(await scenario({ code: 1, stdout: "", stderr: "Error: No such container" }), [inspect, runArgs(config()), setup, sessionsDir]);
 });
 
 test("ensureStarted shares one check between concurrent calls, trusts it for 10 s, then checks again", async () => {
@@ -289,7 +290,7 @@ test("ensureStarted shares one check between concurrent calls, trusts it for 10 
 	clock += 1;
 	state = "false\n";
 	await sandbox.ensureStarted();
-	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup]);
+	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup, sessionsDir]);
 });
 
 test("runCommand and git check the container first; a container that cannot start throws SandboxPaused, and the sandbox stays lost", async () => {
@@ -2006,4 +2007,86 @@ test("an engine lost while a run's result is made throws SandboxPaused saying wh
 	} finally {
 		s.done();
 	}
+});
+
+// ---- saved sessions and run trees ----
+
+test("ContainerSandbox.sessionFile is /work/.pstack/sessions/<id>.jsonl, and the container makes that folder once when it starts", async () => {
+	let clock = 1_000;
+	const calls: Call[] = [];
+	let up = false;
+	const sandbox = new ContainerSandbox(
+		config(),
+		fakeRun((call) => {
+			if (call.args[1] === "inspect") return up ? { code: 0, stdout: "true\n" } : { code: 1, stdout: "" };
+			if (call.args[0] === "run") up = true;
+			return { code: 0, stdout: "" };
+		}, calls),
+		() => clock,
+	);
+	assert.equal(sandbox.sessionFile("/host/repo", "a7"), "/work/.pstack/sessions/a7.jsonl");
+	assert.equal(calls.length, 0, "a pure path: no engine call");
+	assert.throws(() => sandbox.sessionFile("/host/repo", "../a7"), { message: "../a7 is not a valid run id" });
+	await sandbox.ensureStarted();
+	clock += 60_000;
+	await sandbox.ensureStarted();
+	assert.equal(calls.filter((c) => c.args.join(" ") === sessionsDir.join(" ")).length, 1);
+});
+
+test("a container that cannot make its sessions folder is removed, so the next start makes it again", async () => {
+	const calls: Call[] = [];
+	let tries = 0;
+	const sandbox = new ContainerSandbox(
+		config(),
+		fakeRun((call) => {
+			if (call.args[1] === "inspect") return { code: 1, stdout: "" };
+			if (call.args.includes("/work/.pstack/sessions")) return ++tries === 1 ? { code: 1, stdout: "", stderr: "mkdir: Permission denied\n" } : { code: 0, stdout: "" };
+			return { code: 0, stdout: "id\n" };
+		}, calls),
+	);
+	await assert.rejects(sandbox.ensureStarted(), { message: "Could not make the sessions folder in container pstack-0123456789ab-42: mkdir: Permission denied" });
+	assert.deepEqual(calls.map((c) => c.args), [inspect, runArgs(config()), setup, sessionsDir, ["rm", "-f", "pstack-0123456789ab-42"]]);
+	await sandbox.ensureStarted();
+	assert.equal(tries, 2);
+});
+
+test("a lost container's sessionFile throws SandboxPaused", async () => {
+	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? DOWN : { code: 1, stdout: "" }), []));
+	await assert.rejects(sandbox.ensureStarted());
+	await assert.rejects(sandbox.git(["status"], "/work"), SandboxPaused);
+	assert.throws(() => sandbox.sessionFile("/host/repo", "a1"), SandboxPaused);
+});
+
+test("sessionExists tests the file and removeSession removes only it, both in the container", async () => {
+	const calls: Call[] = [];
+	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call)[0] === "test" && inContainer(call)[2].endsWith("a1.jsonl") ? { code: 0, stdout: "" } : { code: call.args.includes("test") ? 1 : 0, stdout: "" }), calls));
+	assert.equal(await sandbox.sessionExists("/host/repo", "a1"), true);
+	assert.equal(await sandbox.sessionExists("/host/repo", "a2"), false);
+	await sandbox.removeSession("/host/repo", "a1");
+	assert.deepEqual(calls.map(inContainer), [
+		["test", "-f", "/work/.pstack/sessions/a1.jsonl"],
+		["test", "-f", "/work/.pstack/sessions/a2.jsonl"],
+		["rm", "-f", "/work/.pstack/sessions/a1.jsonl"],
+	]);
+	await assert.rejects(sandbox.removeSession("/host/repo", "a1/../x"), { message: "a1/../x is not a valid run id" });
+});
+
+test("removeRun removes the run's tree from the clone, and its folder when git cannot", async () => {
+	const calls: Call[] = [];
+	let removable = true;
+	const sandbox = new ContainerSandbox(
+		config(),
+		running((call) => (inContainer(call).includes("remove") && !removable ? { code: 128, stdout: "", stderr: "fatal: not a working tree\n" } : { code: 0, stdout: "" }), calls),
+	);
+	await sandbox.removeRun("a1-0123abcd");
+	assert.deepEqual(calls.map(inContainer), [gitIn("-C", "/work/repo.git", "worktree", "remove", "--force", "/work/runs/a1-0123abcd")]);
+	calls.length = 0;
+	removable = false;
+	await sandbox.removeRun("a2-0123abcd");
+	assert.deepEqual(calls.map(inContainer), [
+		gitIn("-C", "/work/repo.git", "worktree", "remove", "--force", "/work/runs/a2-0123abcd"),
+		["rm", "-rf", "/work/runs/a2-0123abcd"],
+		gitIn("-C", "/work/repo.git", "worktree", "prune"),
+	]);
+	await assert.rejects(sandbox.removeRun(".."), { message: ".. is not a valid run id" });
 });

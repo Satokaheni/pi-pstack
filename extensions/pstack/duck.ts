@@ -8,6 +8,7 @@ import { resolveRoleModel, shortModel, type ModelContext } from "./models.ts";
 import { DuckResultSchema, type DuckResult } from "./results.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
+import { savesRuns } from "./runs.ts";
 import type { Sandbox } from "./sandbox.ts";
 import { mainCheckoutRoot } from "./store.ts";
 import { DUCK_STAGE, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
@@ -120,6 +121,8 @@ export interface DuckDeps {
 	home: string;
 	/** Where the duck's Pi runs: the session's sandbox when it starts, or why requireIsolation refuses it. */
 	sandbox: () => Promise<Sandbox | string>;
+	/** The active epic's slug, if any, for the duck's run record. */
+	epic?: () => string | undefined;
 }
 
 /** The duck runs and the last ask of the main session. It lives on the shared core, so both survive a session replacement. */
@@ -163,6 +166,12 @@ export class Ducks {
 		if (keyless) return keyless;
 		const { manager, link, report } = this.deps;
 		const id = manager.reserveId();
+		let sessionFile: string | undefined;
+		try {
+			sessionFile = root && savesRuns() ? sandbox.sessionFile(root, id) : undefined;
+		} catch (error) {
+			return `Could not place the rubber duck's session: ${errorText(error)}`;
+		}
 		const model = choice.model ?? role.model;
 		const background = (params.run_in_background ?? true) && ctx.hasUI;
 		const run = manager.start(id, {
@@ -182,6 +191,8 @@ export class Ducks {
 			role: role.name,
 			stage: DUCK_STAGE,
 			sandbox,
+			sessionFile,
+			record: { kind: "duck", epic: this.deps.epic?.() },
 		});
 		const pinned = isPinned();
 		this.runs.set(id, { seq: ++this.seq, model, pinned, finished: false, used: false });

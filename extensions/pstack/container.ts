@@ -9,6 +9,7 @@ import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT, type StreamEx
 import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
 import { slugify } from "./runner.ts";
+import { SANDBOX_SESSIONS_DIR } from "./runs.ts";
 import { isSandboxPaused, killLocal, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
 import { epicDir } from "./store.ts";
 
@@ -509,6 +510,12 @@ export class ContainerSandbox implements Sandbox {
 			await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
 			throw new Error(`Could not set up Pi's agent folder in container ${name}: ${`${setup.stderr ?? ""}${setup.stdout}`.trim()}`);
 		}
+		// Each run's Pi saves its session in the repo volume, which outlives the container.
+		const sessions = await this.run(enginePath, ["exec", name, "mkdir", "-p", SANDBOX_SESSIONS_DIR], ENGINE_TIMEOUT_MS);
+		if (sessions.code !== 0) {
+			await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
+			throw new Error(`Could not make the sessions folder in container ${name}: ${`${sessions.stderr ?? ""}${sessions.stdout}`.trim()}`);
+		}
 	}
 
 	/** Removes the container and its briefs folder, for good; its volumes and the outbox stay. */
@@ -874,6 +881,24 @@ export class ContainerSandbox implements Sandbox {
 		return this.starts.get(runId);
 	}
 
+	/** The host checkout an in-place run's changes apply to: the main checkout, or the session's linked worktree. */
+	checkoutOf(runId: string): string | undefined {
+		return this.checkouts.get(runId);
+	}
+
+	/**
+	 * Removes an in-place run's tree, /work/runs/<runId>, from the clone; when git cannot (the folder is not a worktree it
+	 * knows), the folder goes and git forgets any stale entry. removeWorktree takes only /work/trees.
+	 */
+	async removeRun(runId: string): Promise<void> {
+		const dir = `${RUNS}/${checkRunId(runId)}`;
+		await this.ready();
+		const removed = await this.git(["-C", REPO, "worktree", "remove", "--force", dir], "/work");
+		if (!removed.error) return;
+		await this.mustRun(["rm", "-rf", dir]);
+		await this.mustGit(["-C", REPO, "worktree", "prune"], "/work");
+	}
+
 	/**
 	 * Commits the run's tree on its start in the container and brings that commit to the host as a bundle, into
 	 * refs/pstack/unapplied/<runId>. The host then lists the changes from git's own tree diff, refuses links and files
@@ -1232,6 +1257,25 @@ export class ContainerSandbox implements Sandbox {
 		if (!inside || inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) return "outside the epic folder";
 		// From the checkout down: the container cannot write there (/src is read-only), but the host side is checked anyway.
 		return linkOnTheWay(mainRoot, dest);
+	}
+
+	/** In the repo volume, so it outlives the container. A path only: start() makes the folder. */
+	sessionFile(_mainRoot: string, runId: string): string {
+		if (this.lost) throw this.paused();
+		return `${SANDBOX_SESSIONS_DIR}/${checkRunId(runId)}.jsonl`;
+	}
+
+	async sessionExists(mainRoot: string, runId: string): Promise<boolean> {
+		const file = this.sessionFile(mainRoot, runId);
+		await this.ready();
+		const out = await this.engineCall(execArgs(this.c, { dir: "/work", env: {}, interactive: false }, ["test", "-f", file]), ENGINE_TIMEOUT_MS);
+		return out.code === 0;
+	}
+
+	async removeSession(mainRoot: string, runId: string): Promise<void> {
+		const file = this.sessionFile(mainRoot, runId);
+		await this.ready();
+		await this.mustRun(["rm", "-f", file]);
 	}
 
 	/** A command in the container, outside any tree, that must succeed: returns its stdout, else throws with its output. */

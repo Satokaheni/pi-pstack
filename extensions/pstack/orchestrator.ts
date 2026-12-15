@@ -51,6 +51,7 @@ import { configDirs, loadRoles, type Role } from "./roles.ts";
 import { isSandboxPaused, PlainSandbox, type Sandbox, SandboxPaused } from "./sandbox.ts";
 import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
+import { savesRuns } from "./runs.ts";
 import { checkoutRoot, ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
 import { DEFAULT_WORKFLOW, EPIC_PAUSED, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
 
@@ -657,6 +658,13 @@ export class Orchestrator {
 		// A container passes in only an API key: without one the run could only fail, a no-result round each time.
 		const keyless = sandbox.keyProblem?.(choice.model);
 		if (keyless) return giveUp(keyless);
+		let sessionFile: string | undefined;
+		try {
+			sessionFile = savesRuns() ? sandbox.sessionFile(root, id) : undefined;
+		} catch (error) {
+			if (isSandboxPaused(error)) return giveUp(this.sandboxProblem() ?? error.message);
+			return giveUp(`Could not place the run's session: ${errorText(error)}`);
+		}
 
 		const state = recordSpawn(this.epic, stage, story, id);
 		if (story !== undefined && worktree) {
@@ -699,6 +707,8 @@ export class Orchestrator {
 			story,
 			stage,
 			sandbox,
+			sessionFile,
+			record: { kind: "role", epic: state.slug, story, stage },
 		});
 		this.roleRuns.set(id, { role: role.name, stage, story });
 		notes.push(...this.commit(state));

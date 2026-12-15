@@ -120,6 +120,8 @@ test("role spawn records the stage, sets env and builds the brief", async () => 
 	assert.deepEqual(options.env, { PSTACK_ROLE: "spec-planner", PSTACK_STAGE: "spec", PSTACK_RESULT: "done", PSTACK_STORY: "" });
 	assert.match(options.agentPrompt ?? "", /# Spec Planner/);
 	assert.ok(options.prompt.includes(join(epicDir(dirs.repo, "2026-12-12-checkout-flow"), "spec.md")));
+	assert.equal(options.sessionFile, join(dirs.repo, ".pi", "pstack", "sessions", "a1.jsonl"));
+	assert.deepEqual(options.record, { kind: "role", epic: "2026-12-12-checkout-flow", story: undefined, stage: "spec" });
 	const again = await tool("task", { role: "spec-planner", description: "write spec", prompt: "again" });
 	assert.match(again, /already running/);
 });
@@ -841,6 +843,12 @@ class FakeContainer implements Sandbox {
 	async launchPi(): Promise<PiLaunch> {
 		throw new Error("FakeManager launches nothing");
 	}
+	startOf(id: string): string | undefined {
+		return id.startsWith("a") ? "e".repeat(40) : undefined;
+	}
+	checkoutOf(): string | undefined {
+		return this.mainRoot;
+	}
 	async startInPlace(mainRoot: string, _cwd: string, id: string): Promise<string> {
 		this.calls.push(`start in place ${id}`);
 		this.roots.push(mainRoot);
@@ -853,6 +861,13 @@ class FakeContainer implements Sandbox {
 		return [`Applied run ${id}'s changes to the checkout (1 file).`];
 	}
 	async stopRun(): Promise<void> {}
+	sessionFile(_mainRoot: string, runId: string): string {
+		return `/work/.pstack/sessions/${runId}.jsonl`;
+	}
+	async sessionExists(): Promise<boolean> {
+		return false;
+	}
+	async removeSession(): Promise<void> {}
 	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
 		this.calls.push(`seed ${slug}`);
 		this.check("seed");
@@ -1592,6 +1607,43 @@ test("an own-session run's work goes to the container's main checkout, whatever 
 	w.manager.finish("a2", undefined);
 	await report;
 	assert.deepEqual(container.roots, ["/host/repo", "/host/repo", "/host/repo"], "the export, the in-place start and its finish");
+});
+
+test("the main session's own runs save their sessions and carry what their record needs; a subagent's own tasks do not", async () => {
+	const plain = setup();
+	await plain.start();
+	await plain.tool("task", { description: "look around", prompt: "list files" });
+	assert.equal(plain.manager.started[0].sessionFile, join(dirs.repo, ".pi", "pstack", "sessions", "a1.jsonl"));
+	assert.deepEqual(plain.manager.started[0].record, { kind: "own", origin: "test-session" });
+	await plain.emit("session_shutdown", { reason: "quit" }, plain.ctx);
+
+	const container = new FakeContainer();
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(container) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "edit it", prompt: "p" });
+	const [options] = w.manager.started;
+	const key = options.cwd.slice("/work/runs/".length);
+	assert.equal(options.sessionFile, "/work/.pstack/sessions/a1.jsonl");
+	assert.deepEqual(options.record, { kind: "own", origin: "test-session", sandboxRunId: key, sandboxStart: "e".repeat(40), checkout: "/host/repo" });
+	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+
+	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a1", PSTACK_DEPTH: "1" });
+	try {
+		const sub = setup();
+		await sub.start();
+		// A subagent's task waits for its report.
+		const reported = sub.tool("task", { description: "look around", prompt: "list files" });
+		await new Promise((resolve) => setImmediate(resolve));
+		sub.manager.finish("a1", undefined);
+		await reported;
+		assert.equal(sub.manager.started[0].sessionFile, undefined, "--no-session");
+		assert.equal(sub.manager.started[0].record, undefined);
+	} finally {
+		delete process.env.PSTACK_SUBAGENT_ID;
+		delete process.env.PSTACK_DEPTH;
+	}
 });
 
 test("an in-place run starts in the container and its changes come back when it ends or stops", async () => {

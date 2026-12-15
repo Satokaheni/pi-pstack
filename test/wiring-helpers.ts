@@ -100,6 +100,7 @@ export class FakeManager extends SubagentManager {
 			role: options.role,
 			story: options.story,
 			stage: options.stage,
+			sandboxRunId: options.record?.sandboxRunId,
 			done: new Promise((resolve) => this.resolvers.set(id, resolve)),
 		};
 		this.runs.push(run);

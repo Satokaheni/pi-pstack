@@ -44,6 +44,7 @@ import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
+import { savesRuns } from "./runs.ts";
 import { isSandboxPaused, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
 import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
@@ -132,6 +133,44 @@ async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree): Prom
 			return [`Could not bring branch ${tree.branch} to the host repo: ${errorText(error)}. ${where[0].toUpperCase()}${where.slice(1)}.`];
 		}
 	};
+}
+
+/**
+ * Where a container in-place run works, and what brings its changes back to the checkout when it ends. A new run gets an
+ * id of its own in the volume, which outlives the session and its run ids, and a tree made from the checkout. A continued
+ * run (`sandboxRunId` given) works on in its own tree from its recorded `cwd`: startInPlace is never called for it, since
+ * it deletes the run's refs.
+ */
+export async function inPlaceRun(
+	sandbox: Sandbox,
+	root: string,
+	cwd: string,
+	id: string,
+	sandboxRunId?: string,
+): Promise<{ runCwd: string; sandboxRunId: string; bringBack: () => Promise<string[]> }> {
+	const start = sandbox.startInPlace?.bind(sandbox);
+	const finish = sandbox.finishInPlace?.bind(sandbox);
+	if (!start || !finish) throw new Error(OLD_SANDBOX_REASON);
+	let runId: string;
+	let runCwd: string;
+	if (sandboxRunId === undefined) {
+		runId = `${id}-${randomBytes(4).toString("hex")}`;
+		runCwd = await start(root, cwd, runId);
+	} else {
+		const tree = `/work/runs/${sandboxRunId}`;
+		if (cwd !== tree && !cwd.startsWith(`${tree}/`)) throw new Error(`${cwd} is not in run ${sandboxRunId}'s tree`);
+		runId = sandboxRunId;
+		runCwd = cwd;
+	}
+	const bringBack = async () => {
+		try {
+			return await finish(root, runId);
+		} catch (error) {
+			if (isSandboxPaused(error)) return [error.message];
+			return [`Could not bring run ${runId}'s changes back: ${errorText(error)}. Its work is in the volume at /work/runs/${runId}.`];
+		}
+	};
+	return { runCwd, sandboxRunId: runId, bringBack };
 }
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
@@ -266,7 +305,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		...overrides,
 	};
 	// The host. A subagent's own tasks always run here: natively inside the container, or on the host in plain mode.
-	const plain = overrides.sandbox ?? new PlainSandbox(deps);
+	const plain: Sandbox = overrides.sandbox ?? new PlainSandbox(deps);
 	const choose = overrides.chooseSandbox ?? chooseSandbox;
 	// The main session orchestrates, from a core shared by every session of this process in the repository
 	// (core.ts): /new, /resume, /fork and /reload keep its runs and epic. Subagents never orchestrate and own their runs.
@@ -306,15 +345,20 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	// A core made by an older pstack (before a /reload) has neither method.
 	const ownSandbox = (orchestrator: Orchestrator): Promise<Sandbox | string> => orchestrator.ownSandbox?.() ?? Promise.resolve(orchestrator.sessionSandbox?.() ?? plain);
 	const makeDucks = (m: SubagentManager, link: PiLink, orchestrator: Orchestrator): Ducks =>
-		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => ownSandbox(orchestrator) });
+		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => ownSandbox(orchestrator), epic: () => orchestrator.snapshot?.()?.state.slug });
 
 	const newCore = (key: string, root: string | undefined): Core => {
 		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
 		const m =
 			overrides.manager ??
-			new SubagentManager(({ provider, model, usage, note }) => {
-				link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
-			});
+			new SubagentManager(
+				({ provider, model, usage, note }) => {
+					link.call("a usage record", (live) => live.appendUsage({ kind: "subagent", provider, model, usage: usage as never, note }));
+				},
+				undefined,
+				// Every window on this checkout reserves run ids from one counter there.
+				{ idRoot: root && savesRuns() ? root : undefined },
+			);
 		const orchestrator = new Orchestrator(link, m, deps, PKG_DIR, report, plain, (mainRoot, config, generation, sessionRoot) =>
 			choose({ home: deps.home, mainRoot, sessionRoot, pkgDir: PKG_DIR, config, deps, generation, log: (line) => link.log?.(line) }),
 		);
@@ -495,12 +539,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const all = [...cores().values()];
 				cores().clear();
 				for (const each of all) {
-					each.manager.stopAll();
+					each.manager.stopAll("quit");
 					each.stopWatch();
 				}
 				await Promise.all(all.map((each) => each.orchestrator.closeSandboxes?.()));
 			}
-		} else if (event.reason === "quit" || event.reason === "reload") manager?.stopAll();
+		} else if (event.reason === "quit" || event.reason === "reload") manager?.stopAll(event.reason === "quit" ? "quit" : "stopped");
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -606,6 +650,14 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 
 				const id = manager.reserveId();
 				const cwd = path.resolve(ctx.cwd, params.cwd ?? ".");
+				// The main session's runs save their sessions in its main checkout; a subagent's helpers keep none.
+				const sessionRoot = core && savesRuns() ? (sandbox.mainRoot ?? mainCheckoutRoot(ctx.cwd)) : undefined;
+				let sessionFile: string | undefined;
+				try {
+					sessionFile = sessionRoot ? sandbox.sessionFile(sessionRoot, id) : undefined;
+				} catch (error) {
+					return text(isSandboxPaused(error) ? error.message : `Could not place the run's session: ${errorText(error)}`);
+				}
 				let worktree: { branch: string; dir: string } | undefined;
 				// Where the run works, and in a container what brings its work to the host when it ends: report lines.
 				let runCwd = cwd;
@@ -624,23 +676,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 						// A read-only helper reads the checkout through /src and writes nothing back.
 						if (restricted || params.readonly) runCwd = sandbox.toSandboxPath(cwd);
 						else {
-							const start = sandbox.startInPlace?.bind(sandbox);
-							const finish = sandbox.finishInPlace?.bind(sandbox);
-							if (!start || !finish) return text(OLD_SANDBOX_REASON);
+							if (!sandbox.startInPlace || !sandbox.finishInPlace) return text(OLD_SANDBOX_REASON);
 							// The container's own main checkout; the run's changes go back to the checkout its cwd is in.
-							const root = sandbox.mainRoot ?? mainCheckoutRoot(cwd) ?? cwd;
-							// An id of its own in the volume, which outlives this session and its run ids.
-							const runId = `${id}-${randomBytes(4).toString("hex")}`;
-							runCwd = await start(root, cwd, runId);
-							sandboxRunId = runId;
-							bringBack = async () => {
-								try {
-									return await finish(root, runId);
-								} catch (error) {
-									if (isSandboxPaused(error)) return [error.message];
-									return [`Could not bring run ${runId}'s changes back: ${errorText(error)}. Its work is in the volume at /work/runs/${runId}.`];
-								}
-							};
+							({ runCwd, sandboxRunId, bringBack } = await inPlaceRun(sandbox, sandbox.mainRoot ?? mainCheckoutRoot(cwd) ?? cwd, cwd, id));
 						}
 					} catch (error) {
 						return text(`Could not start the task in the container: ${errorText(error)}`);
@@ -663,8 +701,15 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 					worktree,
 					depth,
 					sandbox,
+					sessionFile,
+					record: core
+						? {
+								kind: "own",
+								origin: ctx.sessionManager.getSessionId(),
+								...(sandboxRunId ? { sandboxRunId, sandboxStart: sandbox.startOf?.(sandboxRunId), checkout: sandbox.checkoutOf?.(sandboxRunId) } : {}),
+							}
+						: undefined,
 				});
-				if (sandboxRunId) run.sandboxRunId = sandboxRunId;
 
 				// The report, with what came back to the host once the run ended (done, failed or stopped).
 				const reportOf = async (finished: SubagentRun): Promise<string> => [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");

@@ -108,7 +108,8 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 	// The probe: last, right after the start, through the agents' exec path, by its real path.
 	const probe = calls.at(-1) as Call;
 	assert.deepEqual(probe.args.slice(-3), [name, "node", PROBE]);
-	assert.equal(calls.at(-2)?.args.at(-1), "/opt/pstack/sandbox/agent-dir.sh", "nothing ran in the container between its setup and the probe");
+	assert.equal(calls.at(-3)?.args.at(-1), "/opt/pstack/sandbox/agent-dir.sh", "nothing ran in the container between its setup and the probe");
+	assert.deepEqual(calls.at(-2)?.args.slice(-3), ["mkdir", "-p", "/work/.pstack/sessions"], "the setup ends with the sessions folder");
 	const env = probe.env as Record<string, string>;
 	assert.equal(env.PSTACK_CANARY, readFileSync(join(pstack, "canary"), "utf8"));
 	assert.equal(env.PSTACK_CANARY_PATH, canaryPathEnv(w.home));
@@ -211,9 +212,12 @@ test("a paused epic's sandbox throws SandboxPaused for every call but stopRun", 
 		() => paused.launchPi(),
 		() => paused.seedEpic(),
 		() => paused.syncEpic(),
+		() => paused.sessionExists(),
+		() => paused.removeSession(),
 	];
 	for (const call of calls) await assert.rejects(call(), (error: Error) => error instanceof SandboxPaused && error.message === why);
 	assert.throws(() => paused.toSandboxPath(), SandboxPaused);
+	assert.throws(() => paused.sessionFile(), SandboxPaused);
 	await paused.stopRun();
 });
 
