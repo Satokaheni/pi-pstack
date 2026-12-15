@@ -665,11 +665,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			live.orchestrator.onChange = () => dashboard?.refresh();
 			dashboard?.refresh();
 			const sessionId = ctx.sessionManager.getSessionId();
+			live.session = { id: sessionId, ui };
 			if (found) {
 				found.orchestrator.adopt(ctx);
-				// An in-process /resume opens an earlier conversation: its own cut-off runs are offered. A /reload offers nothing,
-				// and restarts the running subagents at their next safe break, so they read the files it reloaded.
-				if (event.reason === "resume" && found.resume) found.resuming = found.resume.offer(ui, sessionId, { roles: false, own: true });
+				// An in-process /resume opens an earlier conversation: its own cut-off runs are offered, by the startup offer if
+				// that one has yet to ask. A /reload offers nothing, and restarts the running subagents at their next safe break,
+				// so they read the files it reloaded.
+				if (event.reason === "resume" && found.resume && !found.resume.startupWaiting) found.resuming = found.resume.offer(ui, sessionId, { roles: false, own: true });
 				if (event.reason === "reload") refreshRuns(found);
 			} else {
 				const resume = live.resume;
@@ -679,7 +681,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const dismissed = await live.orchestrator.sessionStart(ctx);
 				live.orchestrator.resumeHooks?.dismissed(dismissed);
 				// In the background, once the session's sandbox is chosen: Pi's startup does not wait on the user's answers.
-				if (resume && event.reason !== "reload") live.resuming = resume.startup(ui, sessionId);
+				if (resume && event.reason !== "reload") live.resuming = resume.startup(() => live.session as NonNullable<Core["session"]>);
 			}
 			// A core made by an older pstack has no waiting(): it holds no label.
 			herdr?.waiting(typeof live.orchestrator.waiting === "function" ? live.orchestrator.waiting() : undefined);

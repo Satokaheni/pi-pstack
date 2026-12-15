@@ -91,7 +91,7 @@ Each Pi process gets an instance id at startup and refreshes a small heartbeat f
 At `session_start` with reason `startup` or `resume`, the main session (not a subagent) looks for cut-off runs in its repo that it may offer:
 
 - epic roles, when this window drives the epic (section 8);
-- other runs only when the conversation that started them is the one now open, after `pi --continue` or `/resume`. Their report goes back into that conversation as a background run's report does today. A new, unrelated conversation is never handed a subagent it did not start. (My call.)
+- other runs only when the conversation that started them is the one now open, after `pi --continue` or `/resume`. Their report goes back into that conversation as a background run's report does today. A new, unrelated conversation is never handed a subagent it did not start. (My call.) The startup offer waits for the sandbox choice, so it looks at which conversation is open when it is made, not when Pi started.
 
 If there are any, it shows them:
 

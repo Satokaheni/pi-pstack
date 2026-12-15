@@ -284,6 +284,8 @@ export interface OfferScope {
 export class Resume {
 	private readonly alive: (o: Owner) => boolean;
 	private readonly now: () => number;
+	/** The startup offer has yet to look at which conversation is open: it covers one opened meanwhile too. */
+	startupWaiting = false;
 	/** The offer under way: a second one waits for it, so no run is asked about twice at once. */
 	private queue: Promise<void> = Promise.resolve();
 
@@ -427,28 +429,43 @@ export class Resume {
 		}
 	}
 
-	/** The first session start of the process: once the session's sandbox is chosen, prunes the record, then offers. */
-	startup(ui: Ui | undefined, sessionId: string): Promise<number | undefined> {
+	/**
+	 * The first session start of the process: once the session's sandbox is chosen, prunes the record, then offers. `open`
+	 * gives the conversation open by then: the user may have gone to another one while the sandbox was being chosen.
+	 */
+	startup(open: () => { ui: Ui | undefined; id: string }): Promise<number | undefined> {
+		this.startupWaiting = true;
 		return this.serial(async () => {
-			const sandbox = await this.deps.ownSandbox();
-			await this.prune(typeof sandbox === "string" ? undefined : sandbox);
-			return this.offerNow(ui, sessionId, { roles: true, own: true });
-		});
+			try {
+				const sandbox = await this.deps.ownSandbox();
+				await this.prune(typeof sandbox === "string" ? undefined : sandbox);
+			} finally {
+				this.startupWaiting = false;
+			}
+			const { ui, id } = open();
+			return this.offerNow(ui, id, { roles: true, own: true });
+		}, () => open().ui);
 	}
 
 	/**
 	 * Offers the cut-off runs in `scope`: /resume-agents, a /resume to an earlier conversation, a takeover. Resolves to how
-	 * many were asked about, or undefined when the record could not be read (the offer said so).
+	 * many were asked about, or undefined when the offer failed or the record could not be read (the user was told so).
 	 */
 	offer(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number | undefined> {
-		return this.serial(() => this.offerNow(ui, sessionId, scope));
+		return this.serial(() => this.offerNow(ui, sessionId, scope), () => ui);
 	}
 
-	/** Runs one offer after the one under way. Never rejects: a failure is logged, and counts as none asked. */
-	private serial(work: () => Promise<number | undefined>): Promise<number | undefined> {
+	/** Runs one offer after the one under way. Never rejects: a failure is logged and shown, and resolves to undefined. */
+	private serial(work: () => Promise<number | undefined>, ui: () => Ui | undefined): Promise<number | undefined> {
 		const next = this.queue.then(work).catch((error) => {
-			this.deps.log(`pstack could not offer the cut-off subagents: ${errorText(error)}`);
-			return 0;
+			const line = `pstack could not offer the cut-off subagents: ${errorText(error).replace(/\.$/, "")}. Run /resume-agents to try again.`;
+			this.deps.log(line);
+			try {
+				ui()?.notify(line, "warning");
+			} catch {
+				// Its session is gone; the log has it.
+			}
+			return undefined;
 		});
 		this.queue = next.then(() => undefined);
 		return next;

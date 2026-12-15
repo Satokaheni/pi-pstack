@@ -7,7 +7,7 @@ import { cores, processOwner } from "../extensions/pstack/core.ts";
 import type { Owner } from "../extensions/pstack/owners.ts";
 import { askResume, choicesFor, offerable, recordJournal, restartNote, Resume } from "../extensions/pstack/resume.ts";
 import { childEnv, SubagentManager } from "../extensions/pstack/runner.ts";
-import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
+import { type PiLaunch, PlainSandbox, type Sandbox } from "../extensions/pstack/sandbox.ts";
 import type { RunRecord } from "../extensions/pstack/runs.ts";
 import { ALL_MODELS, dirs, type FakeManager, freshDirs, readState, removeDirs, saveSmall, setup } from "./wiring-helpers.ts";
 
@@ -634,4 +634,36 @@ test("an epic-level role continues only in a folder of this repo", async () => {
 		else assert.equal(w.manager.started[0].cwd, dirs.repo);
 		await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
 	}
+});
+
+// ---- the offer itself ----
+
+test("the startup offer is for the conversation open when it is made, and asks once", async () => {
+	writeRuns([record({ id: "a1", label: "the first one" }), record({ id: "a2", origin: "conv-2", label: "the other one" })]);
+	let chosen!: () => void;
+	const choosing = new Promise<void>((resolve) => (chosen = resolve));
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, {
+		deps: { chooseSandbox: async (o) => (await choosing, { sandbox: new PlainSandbox(o.deps), status: "not isolated" }) },
+		ui: { select: async (title: string) => (asked.push(title), undefined) },
+	});
+	await w.start();
+	// The user opens another conversation while the sandbox is still being chosen.
+	await w.emit("session_shutdown", { reason: "resume" }, w.ctx);
+	await w.emit("session_start", { reason: "resume" }, { ...w.ctx, sessionManager: { ...w.ctx.sessionManager, getSessionId: () => "conv-2" } });
+	chosen();
+	await offered(w.manager);
+	assert.equal(asked.length, 1, asked.join("\n"));
+	assert.match(asked[0], /^general · the other one · /);
+});
+
+test("/resume-agents says that the offer failed, not that there is nothing to offer", async () => {
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async () => Promise.reject(new Error("the box broke")) } });
+	await w.start();
+	await offered(w.manager);
+	writeRuns([record({ id: "a1" })]);
+	await w.command("resume-agents", "");
+	assert.ok(w.calls.notes.some((n) => n.startsWith("pstack could not offer the cut-off subagents: the box broke")), w.calls.notes.join("\n"));
+	assert.ok(!w.calls.notes.some((n) => n.includes("no cut-off subagents to offer")), w.calls.notes.join("\n"));
+	assert.equal(recordOf("a1")?.state, "running");
 });

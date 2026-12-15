@@ -2,7 +2,7 @@
 // extension again; the new runtime adopts the core (runs, epic, merged PRs, effects in flight, rubber ducks) and only rebinds Pi.
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Ducks } from "./duck.ts";
 import type { HerdrBlocked } from "./herdr.ts";
 import type { Orchestrator } from "./orchestrator.ts";
@@ -89,6 +89,8 @@ export interface Core {
 	resume?: Resume;
 	/** What herdr is told is blocked on the user. Made by the main session with a TUI, so a core of an older pstack has none. */
 	herdr?: HerdrBlocked;
+	/** The conversation open now, or the last one while none is; `ui` undefined without one. Set at every session start. */
+	session?: { id: string; ui: ExtensionContext["ui"] | undefined };
 	/** The offer of cut-off runs under way, if any. It never rejects. */
 	resuming?: Promise<unknown>;
 }
