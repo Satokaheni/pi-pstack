@@ -174,6 +174,11 @@ test("a failed build throws with the end of the build output", async () => {
 	});
 });
 
+test("a failed build's stderr, where BuildKit writes its errors, is in the message", async () => {
+	const run: ExecLike = async (_file, args) => (args[0] === "image" ? { code: 1, stdout: "" } : { code: 1, stdout: "#1 building\n", stderr: "ERROR: failed to solve: apt-get exited 100\n" });
+	await assert.rejects(ensureImage("docker", "docker", { dir: "/ctx", tag: "pstack-agent:abc" }, undefined, run), /failed to solve: apt-get exited 100/);
+});
+
 function exportFiles(root: string, ...paths: string[]): { files: { path: string; base64: string }[]; skipped: { path: string; why: string }[] } {
 	const out = execFileSync(process.execPath, [join(REPO, "sandbox", "export-files.mjs"), root, ...paths], { encoding: "utf8", maxBuffer: 64 << 20 });
 	return JSON.parse(out);

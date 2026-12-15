@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type ContainerConfig, ContainerSandbox, execArgs, repoHash, sandboxEnv } from "../extensions/pstack/container.ts";
 import { type Engine, defaultExec, engineAnswers } from "../extensions/pstack/engine.ts";
@@ -51,7 +51,7 @@ test("a real container engine: image, probe, commands, branch export and in-plac
 		for (const id of listed.stdout.split(/\s+/).filter(Boolean)) await defaultExec(enginePath, ["rm", "-f", id], 30_000);
 		await defaultExec(enginePath, ["volume", "rm", "-f", volume], 30_000);
 	};
-	after(async () => {
+	t.after(async () => {
 		for (const [name, value] of Object.entries(saved)) {
 			if (value === undefined) delete process.env[name];
 			else process.env[name] = value;

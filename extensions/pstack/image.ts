@@ -176,6 +176,6 @@ export async function ensureImage(
 	const built = await run(enginePath, args, BUILD_TIMEOUT_MS);
 	if (built.code !== 0) {
 		const how = built.code === null ? "did not finish" : `exited ${built.code}`;
-		throw new Error(`${engine} build of ${ctx.tag} ${how}:\n${lastLines(built.stdout, ERROR_LINES)}`);
+		throw new Error(`${engine} build of ${ctx.tag} ${how}:\n${lastLines(`${built.stdout}${built.stderr ?? ""}`, ERROR_LINES)}`);
 	}
 }

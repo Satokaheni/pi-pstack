@@ -10,6 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       # package.json lists Pi as a peerDependency with "*", so it pins nothing. This is the Pi the tests were
       # last run against (the version in node_modules here, and the "Pi 1.10" the plans name). Change it with Pi.
@@ -21,10 +22,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Not -g: a global install nests Pi's own packages (jiti, typebox, pi-ai ...) under Pi, so the global root holds only
+      # Pi. A prefix install puts them all flat in one node_modules, which is what scripts/test.mjs links.
       - name: Install Pi
-        run: npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
+        run: npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@${PI_VERSION}
+      - name: Check the test packages resolve
+        run: |
+          export PI_NODE_MODULES="$RUNNER_TEMP/pi/node_modules"
+          node -e 'for (const m of ["jiti/register", "typebox", "typebox/value", "@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-tui", "@earendil-works/pi-coding-agent"]) require.resolve(m, { paths: [process.env.PI_NODE_MODULES] })'
       # Docker is on the runner, so the real-engine test in test/container.integration.test.ts runs here.
       - name: Test
         run: |
-          export PI_NODE_MODULES="$(npm root -g)"
+          export PI_NODE_MODULES="$RUNNER_TEMP/pi/node_modules"
           npm test
