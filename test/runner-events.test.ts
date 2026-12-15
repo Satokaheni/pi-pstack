@@ -64,3 +64,19 @@ test("a message that stopped at the output limit marks the run cut short, and a 
 	events.handle(message("stop"));
 	assert.equal(run.cutShort, false);
 });
+
+test("report_step keeps what the agent says is left, counted from its turns so far", () => {
+	const run = newRun();
+	const events = new RunEvents(run, () => {}, () => {}, "fix");
+	const turn = () => events.handle(line({ type: "message_end", message: { role: "assistant", content: [], stopReason: "toolUse" } }));
+	const report = (args: object) => events.handle(line({ type: "tool_execution_start", toolName: "report_step", toolCallId: "s", args: { step: "Find the cause", ...args } }));
+	const before = Date.now();
+	turn();
+	assert.ok((run.turnAt ?? 0) >= before);
+	report({ turns_left_min: 10, turns_left_max: 20 });
+	turn();
+	report({});
+	report({ turns_left_min: 30, turns_left_max: 40, estimate_note: "two modules" });
+	assert.deepEqual(run.estimates?.map(({ at, ...rest }) => (assert.ok(at >= before), rest)), [{ turn: 1, min: 10, max: 20 }, { turn: 2, min: 30, max: 40, trend: "up", note: "two modules" }]);
+	assert.equal(run.turnMs?.length, 2);
+});

@@ -412,7 +412,7 @@ function label(stage: string, story: string | undefined): string {
 }
 
 /** A tiny story has no plan. A none plan skips the proof only with its reason. */
-const proofSkipped = (step: WorkflowStep, s: StoryState): boolean =>
+export const proofSkipped = (step: WorkflowStep, s: StoryState): boolean =>
 	step.kind === "proof" && (!s.plan || (s.plan.proofMethod === "none" && s.plan.proofDetail.trim() !== ""));
 
 /** Moves the story to the first story step from `index` on that runs for it. Reaching a check starts it; reaching the pr step opens the PR. */

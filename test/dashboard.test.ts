@@ -331,3 +331,80 @@ test("the dashboard shows refresh pending on a marked run", () => {
 	marked.refreshPending = false;
 	assert.ok(!new Dashboard(theme, manager, () => []).render(120).map(strip).some((line) => line.includes("refresh pending")), "cleared once it restarted");
 });
+
+test("every layout shows a running subagent's time left, and why it changed", () => {
+	const estimates = [{ turn: 4, at: 0, min: 10, max: 20, trend: "up" as const, note: "cause is in two modules" }];
+	const now = Date.now();
+	const r = run("r1", undefined, { status: "running", startedAt: now - 4 * 60_000, endedAt: undefined, turnAt: now, turnMs: [60_000, 60_000, 60_000, 60_000], turns: 4, estimates, step: { text: "Find the cause", index: 2, total: 6, playbook: "bug-fix" } });
+	const manager = fakeManager([r, run("r2", undefined, { estimates })]);
+	const layouts = {
+		rows: new Dashboard(theme, manager, () => []).render(200),
+		side: new SidePanel(theme, manager, () => []).render(70),
+		agents: new AgentsView(theme, manager, () => [], () => 40, () => {}, () => {}, () => undefined).render(120),
+	};
+	for (const [name, lines] of Object.entries(layouts)) {
+		const text = lines.map(strip).join("\n");
+		assert.equal(text.match(/~10–20 min left/g)?.length, 1, `${name}:\n${text}`);
+		assert.match(text, /↑ cause is in two modules/, name);
+	}
+});
+
+test("a narrow Agents tab drops the model before the time left", () => {
+	const r = run("r1", undefined, { status: "running", startedAt: Date.now(), endedAt: undefined, turns: 1, model: "anthropic/claude-a-long-model-name", cost: 1 });
+	const at = (width: number) => strip(new AgentsView(theme, fakeManager([r]), () => [], () => 40, () => {}, () => {}, () => undefined, () => "overdue").render(width)[2]);
+	assert.match(at(100), /long-model-name.*taking longer than expected · \$1\.00/);
+	assert.match(at(60), /label r1 .*taking longer than expected · \$1\.00/);
+	assert.doesNotMatch(at(60), /model-name/);
+	assert.match(at(30), /label r1 .*\$1\.00/);
+});
+
+test("the rows and the side panel make room for the step and the time left", () => {
+	const r = run("r1", undefined, { status: "running", startedAt: Date.now(), endedAt: undefined, turns: 1, model: "anthropic/claude-a-long-model-name", cost: 1, step: { text: "Find the cause", index: 2, total: 6, playbook: "bug-fix" } });
+	const rows = new Dashboard(theme, fakeManager([r]), () => [], () => "overdue").render(80);
+	for (const line of rows) assert.ok(visibleWidth(line) <= 80);
+	assert.match(strip(rows[1]), /bug-fix ▰▰▱▱▱▱ 2\/6 .*\$1\.00$/);
+	assert.match(strip(rows[1]), /taking longer than expected {2}\$1\.00$/);
+	const long = { ...r, label: "a label of twenty-five ch" };
+	const tight = strip(new Dashboard(theme, fakeManager([long]), () => [], () => "overdue").render(80)[1]);
+	assert.match(tight, /2\/6 .* 0s {2}overdue {2}\$1\.00$/, "the short word when the long one does not fit");
+	const free = strip(new Dashboard(theme, fakeManager([{ ...r, cost: 0 }]), () => [], () => "overdue").render(40)[1]);
+	assert.match(free, /bug-fix ▰▰▱▱▱▱ 2\/6/, "the step comes before a time that does not fit");
+	const wide = strip(new Dashboard(theme, fakeManager([r]), () => [], () => "overdue").render(160)[1]);
+	assert.match(wide, /long-model-name.*taking longer than expected {2}\$1\.00$/);
+	const side = new SidePanel(theme, fakeManager([r]), () => [], () => "overdue").render(44).map(strip).join("\n");
+	assert.match(side, /taking longer than expected · \$1\.00/);
+});
+
+test("a time left that comes from outside is the one shown, and a note takes one line", () => {
+	const r = run("r1", undefined, { status: "running", startedAt: Date.now(), endedAt: undefined, turns: 1 });
+	const view = new AgentsView(theme, fakeManager([r]), () => [], () => 40, () => {}, () => {}, () => undefined, () => "overdue");
+	const lines = view.render(60);
+	assert.match(lines.map(strip).join("\n"), /taking longer than expected/);
+	for (const line of lines) assert.equal(visibleWidth(line), 60);
+});
+
+test("epicView puts the time left on each story and on the epic, and says when it waits for approval", () => {
+	const HOUR = 3_600_000;
+	const state: EpicState = {
+		...startEpic("checkout flow", "epic", Date.UTC(2026, 11, 12), DEFAULT_STEPS),
+		phase: "running",
+		approved: true,
+		order: ["a", "b"],
+		stories: { a: story("a", 1, { stage: "done" }), b: story("b", 1, { stage: "code" }) },
+	};
+	const board = { state, config: DEFAULT_WORKFLOW, auto: false, mergedPrs: new Set<string>() };
+	const left = { epic: { low: HOUR, high: 2 * HOUR }, stories: { b: { low: HOUR / 2, high: HOUR } } };
+	const view = epicView(board, true, false, "", false, left);
+	assert.equal(view.line, "checkout-flow · wave 1/1 · ~1–2 h left");
+	assert.deepEqual(view.stories.map((s) => s.detail), ["wave 1 · done", "wave 1 · code 1/3 · ~30–60 min left"]);
+	const waiting = epicView({ ...board, state: { ...state, phase: "awaiting-approval", approved: false } }, true, false, "", false, left);
+	assert.equal(waiting.line, "checkout-flow · awaiting approval · ~1–2 h after approval");
+	assert.equal(epicView(board, true).line, "checkout-flow · wave 1/1");
+	const resting = epicView(board, true, false, "", false, { epic: { low: 0, high: 0 }, stories: { b: { low: 0, high: 0 } } });
+	assert.deepEqual([resting.line, resting.stories[1].detail], ["checkout-flow · wave 1/1", "wave 1 · code 1/3"], "a story that only waits for its PR");
+	const at = (over: Partial<EpicState>, auto = false) => epicView({ ...board, state: { ...state, phase: "awaiting-approval", approved: false, ...over } }, true, auto, "", false, left).line;
+	assert.match(at({}) ?? "", /after approval$/);
+	assert.match(at({ approved: true }) ?? "", /h left$/, "a tiny epic needs no approval");
+	assert.match(at({}, true) ?? "", /h left$/, "auto mode skips it");
+	assert.match(at({ size: "small", stories: { a: story("a", 1, { stage: "done" }), b: story("b", 1, { stage: "impl" }) } }) ?? "", /h left$/, "its plan comes before the approval");
+});

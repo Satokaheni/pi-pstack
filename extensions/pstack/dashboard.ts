@@ -9,6 +9,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { shortModel } from "./models.ts";
+import { leftText, runLeft, type TimeLeft, Timings } from "./estimate.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
 
 export type TodoStatus = "pending" | "in_progress" | "completed";
@@ -34,9 +35,9 @@ export const AGENTS_KEY = "alt+a";
 
 /** What the dashboard shows of the orchestrator's epic: built by index.ts, so this file knows nothing of epic state. */
 export interface EpicView {
-	/** `checkout-flow · wave 2/3`. Absent while there is no epic. */
+	/** `checkout-flow · wave 2/3 · ~1–2 h left`. Absent while there is no epic. */
 	line?: string;
-	/** One entry per story, in epic order. `detail` is `wave 2 · code review 2/3` or `waiting on merge #12, #14`. */
+	/** One entry per story, in epic order. `detail` is `wave 2 · code review 2/3 · ~15–25 min left` or `waiting on merge #12, #14`. */
 	stories: { id: string; title: string; detail: string; stuck: boolean }[];
 	auto: boolean;
 	orchestrator: boolean;
@@ -49,6 +50,12 @@ export interface EpicView {
 export const READ_ONLY_TAG = "(read-only: driven by another Pi window)";
 /** On a running run that restarts at its next safe break to pick up new skills and agent files. */
 const REFRESH_PENDING = "refresh pending";
+
+/** Says how long a running run still takes. */
+export type LeftOf = (run: SubagentRun) => TimeLeft | undefined;
+const NO_HISTORY = new Timings(undefined);
+/** Without earlier runs to go by. */
+const ownPace: LeftOf = (run) => runLeft(run, NO_HISTORY, Date.now());
 
 /** One line of text: newlines and tabs from model-written titles must not break a row. */
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -82,6 +89,7 @@ export class Dashboard implements Component {
 		private readonly theme: Theme,
 		private readonly manager: SubagentManager,
 		private readonly todos: () => TodoItem[],
+		private readonly left: LeftOf = ownPace,
 	) {}
 
 	invalidate(): void {
@@ -110,11 +118,13 @@ export class Dashboard implements Component {
 	private renderRow(run: SubagentRun, width: number, labelWidth: number): string {
 		const t = this.theme;
 		const icon = statusIcon(run, t);
-		const right = runFacts(run).join("  ");
 		const label = run.status === "running" ? t.bold(run.label) : run.label;
 		const left = `${icon} ${fit(label, labelWidth)} `;
+		const progress = this.progress(run);
+		// Room for the playbook and its bar.
+		const right = runFacts(run, this.left, "  ", width - visibleWidth(left) - 2 - Math.min(24, visibleWidth(progress)));
 		const middleWidth = width - visibleWidth(left) - visibleWidth(right) - 2;
-		const middle = fit(this.progress(run), middleWidth);
+		const middle = fit(progress, middleWidth);
 		return truncateToWidth(`${left}${middle}  ${t.fg("dim", right)}`, width);
 	}
 
@@ -147,12 +157,28 @@ function statusIcon(run: SubagentRun, t: Theme): string {
 	}[run.status];
 }
 
-function runFacts(run: SubagentRun): string[] {
-	return [
-		shortModel(run.model, run.thinking),
-		formatElapsed((run.endedAt ?? Date.now()) - run.startedAt),
-		run.cost ? formatCost(run.cost) : "",
-	].filter(Boolean);
+/** The run's model, elapsed time, time left and cost, as far as they fit in `room`: the cost matters most, then the time left. */
+function runFacts(run: SubagentRun, left: LeftOf, separator: string, room: number): string {
+	const time = left(run);
+	const facts = [shortModel(run.model, run.thinking), formatElapsed((run.endedAt ?? Date.now()) - run.startedAt), leftText(time) ?? "", run.cost ? formatCost(run.cost) : ""];
+	const shown = ["", "", "", ""];
+	const line = () => shown.filter(Boolean).join(separator);
+	const put = (at: number, text: string): boolean => {
+		shown[at] = text;
+		if (visibleWidth(line()) <= room) return true;
+		shown[at] = "";
+		return false;
+	};
+	put(3, facts[3]);
+	if (!put(2, facts[2]) && time === "overdue") put(2, "overdue");
+	if (put(1, facts[1])) put(0, facts[0]);
+	return line();
+}
+
+/** Why the time left changed a lot, as the agent put it. */
+function changeNote(run: SubagentRun, t: Theme): string {
+	const estimate = run.status === "running" ? run.estimates?.at(-1) : undefined;
+	return estimate?.note ? t.fg("warning", `${estimate.trend === "up" ? "↑" : "↓"} ${estimate.note}`) : "";
 }
 
 function agentsTitle(manager: SubagentManager, t: Theme, name = "pstack agents"): string {
@@ -213,6 +239,8 @@ function rowProgress(run: SubagentRun, t: Theme, withPr = true): string {
 			parts.push(`${bar} ${t.fg("muted", `${index}/${total}`)}`);
 		}
 		parts.push(text);
+		const note = changeNote(run, t);
+		if (note) parts.push(note);
 		if (run.activity) parts.push(t.fg("dim", `· ${run.activity}`));
 	} else {
 		parts.push(t.fg("dim", run.activity ?? "starting…"));
@@ -248,6 +276,7 @@ export class SidePanel implements Component {
 		private readonly theme: Theme,
 		private readonly manager: SubagentManager,
 		private readonly todos: () => TodoItem[],
+		private readonly left: LeftOf = ownPace,
 	) {}
 
 	invalidate(): void {
@@ -309,13 +338,15 @@ export class SidePanel implements Component {
 			}
 			if (head.length) lines.push(indent(head.join(" ")));
 			for (const line of wrapTextWithAnsi(text, inner - 2).slice(0, 2)) lines.push(indent(line));
+			const note = changeNote(run, t);
+			if (note) lines.push(indent(note));
 			if (run.activity) lines.push(indent(t.fg("dim", `· ${run.activity}`)));
 		} else {
 			lines.push(indent(t.fg("dim", run.activity ?? "starting…")));
 		}
 		// A PR opened before the run finished gets its label and link on lines of their own.
 		if (run.status !== "done" && run.prUrl) lines.push(indent(prLabel(run, t)), indent(prLink(run.prUrl, t)));
-		lines.push(indent(t.fg("dim", runFacts(run).join(" · "))));
+		lines.push(indent(t.fg("dim", runFacts(run, this.left, " · ", inner - 2))));
 		return lines;
 	}
 }
@@ -354,6 +385,7 @@ export class AgentsView implements Component {
 		private readonly close: (result: AgentsViewResult) => void,
 		private readonly requestRender: () => void,
 		private readonly epic: () => EpicView | undefined = () => undefined,
+		private readonly left: LeftOf = ownPace,
 	) {
 		const runs = this.ordered(this.epic());
 		const running = runs.findIndex((run) => run.status === "running");
@@ -453,7 +485,7 @@ export class AgentsView implements Component {
 		const marker = selected ? t.fg("accent", "›") : " ";
 		const label = selected ? t.fg("accent", t.bold(run.label)) : run.status === "running" ? t.bold(run.label) : run.label;
 		const head = `${marker} ${statusIcon(run, t)} ${label}`;
-		const facts = t.fg("dim", runFacts(run).join(" · "));
+		const facts = t.fg("dim", runFacts(run, this.left, " · ", width - visibleWidth(head) - 3));
 		const gap = width - visibleWidth(head) - visibleWidth(facts) - 1;
 		const lines = [gap >= 2 ? `${head}${" ".repeat(gap)}${facts}` : head];
 		const indent = (text: string) => `    ${text}`;
@@ -475,6 +507,7 @@ export function mountDashboard(
 	todos: () => TodoItem[],
 	layout: () => DashboardLayout,
 	epic: () => EpicView | undefined = () => undefined,
+	left: LeftOf = ownPace,
 ): { refresh(): void; openAgents(ui: ExtensionContext["ui"]): Promise<AgentsViewResult>; dispose(): void } {
 	let current: { slot: Component; tui: TUI } | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -518,8 +551,8 @@ export function mountDashboard(
 		}
 		if (!current) {
 			setWidget((tui, theme) => {
-				const rows = new Dashboard(theme, manager, todos);
-				const panel = new SidePanel(theme, manager, todos);
+				const rows = new Dashboard(theme, manager, todos, left);
+				const panel = new SidePanel(theme, manager, todos, left);
 				const onSide = (columns: number) => layout() === "side" && columns >= SIDE_MIN_COLUMNS;
 				// Both overlays are non-capturing, so typing stays in the editor while they are up.
 				const sideOverlay = tui.showOverlay(panel, {
@@ -570,7 +603,7 @@ export function mountDashboard(
 		try {
 			return await ui.custom<AgentsViewResult>(
 				(tui, theme, _keybindings, done) =>
-					new AgentsView(theme, manager, todos, () => tui.terminal.rows, done, () => tui.requestRender(), epic),
+					new AgentsView(theme, manager, todos, () => tui.terminal.rows, done, () => tui.requestRender(), epic, left),
 				{ overlay: true, overlayOptions: { anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 } },
 			);
 		} finally {

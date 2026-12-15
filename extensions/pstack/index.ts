@@ -43,9 +43,11 @@ import type { OrchestratorDeps } from "./effects.ts";
 import { chooseSandbox } from "./isolation.ts";
 import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
-import type { Board } from "./next.ts";
+import { type Board, planPending } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
+import { epicLeft, storyLeft } from "./epic-estimate.ts";
+import { leftText, type Range, runLeft, Timings } from "./estimate.ts";
 import { limitsFromEnv, RepeatCalls } from "./guards.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, restrictedTools, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
@@ -355,9 +357,9 @@ const prNumber = (url: string): string => {
 /**
  * What the dashboard shows of the epic: `checkout-flow · wave 2/3`, per story `wave 2 · code review 2/3`, and the epic's
  * mode: a container epic's with the session's isolation status, a plain epic's on its own (the status alone with no epic).
- * `readOnly`: another Pi window drives the epic.
+ * `readOnly`: another Pi window drives the epic. `left`: the time left of the epic and of its stories, where known.
  */
-export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false, status = "", readOnly = false): EpicView {
+export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false, status = "", readOnly = false, left: { epic?: Range; stories: Record<string, Range | undefined> } = { stories: {} }): EpicView {
 	if (!board) return { stories: [], auto, orchestrator, isolation: status };
 	const { state, config, mergedPrs } = board;
 	const stories = state.order.map((id) => state.stories[id]).filter(Boolean);
@@ -366,8 +368,12 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 	const wave = open.length > 0 ? Math.min(...open.map((s) => s.wave)) : waves;
 	const line = `${state.slug.replace(/^\d{4}-\d{2}-\d{2}-/, "")} · ${state.phase === "running" && waves > 0 ? `wave ${wave}/${waves}` : state.phase.replace(/-/g, " ")}`;
 	const waiting = waitingOnMerge(state, mergedPrs);
+	// Nothing to wait for but a PR or a check is no time to show.
+	const time = (range: Range | undefined, then?: string) => (range?.high ? leftText(range, then) : undefined);
+	const asksUser = state.phase === "awaiting-approval" && !state.approved && !auto && !planPending(state);
+	const epicTime = time(left.epic, asksUser ? "after approval" : "left");
 	return {
-		line,
+		line: [line, epicTime].filter(Boolean).join(" · "),
 		auto,
 		orchestrator,
 		...(readOnly ? { readOnly } : {}),
@@ -382,7 +388,7 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 			const stage = (stuck ? s.stuckAt?.stage : s.stage) ?? s.stage;
 			const rounds = loop === undefined ? "" : ` ${Math.min(limitOf(state, s, loop), (s.rounds[loop] ?? 0) + (stuck ? 0 : 1))}/${limitOf(state, s, loop)}`;
 			const label = stuck ? `stuck at ${stage.replace(/-/g, " ")}` : s.stage.replace(/-/g, " ");
-			return { id, title: s.spec.title, detail: `wave ${s.wave} · ${label}${rounds}`, stuck };
+			return { id, title: s.spec.title, detail: [`wave ${s.wave}`, `${label}${rounds}`, time(left.stories[id])].filter(Boolean).join(" · "), stuck };
 		}),
 	};
 }
@@ -478,15 +484,29 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
 	let dashboard: ReturnType<typeof mountDashboard> | undefined;
+	const makeTimings = (m: SubagentManager, link: Core["link"]): Timings => {
+		const made = new Timings(path.join(deps.home, ".pi", "agent", "pstack", "timings.jsonl"), (line) => link.log?.(line));
+		made.watch(m);
+		return made;
+	};
+	const noHistory = new Timings(undefined);
+	const timings = (): Timings => core?.timings ?? noHistory;
+	const timeLeft = ({ state, config }: Omit<Board, "roleRuns">, runs: readonly SubagentRun[]) => {
+		const now = Date.now();
+		return {
+			epic: epicLeft(state, config.maxParallelStories, runs, timings(), now),
+			stories: Object.fromEntries(state.order.filter((id) => state.stories[id]).map((id) => [id, storyLeft(state, id, runs, timings(), now)])),
+		};
+	};
 	const mount = (m: SubagentManager) => {
 		const epic = (): EpicView | undefined => {
 			if (!core) return undefined;
 			// A core made by an older pstack (before a /reload) has no isolation status and no owner.
 			const { orchestrator } = core;
 			const board = orchestrator.snapshot();
-			return epicView(board, orchestrator.mode, orchestrator.auto(), orchestrator.isolationStatus?.() ?? "", orchestrator.readOnly?.() ?? false);
+			return epicView(board, orchestrator.mode, orchestrator.auto(), orchestrator.isolationStatus?.() ?? "", orchestrator.readOnly?.() ?? false, board && timeLeft(board, m.runs));
 		};
-		dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout, epic);
+		dashboard = mountDashboard((factory) => ui?.setWidget("pstack", factory), m, () => todos, () => layout, epic, (run) => runLeft(run, timings(), Date.now()));
 	};
 	if (manager) mount(manager);
 
@@ -624,6 +644,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			{ owner },
 		);
 		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {}, owner, stopOwner: () => {} };
+		made.timings = makeTimings(m, link);
 		// The main session's runs keep a record in the main checkout, so a restart can offer the ones it cut off.
 		if (root && savesRuns()) {
 			const knownAgents = () => new Set([...loadRoles(configDirs(root, deps.home, PKG_DIR)).keys(), ...agents.keys(), "general"]);
@@ -732,8 +753,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			if (root) ensureExcluded(root);
 			const key = root ?? path.resolve(ctx.cwd);
 			const found = cores().get(key);
-			// A core made by an older pstack (before a /reload) has no rubber ducks yet.
-			if (found) found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
+			// A core made by an older pstack (before a /reload) has no rubber ducks or run times yet.
+			if (found) {
+				found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
+				found.timings ??= makeTimings(found.manager, found.link);
+			}
 			core = found ?? newCore(key, root);
 			core.link.bind(pi);
 			// Every new runtime loads herdr's extension again, with its count at zero, and herdr ignores our events until its own
@@ -986,6 +1010,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				"",
 				`You are pstack subagent "${subagentLabel}" (${subagentId}). The agent that delegated this task watches a dashboard of your progress.`,
 				'Call report_step when you start each step of the playbook or plan you follow. Give the step a short name, its number and the total, and the playbook when there is one, such as step "Plan the fix", index 3, total 6, playbook "bug-fix".',
+				"In each report_step, give turns_left_min and turns_left_max: your range for how many more of your own turns the whole task needs, up to your final report, not only this step. A turn is one reply of yours with its tool calls. Keep the range wide while much is unknown. When you learn something that changes it a lot, call report_step again with the new range, and say why in estimate_note. Call it together with your next tool call, so it takes no turn of its own.",
 				`${helperType === undefined ? "When you open a pull request, call report_step with pr_url. " : ""}Your final message is your report to that agent.`,
 			);
 		}
@@ -1460,13 +1485,16 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerTool({
 			name: "report_step",
 			label: "Report step",
-			description: "Tell the delegating agent's dashboard which step you are on, and the PR URL once you open one.",
+			description: "Tell the delegating agent's dashboard which step you are on, how many turns the whole task still needs, and the PR URL once you open one.",
 			promptSnippet: "Report your current playbook step or PR URL to the delegating agent's dashboard.",
 			parameters: Type.Object({
 				step: Type.String({ description: 'Short step name, such as "Reproduce" or "Plan the fix"' }),
 				index: Type.Optional(Type.Number({ description: "1-based step number" })),
 				total: Type.Optional(Type.Number({ description: "Number of steps" })),
 				playbook: Type.Optional(Type.String({ description: 'Playbook name, such as "bug-fix"' })),
+				turns_left_min: Type.Optional(Type.Number({ description: "Fewest turns the whole task still needs, up to your final report" })),
+				turns_left_max: Type.Optional(Type.Number({ description: "Most turns the whole task still needs" })),
+				estimate_note: Type.Optional(Type.String({ description: 'Why the range changed a lot, in a few words, such as "cause is in two modules"' })),
 				pr_url: Type.Optional(Type.String()),
 			}),
 			async execute() {

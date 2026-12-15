@@ -49,7 +49,7 @@ When a subagent starts, a tab bar appears on the top line of Pi:
  Chat   Agents  2 running · 1 PR ready · $0.08                       alt+a switch
 ```
 
-Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagent's playbook step, progress bar, model, elapsed time, cost, branch and report headline. A subagent shows **PR ready** with its link once it opens a pull request and finishes. pstack checks the PR with `gh` every minute, so it switches to **PR closed** or **PR merged** when that happens on GitHub. The link is clickable: click it in Pi's default fullscreen mode, or ctrl+click it in regular mode.
+Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagent's playbook step, progress bar, model, elapsed time, [time left](#time-left), cost, branch and report headline. A subagent shows **PR ready** with its link once it opens a pull request and finishes. pstack checks the PR with `gh` every minute, so it switches to **PR closed** or **PR merged** when that happens on GitHub. The link is clickable: click it in Pi's default fullscreen mode, or ctrl+click it in regular mode.
 
 | Key | Agents tab |
 | --- | --- |
@@ -58,6 +58,14 @@ Press `alt+a` or run `/agents` to open the **Agents** tab. It shows each subagen
 | `s` | Stop it |
 | `c` | Clear finished subagents |
 | `esc` or `alt+a` | Back to Chat |
+
+### Time left
+
+A running subagent shows how long its whole task still takes, such as `~15–25 min left`. For a bug fix that covers finding the cause, planning and fixing, not only the current step. The subagent says how many turns it still needs, and says so again when it learns something. pstack turns that into time by how long its usual turn takes, so one long wait for a helper or a test run does not upset it. When the estimate changes a lot, the reason is shown, such as `↑ cause is in two modules`.
+
+In orchestrator mode one task is many runs, so each story's heading shows the time left of the story, and the tab bar that of the epic. The low end assumes that every remaining step passes the first time. The high end assumes that each remaining check fails once. Time spent waiting for you is left out: an approval, a merge or a stuck story. In a window that only watches an epic, the running step counts in full until the story moves on.
+
+It is a guess, and early guesses are rough. It starts as `estimating…`, and a run past its estimate shows `taking longer than expected`. A story shows nothing until at least one role run has finished on this computer. Estimates get better as runs finish: pstack keeps how long each took, and how far off its estimate was, in `~/.pi/agent/pstack/timings.jsonl`. The file has numbers and the names of steps, agents, models and pstack's own playbooks, but no task text or paths. pstack trims it to the last 500 lines when it starts and finds more than 1,000. Delete it to start over.
 
 `/dashboard tabs|side|above` changes the layout. `side` is a panel at the top right, and `above` is rows above the input. `PSTACK_DASHBOARD` sets the default layout.
 
