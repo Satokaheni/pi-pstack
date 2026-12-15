@@ -163,11 +163,14 @@ export class Orchestrator {
 
 	/**
 	 * Where the epic's agents, commands and worktrees run: the host for a plain epic, the session's container for a
-	 * container epic. A container epic with no container gets a sandbox that refuses everything: its code is in the volume.
+	 * container epic. An epic that cannot run now (no container, another engine's volume, a plain epic under
+	 * requireIsolation) gets a sandbox that refuses everything, so no caller can reach the wrong place.
 	 */
 	sandbox(): Sandbox {
+		const problem = this.sandboxProblem();
+		if (problem) return new PausedSandbox(problem);
 		if ((this.epic?.isolation ?? "plain") === "plain") return this.plain;
-		return this.chosen.sandbox.mode === "container" ? this.chosen.sandbox : new PausedSandbox(this.sandboxProblem() ?? this.chosen.status);
+		return this.chosen.sandbox.mode === "container" ? this.chosen.sandbox : new PausedSandbox(this.chosen.status);
 	}
 
 	/** The session's sandbox, for runs outside the epic. */

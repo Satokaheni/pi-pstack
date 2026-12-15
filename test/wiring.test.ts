@@ -965,6 +965,33 @@ test("under requireIsolation, the duck and own-session tasks wait out the check 
 	assert.equal(second.manager.started[0].sandbox, container, "it waited for the container instead of starting on the host");
 });
 
+test("the epic's sandbox refuses every call while the epic cannot run, whatever the session's sandbox is", async () => {
+	// A container epic whose work is in podman's volume, in a docker session: never the docker container.
+	saveSmall({ stage: "code", ...CONTAINER_STORY }, { isolation: "container", engine: "podman" });
+	const container = new FakeContainer();
+	const first = setup(ALL_MODELS, OK, { deps: { chooseSandbox: async () => DOCKER(container) } });
+	await first.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	const epicBox = (cores().get(dirs.repo)?.orchestrator as unknown as { sandbox(): Sandbox }).sandbox();
+	assert.notEqual(epicBox, container);
+	await assert.rejects(epicBox.runCommand("true", "/work", 1000), /this epic's work is in podman's volume/);
+	assert.deepEqual(container.calls, []);
+	await first.emit("session_shutdown", { reason: "quit" }, first.ctx);
+
+	// A plain epic under requireIsolation: never the host.
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"requireIsolation":true}');
+	saveSmall({ stage: "impl", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
+	const commands: string[] = [];
+	const host = recordingPlain(commands);
+	const second = setup(ALL_MODELS, OK, { deps: { sandbox: host, chooseSandbox: async () => ({ sandbox: host, status: NO_ENGINE }) } });
+	await second.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	const plainBox = (cores().get(dirs.repo)?.orchestrator as unknown as { sandbox(): Sandbox }).sandbox();
+	await assert.rejects(plainBox.runCommand("true", dirs.wt, 1000), /requireIsolation is on/);
+	assert.deepEqual(commands, []);
+});
+
 test("a plain epic stays plain when an engine appears", async () => {
 	const state = saveSmall({ stage: "impl", worktree: dirs.wt, branch: "pstack/s1", base: "main", started: true });
 	const container = new FakeContainer();

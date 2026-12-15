@@ -205,7 +205,7 @@ const prNumber = (url: string): string => {
 
 /**
  * What the dashboard shows of the epic: `checkout-flow · wave 2/3`, per story `wave 2 · code review 2/3`, and the epic's
- * mode with the session's isolation status (the status alone with no epic).
+ * mode: a container epic's with the session's isolation status, a plain epic's on its own (the status alone with no epic).
  */
 export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrator: boolean, auto = board?.auto ?? false, status = ""): EpicView {
 	if (!board) return { stories: [], auto, orchestrator, isolation: status };
@@ -220,7 +220,8 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 		line,
 		auto,
 		orchestrator,
-		isolation: [`${state.isolation ?? "plain"} epic`, status].filter(Boolean).join(" · "),
+		// A plain epic's agents run on the host whatever the session has, so the session's status would mislead.
+		isolation: (state.isolation ?? "plain") === "plain" ? "plain epic (agents on the host)" : ["container epic", status].filter(Boolean).join(" · "),
 		stories: state.order.filter((id) => state.stories[id]).map((id) => {
 			const s = state.stories[id];
 			const stuck = s.stage === "stuck";

@@ -61,7 +61,8 @@ const valuesOf = (args: string[], flag: string) => args.flatMap((a, i) => (a ===
 test("runArgs carries every required flag and no forbidden one", () => {
 	const args = runArgs(config());
 	const joined = args.join(" ");
-	assert.deepEqual(args.slice(0, 4), ["run", "-d", "--name", "pstack-0123456789ab-42"]);
+	// --pull=never: the image is the one ensureImage built or checked, never one a registry hands back by that name.
+	assert.deepEqual(args.slice(0, 5), ["run", "--pull=never", "-d", "--name", "pstack-0123456789ab-42"]);
 	for (const flag of ["--user 1000:1000", "--cap-drop ALL", "--security-opt no-new-privileges", "--read-only", "--tmpfs /tmp", "--tmpfs /home/agent"]) {
 		assert.ok(joined.includes(flag), flag);
 	}
@@ -72,7 +73,22 @@ test("runArgs carries every required flag and no forbidden one", () => {
 	assert.ok(mounts.includes(`type=bind,src=${config().outbox},dst=/outbox`));
 	assert.ok(mounts.includes(`type=bind,src=${config().briefs},dst=/briefs,readonly`), "the container cannot write the folder the host writes briefs into");
 	assert.ok(mounts.includes(`type=bind,src=${config().readOnly[0].host},dst=/roles/user,readonly`));
-	assert.deepEqual(valuesOf(args, "-e"), ["HOME=/home/agent", "npm_config_cache=/cache/npm", "PSTACK_IN_SANDBOX=1", "PI_CODING_AGENT_DIR=/home/agent/pi-agent"]);
+	assert.deepEqual(valuesOf(args, "-e"), [
+		"HOME=/home/agent",
+		"npm_config_cache=/cache/npm",
+		"PIP_CACHE_DIR=/cache/pip",
+		"BUN_INSTALL_CACHE_DIR=/cache/bun",
+		"PSTACK_IN_SANDBOX=1",
+		"PI_CODING_AGENT_DIR=/home/agent/pi-agent",
+		// The second layer of git guards, pstack's own values: no prompt, no ssh, no credential helper, no askpass.
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_SSH_COMMAND=false",
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=credential.helper",
+		"GIT_CONFIG_VALUE_0=",
+		"GIT_CONFIG_KEY_1=core.askPass",
+		"GIT_CONFIG_VALUE_1=",
+	]);
 	assert.deepEqual(args.slice(-3), ["pstack-agent:abc", "sleep", "infinity"]);
 	for (const forbidden of ["--privileged", "--network", "docker.sock", "podman.sock"]) {
 		assert.ok(!args.some((a) => a.includes(forbidden)), forbidden);
@@ -472,7 +488,7 @@ test("after shutdown the sandbox starts nothing, and a start that was under way 
 	await sandbox.shutdown();
 	started();
 	await assert.rejects(starting, { message: "the sandbox is shut down" });
-	assert.deepEqual(during.map((c) => c.args.slice(0, 2)), [["container", "inspect"], ["run", "-d"], ["rm", "-f"], ["rm", "-f"]]);
+	assert.deepEqual(during.map((c) => c.args.slice(0, 2)), [["container", "inspect"], ["run", "--pull=never"], ["rm", "-f"], ["rm", "-f"]]);
 	assert.ok(!during.some((c) => c.args.includes("/opt/pstack/sandbox/agent-dir.sh")), "no setup in a container that is going");
 });
 
@@ -944,7 +960,7 @@ function outboxScratch() {
 	return { dir, outbox, fetches, hostExec, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test("exportBranch bundles in the container and force-fetches into the host repo from mainRoot", async () => {
+test("exportBranch bundles in the container and fetches into the host repo from mainRoot, never by force", async () => {
 	const o = outboxScratch();
 	try {
 		const c = config({ outbox: o.outbox });
@@ -966,7 +982,7 @@ test("exportBranch bundles in the container and force-fetches into the host repo
 		assert.equal(o.fetches.length, 1);
 		const [fetch] = o.fetches;
 		assert.equal(fetch.cwd, c.mainRoot);
-		assert.deepEqual(fetch.args, ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", fetch.copyAt, "+refs/heads/pstack/s1-x-a1:refs/heads/pstack/s1-x-a1"]);
+		assert.deepEqual(fetch.args, ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", fetch.copyAt, "refs/heads/pstack/s1-x-a1:refs/heads/pstack/s1-x-a1"]);
 		// The host fetched its own copy, not the outbox file, and both are gone afterwards.
 		assert.equal(fetch.bytes, "BUNDLE BYTES");
 		assert.ok(!fetch.copyAt.startsWith(o.outbox));
@@ -1012,6 +1028,43 @@ test("a link or hard link planted at the bundle path is refused, never followed,
 		}
 	} finally {
 		o.done();
+	}
+});
+
+test("an export moves the host's branch forward, and a host branch that moved on its own is kept, with the tree's tip set beside it", async () => {
+	const h = inPlace();
+	try {
+		const tree = join(h.work, "trees", "s1");
+		h.must(h.dir, "clone", "-q", h.repo, tree);
+		h.must(tree, "checkout", "-q", "-b", "pstack/s1");
+		writeFileSync(join(tree, "s.txt"), "story\n");
+		h.must(tree, "add", "-A");
+		h.must(tree, "commit", "-q", "-m", "story");
+		const tip = h.must(tree, "rev-parse", "HEAD").trim();
+		const init = h.must(h.repo, "rev-parse", "HEAD").trim();
+
+		// The host's branch is behind: it moves forward.
+		h.must(h.repo, "branch", "pstack/s1", init);
+		await h.sandbox.exportBranch(h.repo, { branch: "pstack/s1", dir: "/work/trees/s1" });
+		assert.equal(h.must(h.repo, "rev-parse", "pstack/s1").trim(), tip);
+
+		// Someone committed on the host's branch, and the tree moved on too: the host's commit is never dropped.
+		h.must(h.repo, "checkout", "-q", "pstack/s1");
+		writeFileSync(join(h.repo, "h.txt"), "host\n");
+		h.must(h.repo, "add", "-A");
+		h.must(h.repo, "commit", "-q", "-m", "host");
+		h.must(h.repo, "checkout", "-q", "main");
+		const hostTip = h.must(h.repo, "rev-parse", "pstack/s1").trim();
+		writeFileSync(join(tree, "s.txt"), "story 2\n");
+		h.must(tree, "commit", "-q", "-am", "story 2");
+		const newTip = h.must(tree, "rev-parse", "HEAD").trim();
+		await assert.rejects(h.sandbox.exportBranch(h.repo, { branch: "pstack/s1", dir: "/work/trees/s1" }), {
+			message: `the host's pstack/s1 (${hostTip}) has commits the tree's does not, so it was kept; the tree's pstack/s1 (${newTip}) is at refs/pstack/diverged/pstack/s1`,
+		});
+		assert.equal(h.must(h.repo, "rev-parse", "pstack/s1").trim(), hostTip);
+		assert.equal(h.must(h.repo, "rev-parse", "refs/pstack/diverged/pstack/s1").trim(), newTip);
+	} finally {
+		h.done();
 	}
 });
 

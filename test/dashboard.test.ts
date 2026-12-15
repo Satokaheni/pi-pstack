@@ -164,6 +164,8 @@ test("tags show without an epic, and none show when both are off", () => {
 	assert.deepEqual(epicView(undefined, true, true), { stories: [], auto: true, orchestrator: true, isolation: "" });
 });
 
+const NO_ENGINE_STATUS = "not isolated: no container engine answered";
+
 test("the dashboard shows the isolation status", () => {
 	const state: EpicState = { ...startEpic("checkout flow", "small", Date.UTC(2026, 11, 14), DEFAULT_STEPS, "container"), phase: "running", approved: true };
 	const board = { state, config: DEFAULT_WORKFLOW, auto: false, mergedPrs: new Set<string>() };
@@ -171,8 +173,11 @@ test("the dashboard shows the isolation status", () => {
 	assert.equal(view.isolation, "container epic · not isolated: no container engine answered");
 	const bar = strip(tabBar(fakeManager([]), theme, "chat", 160, view));
 	assert.match(bar, /checkout-flow · wave 1\/1 · container epic · not isolated: no container engine answered/);
-	// An epic saved before isolation ran plain; with no epic, the session's status alone.
-	assert.equal(epicView({ ...board, state: { ...state, isolation: undefined } }, true, false, "isolated: docker").isolation, "plain epic · isolated: docker");
+	// An epic saved before isolation ran plain. Its agents are on the host, whatever the session's status says.
+	assert.equal(epicView({ ...board, state: { ...state, isolation: undefined } }, true, false, "isolated: docker").isolation, "plain epic (agents on the host)");
+	assert.equal(epicView({ ...board, state: { ...state, isolation: "plain" } }, true, false, NO_ENGINE_STATUS).isolation, "plain epic (agents on the host)");
+	assert.doesNotMatch(strip(tabBar(fakeManager([]), theme, "chat", 160, epicView({ ...board, state: { ...state, isolation: "plain" } }, true, false, "isolated: docker"))), /isolated/);
+	// With no epic, the session's status alone.
 	const idle = epicView(undefined, true, false, "checking isolation...");
 	assert.equal(idle.isolation, "checking isolation...");
 	assert.match(strip(tabBar(fakeManager([]), theme, "chat", 120, idle)), /ORCH checking isolation\.\.\./);

@@ -18,6 +18,20 @@ const GIT_CONFIG: [string, string][] = [
 	["core.askPass", ""],
 ];
 
+/** No prompt and no ssh for git: a push the remote guard missed has nothing to authenticate with. */
+const GIT_NO_AUTH: [string, string][] = [
+	["GIT_TERMINAL_PROMPT", "0"],
+	// git runs this instead of ssh, so the user's ssh keys cannot push either.
+	["GIT_SSH_COMMAND", "false"],
+];
+
+/** withoutCredentials' git guards as a whole environment of their own: the container's second layer, set by pstack. */
+export const GIT_GUARDS: Readonly<Record<string, string>> = Object.freeze({
+	...Object.fromEntries(GIT_NO_AUTH),
+	GIT_CONFIG_COUNT: String(GIT_CONFIG.length),
+	...Object.fromEntries(GIT_CONFIG.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])),
+});
+
 /** Deletes every spelling of `name`: Windows reads environment names case-insensitively. */
 function drop(env: NodeJS.ProcessEnv, name: string): void {
 	for (const key of Object.keys(env)) if (key.toUpperCase() === name) delete env[key];
@@ -309,10 +323,8 @@ export function withoutCredentials(env: NodeJS.ProcessEnv, ghConfigDir: string):
 	for (const name of TOKEN_VARS) drop(out, name);
 	addGitConfig(out, GIT_CONFIG);
 	set(out, "GH_CONFIG_DIR", ghConfigDir);
-	set(out, "GIT_TERMINAL_PROMPT", "0");
 	set(out, "GCM_INTERACTIVE", "never");
 	set(out, "GH_PROMPT_DISABLED", "1");
-	// git runs this instead of ssh, so the user's ssh keys cannot push either.
-	set(out, "GIT_SSH_COMMAND", "false");
+	for (const [name, value] of GIT_NO_AUTH) set(out, name, value);
 	return out;
 }

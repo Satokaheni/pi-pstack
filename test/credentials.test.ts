@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 
 // The user's token as pstack loads: the extension's own calls keep it, agents never see it.
 process.env.GH_TOKEN = "user-token";
-const { emptyGhConfigDir, withoutCredentials } = await import("../extensions/pstack/credentials.ts");
+const { emptyGhConfigDir, GIT_GUARDS, withoutCredentials } = await import("../extensions/pstack/credentials.ts");
 const { runCommand, runTool } = await import("../extensions/pstack/mechanics.ts");
 const { childEnv } = await import("../extensions/pstack/runner.ts");
 
@@ -30,6 +30,18 @@ test("withoutCredentials drops the tokens, hides gh's config and clears git's cr
 	assert.equal(env[`GIT_CONFIG_VALUE_${keys.indexOf("credential.helper")}`], "");
 	assert.equal(Number(env.GIT_CONFIG_COUNT), keys.length);
 	assert.ok(env.GIT_SSH_COMMAND, "git cannot use the user's ssh keys");
+});
+
+test("the container's git guards are withoutCredentials' own, with no host value in them", () => {
+	const env = withoutCredentials({ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "me", GIT_SSH_COMMAND: "ssh -i key" }, "/empty");
+	for (const [name, value] of Object.entries(GIT_GUARDS)) {
+		const at = /^GIT_CONFIG_(KEY|VALUE)_(\d+)$/.exec(name);
+		// withoutCredentials appends after the user's entries; the container has none, so its guards start at 0.
+		const shifted = at ? `GIT_CONFIG_${at[1]}_${Number(at[2]) + 1}` : name;
+		if (name === "GIT_CONFIG_COUNT") assert.equal(Number(env[name]), Number(value) + 1);
+		else assert.equal(env[shifted], value, name);
+	}
+	assert.deepEqual(Object.keys(GIT_GUARDS).sort(), ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT"]);
 });
 
 test("git finds no stored credential under withoutCredentials", () => {

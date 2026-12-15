@@ -4,7 +4,7 @@ import { chmodSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mk
 import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { CAPS, exportFiles, pathProblem } from "../../sandbox/export-files.mjs";
-import { emptyGhConfigDir, USER_ENV, withoutCredentials } from "./credentials.ts";
+import { emptyGhConfigDir, GIT_GUARDS, USER_ENV, withoutCredentials } from "./credentials.ts";
 import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT, type StreamExecLike, streamExec } from "./engine.ts";
 import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
@@ -160,7 +160,8 @@ export function runArgs(c: ContainerConfig): string[] {
 	checkName(c.image);
 	checkName(c.name);
 	return [
-		"run", "-d", "--name", c.name,
+		// Never a registry's image of that name: only the one ensureImage built or checked.
+		"run", "--pull=never", "-d", "--name", c.name,
 		"--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/agent",
 		"--mount", "type=volume,src=pstack-cache,dst=/cache",
@@ -170,7 +171,10 @@ export function runArgs(c: ContainerConfig): string[] {
 		"--mount", bind(c.outbox, "/outbox", false),
 		"--mount", bind(c.briefs, "/briefs", true),
 		...c.readOnly.flatMap((r) => ["--mount", bind(r.host, r.sandbox, true)]),
-		"-e", "HOME=/home/agent", "-e", "npm_config_cache=/cache/npm", "-e", "PSTACK_IN_SANDBOX=1", "-e", `PI_CODING_AGENT_DIR=${PI_AGENT_DIR}`,
+		"-e", "HOME=/home/agent", "-e", "npm_config_cache=/cache/npm", "-e", "PIP_CACHE_DIR=/cache/pip", "-e", "BUN_INSTALL_CACHE_DIR=/cache/bun",
+		"-e", "PSTACK_IN_SANDBOX=1", "-e", `PI_CODING_AGENT_DIR=${PI_AGENT_DIR}`,
+		// On the command line, so the empty values hold in every engine: a name-only -e may drop an empty one.
+		...Object.entries(GIT_GUARDS).flatMap(([name, value]) => ["-e", `${name}=${value}`]),
 		c.image, "sleep", "infinity",
 	];
 }
@@ -760,12 +764,13 @@ export class ContainerSandbox implements Sandbox {
 			}
 			if (!copied) throw new Error(`the exported bundle for ${branch} is not a plain file`);
 			// The bundle is model-made: only its one branch comes in (no tags, no submodules), and every object is checked.
-			const fetched = await this.hostExec(
-				"git",
-				["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", copy, `+refs/heads/${branch}:refs/heads/${branch}`],
-				mainRoot,
-			);
-			if (fetched.error) throw new Error(`git fetch of the exported bundle for ${branch} failed: ${outputOf(fetched)}`);
+			// Never by force: a host branch that moved on its own keeps its commits.
+			const fetch = (refspec: string) => this.hostExec("git", ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", copy, refspec], mainRoot);
+			const fetched = await fetch(`refs/heads/${branch}:refs/heads/${branch}`);
+			if (fetched.error) {
+				const diverged = await this.divergedBranch(mainRoot, branch, () => fetch(`+refs/heads/${branch}:refs/pstack/diverged/${branch}`));
+				throw new Error(diverged ?? `git fetch of the exported bundle for ${branch} failed: ${outputOf(fetched)}`);
+			}
 		} finally {
 			// The host's own private temp folder, which nothing else writes: unlike the outbox, it may be removed whole.
 			rmSync(tmp, { recursive: true, force: true });
@@ -775,6 +780,28 @@ export class ContainerSandbox implements Sandbox {
 				// Gone already; a link or folder planted there is left alone.
 			}
 		}
+	}
+
+	/**
+	 * After a refused fetch: when the host's branch has commits the tree's lacks, fetches the tree's tip beside it, at
+	 * refs/pstack/diverged/<branch>, and says where both are. Undefined when the refusal had another cause.
+	 */
+	private async divergedBranch(mainRoot: string, branch: string, fetchAside: () => Promise<ToolOutput>): Promise<string | undefined> {
+		const aside = `refs/pstack/diverged/${branch}`;
+		const sha = async (ref: string) => {
+			const out = await this.hostExec("git", ["rev-parse", "--verify", "-q", `${ref}^{commit}`], mainRoot);
+			return out.error ? undefined : out.stdout.trim();
+		};
+		const host = await sha(`refs/heads/${branch}`);
+		if (!host || (await fetchAside()).error) return undefined;
+		const tip = await sha(aside);
+		const ancestor = await this.hostExec("git", ["merge-base", "--is-ancestor", host, aside], mainRoot);
+		// Exit 1 is "not an ancestor"; anything else is git failing, which the refusal's own output explains better.
+		if (tip && (ancestor.error as { code?: unknown } | undefined)?.code === 1) {
+			return `the host's ${branch} (${host}) has commits the tree's does not, so it was kept; the tree's ${branch} (${tip}) is at ${aside}`;
+		}
+		await this.hostExec("git", ["update-ref", "-d", aside], mainRoot);
+		return undefined;
 	}
 
 	/**
