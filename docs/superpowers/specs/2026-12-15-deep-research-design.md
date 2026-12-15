@@ -37,8 +37,9 @@ Web package: `pi-web-access` 0.48.0, pinned, with its code checked before instal
 
 - **`skills/deep-research/`**: `SKILL.md` for the coordinator.
 - **`agents/researcher.md`, `agents/report-writer.md`**: the two personas, used as `subagent_type`.
-- **Web tools for researchers only.** In orchestrator mode a helper gets a fixed read-only tool list, which leaves out web tools. `researcher.md` names three more (`web_search`, `fetch_content`, `get_search_content`), and pstack allows them for that type alone. The main session and other helpers keep today's list. The extra tools are read from the packaged agent file and checked against a fixed list in code, so a brief or a project file cannot widen them.
-- **`save_report`**: main session only. It writes the full text of a finished `report-writer` run from this conversation to `<main checkout>/.pi/pstack/research/<date>-<title>.md`. The model gives a title, never a path. It never overwrites. The folder is ignored by git, so a report is not committed by accident.
+- **A fixed tool list for each persona, in both modes.** A researcher has `read`, `grep`, `find`, `ls` and three web tools (`web_search`, `fetch_content`, `get_search_content`). The writer has the first four. Neither has a shell or can start subagents, so a hostile page has less to work with and the researcher limit holds. The list comes from the packaged agent file and is checked against a fixed list in code, so a brief or a project file cannot widen it. The main session and other helpers keep today's tools.
+- **`notesFrom` on `task`.** It adds finished subagents' full reports to the next subagent's brief. The main session does not retype the notes, which would cost tokens and could change them.
+- **`save_report`**: main session only. It writes the full text of a finished `report-writer` run from this conversation to `<main checkout>/.pi/pstack/research/<date>-<title>.md`, or under the session's folder when it is not in a git repository. The model gives a title, never a path. It never overwrites. The folder is ignored by git, so a report is not committed by accident.
 - **Missing web tools.** If `pi-web-access` is not installed, the skill says so, gives the install command and stops. It never installs it.
 - **Models.** Two new lines in the model rule: `deep-research researcher` and `deep-research writer`. With no line, both run on the main session's model.
 - **Setup and docs.** `setup/install.ps1` and `install.sh` install `npm:pi-web-access@0.48.0`, and write a `web-search.json` that allows only Exa when there is none. README, `docs/harness/pi.md` and the guide describe the skill.
@@ -52,11 +53,12 @@ Web package: `pi-web-access` 0.48.0, pinned, with its code checked before instal
 
 ## Testing
 
-- Unit tests with fakes: only `researcher` gets the web tools, in both modes; an unknown tool name in an agent file is ignored; `save_report` refuses a run that is unfinished, of another type or from another conversation, and refuses path characters; it keeps a report longer than the 48 KB message cap whole; a name already taken gets a number.
+- Unit tests with fakes: a researcher and a writer get exactly their own tools, in both modes, and other helpers get no web tools; an unknown tool name in an agent file is ignored; `save_report` refuses a run that is unfinished, of another type or from another conversation, and refuses path characters; it keeps a report longer than the 48 KB message cap whole; a name already taken gets a number.
 - One live run on Haiku 4.5 with a narrow question, only with the user's go.
 
 ## My calls, for the user to check
 
+- Added while planning, after the design was approved: personas have no shell and cannot start subagents, `notesFrom`, and a report cut off at the model's output limit is refused, not saved.
 - Reports go in `.pi/pstack/research/`, not a visible `reports/` folder.
 - The research plan is shown but does not wait for approval.
 - The branch builds on PR 4, because follow-ups come from it.
