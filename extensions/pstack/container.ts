@@ -44,6 +44,8 @@ const RESULT_MAX = CAPS.total;
 const DIFF_FLAGS = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none"];
 /** A patch's path prefixes, pinned: the user's diff.noprefix or diff.srcPrefix would make `apply -p1` drop a real folder. */
 const PREFIXES = ["--src-prefix=a/", "--dst-prefix=b/"];
+/** git's refusal of paths NTFS or HFS+ would read as .git, pinned on: the user's config may turn it off. */
+const PROTECT = ["-c", "core.protectNTFS=true", "-c", "core.protectHFS=true"];
 const NOT_COPIED = "Commit them, add them to .gitignore, or run the task with worktree: true.";
 /**
  * Writes start-files.json's files into a run's tree in the container: node -e <this> <json> <tree>. The host made the list
@@ -263,8 +265,18 @@ export const DENIED_PATHS = {
 	prefixes: [".lintstagedrc", "lint-staged.config.", ".huskyrc", "husky.config.", "lefthook.", "lefthook-local.", ".lefthook.", ".lefthook-local."],
 };
 
-/** A path segment as a case-insensitive file system may read it: Unicode case folding, and Windows drops trailing dots and spaces. */
-const fold = (part: string): string => part.normalize("NFKC").toLowerCase().replace(/[. ]+$/, "");
+/**
+ * A path segment as a case-insensitive file system may read it: HFS+ ignores some zero-width characters, NTFS reads
+ * what follows a colon as a stream name (.git::$INDEX_ALLOCATION is .git) and drops trailing dots and spaces, and
+ * both fold Unicode case.
+ */
+const fold = (part: string): string =>
+	part
+		.replace(/[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/g, "")
+		.normalize("NFKC")
+		.toLowerCase()
+		.split(":")[0]
+		.replace(/[. ]+$/, "");
 
 /** Whether an in-place run may not change `rel` in the checkout. `hooks` is core.hooksPath inside it, folded. */
 function deniedPath(rel: string, hooks: string | undefined): boolean {
@@ -674,6 +686,9 @@ export class ContainerSandbox implements Sandbox {
 		if (!SHA.test(head)) throw new Error(`the checkout's HEAD is ${head || "missing"}, not a commit`);
 		const files = await this.untrackedFiles(mainRoot);
 		const dir = `${RUNS}/${id}`;
+		// A run by an id used before is a new run: the old one's record must not become its base.
+		for (const ref of [`refs/pstack/runs/${id}`, `refs/pstack/unapplied/${id}`]) await this.hostGit(["update-ref", "-d", ref], mainRoot);
+		this.starts.delete(id);
 		await this.ready();
 		await this.ensureCloned();
 		mkdirSync(this.c.briefs, { recursive: true });
@@ -723,6 +738,8 @@ export class ContainerSandbox implements Sandbox {
 	 * The start is the host's record when there is one, else this session's start for the run. A caller's `start` (say,
 	 * one a resumed session read back from storage) must be a full sha in the run's tree, and once a finish has applied
 	 * it must equal the host's record: storage the agent can write never picks the diff base after the first finish.
+	 * When the host cannot write the record, memory stays at the old start too, and the line says so. startInPlace
+	 * deletes an old record for its id, so a reused run id starts afresh.
 	 */
 	async finishInPlace(mainRoot: string, runId: string, start?: string): Promise<string[]> {
 		checkRunId(runId);
@@ -732,8 +749,12 @@ export class ContainerSandbox implements Sandbox {
 		const resultRef = `refs/pstack/result/${runId}`;
 		const hostRef = `refs/pstack/unapplied/${runId}`;
 		const appliedRef = `refs/pstack/runs/${runId}`;
-		const record = await this.hostExec("git", ["rev-parse", "--verify", "--quiet", `${appliedRef}^{commit}`], mainRoot);
-		const applied = !record.error && SHA.test(record.stdout.trim()) ? record.stdout.trim() : undefined;
+		// No such ref is no record; a ref that is there must be a commit.
+		const record = await this.hostExec("git", ["for-each-ref", "--format=%(refname) %(objectname) %(objecttype)", appliedRef], mainRoot);
+		if (record.error) return notBack(`pstack could not read its record ${appliedRef} in ${mainRoot}: ${outputOf(record)}`);
+		const recorded = record.stdout.split("\n").find((line) => line.startsWith(`${appliedRef} `))?.split(" ");
+		if (recorded && (recorded[2] !== "commit" || !SHA.test(recorded[1]))) return notBack(`its record ${appliedRef} in ${mainRoot} is not a commit`);
+		const applied = recorded?.[1];
 		let from: string;
 		try {
 			await this.ready();
@@ -743,9 +764,9 @@ export class ContainerSandbox implements Sandbox {
 				if ((await this.git(["-C", dir, "cat-file", "-e", `${start}^{commit}`], dir)).error) return notBack(`${start} is not a commit in its tree`);
 				from = start;
 			} else {
-				const recorded = applied ?? this.starts.get(runId);
-				if (!recorded) return notBack("its start is not recorded in this session");
-				from = recorded;
+				const known = applied ?? this.starts.get(runId);
+				if (!known) return notBack("its start is not recorded in this session");
+				from = known;
 			}
 			await this.mustGit(["-C", dir, "add", "-A"], dir);
 			const tree = (await this.mustGit(["-C", dir, "write-tree"], dir)).trim();
@@ -774,7 +795,7 @@ export class ContainerSandbox implements Sandbox {
 			}
 			if (why) return notBack(why);
 			// Only the one ref comes in, under refs/pstack/ (no tags, no submodules), and every object is checked.
-			const fetched = await this.hostExec("git", ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", copy, `+${resultRef}:${hostRef}`], mainRoot);
+			const fetched = await this.hostExec("git", [...PROTECT, "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", copy, `+${resultRef}:${hostRef}`], mainRoot);
 			if (fetched.error) return notBack(`git fetch of its result failed: ${outputOf(fetched)}`);
 			const kept = `It is kept at ${hostRef} in ${mainRoot}.`;
 			const type = await this.hostExec("git", ["cat-file", "-t", hostRef], mainRoot);
@@ -792,13 +813,15 @@ export class ContainerSandbox implements Sandbox {
 			// An empty hooks folder of the host's own: no hook in the checkout runs.
 			const hooks = path.join(tmp, "hooks").replace(/\\/g, "/");
 			mkdirSync(hooks);
-			const apply = (how: string[]) => this.hostExec("git", ["-c", `core.hooksPath=${hooks}`, "apply", "-p1", ...how, "--binary", patch], mainRoot);
+			const apply = (how: string[]) => this.hostExec("git", [...PROTECT, "-c", `core.hooksPath=${hooks}`, "apply", "-p1", "--whitespace=nowarn", ...how, "--binary", patch], mainRoot);
 			const count = `${checked.files} file${checked.files === 1 ? "" : "s"}`;
-			// The next finish starts from an applied result: in this session, and in the host's record.
+			// The next finish starts from an applied result: the host's record first, then this session's memory, so the two agree.
 			const moveStart = async (line: string): Promise<string[]> => {
-				this.starts.set(runId, result);
 				const moved = await this.hostExec("git", ["update-ref", appliedRef, result], mainRoot);
-				if (moved.error) return [line, `pstack could not record it at ${appliedRef}: ${outputOf(moved)}. A finish of run ${runId} from another session may bring these edits again.`];
+				if (moved.error) {
+					return [line, `pstack could not record the new start of run ${runId} at ${appliedRef}: ${outputOf(moved)}. Its next finish starts from ${from} again, so it brings these edits again; its result is at ${hostRef}.`];
+				}
+				this.starts.set(runId, result);
 				await this.hostExec("git", ["update-ref", "-d", hostRef], mainRoot);
 				return [line];
 			};

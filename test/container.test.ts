@@ -1284,7 +1284,7 @@ test("a run's tree comes back as a commit on its start, and the host applies the
 		);
 		// The host fetched the one commit, checked, under refs/pstack/, never a branch, a tag or FETCH_HEAD.
 		const fetch = s.host.find((h) => h.args.includes("fetch")) as { args: string[] };
-		assert.deepEqual([...fetch.args.slice(0, 6), fetch.args.at(-1)], ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "+refs/pstack/result/a1-1111:refs/pstack/unapplied/a1-1111"]);
+		assert.deepEqual([...fetch.args.slice(4, 10), fetch.args.at(-1)], ["-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "+refs/pstack/result/a1-1111:refs/pstack/unapplied/a1-1111"]);
 		assert.ok(!(fetch.args.at(-2) as string).startsWith(s.outbox), "from the host's private copy");
 		const result = s.must(s.repo, "rev-parse", "refs/pstack/runs/a1-1111").trim();
 		assert.equal(s.must(s.repo, "rev-parse", `${result}^`).trim(), start);
@@ -1296,8 +1296,9 @@ test("a run's tree comes back as a commit on its start, and the host applies the
 		assert.equal(applies(s.host).length, 1);
 		const apply = applies(s.host)[0] as { args: string[]; cwd: string };
 		assert.equal(apply.cwd, s.repo);
-		assert.match(apply.args[1], /^core\.hooksPath=/);
-		assert.deepEqual([apply.args[0], ...apply.args.slice(2, -1)], ["-c", "apply", "-p1", "--binary"]);
+		assert.deepEqual(apply.args.slice(0, 4), ["-c", "core.protectNTFS=true", "-c", "core.protectHFS=true"]);
+		assert.match(apply.args[5], /^core\.hooksPath=/);
+		assert.deepEqual([apply.args[4], ...apply.args.slice(6, -1)], ["-c", "apply", "-p1", "--whitespace=nowarn", "--binary"]);
 		assert.ok(!existsSync(apply.args.at(-1) as string), "the private patch is gone");
 		// The next finish diffs against the result.
 		assert.equal(s.sandbox.startOf("a1-1111"), result);
@@ -1350,8 +1351,8 @@ test("a patch that does not apply as it is gets a three-way merge, and a conflic
 		s.must(s.repo, "commit", "-q", "-am", "three");
 		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} with a three-way merge (1 file); git also staged these edits in your index.`]);
 		assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "ONE\n2\nTHREE\n4\n5\n6\n7\n");
-		assert.deepEqual(applies(s.host).map((h) => h.args.slice(2, -1)), [["apply", "-p1", "--binary"], ["apply", "-p1", "--3way", "--binary"]]);
-		assert.ok(applies(s.host).every((h) => /^core\.hooksPath=/.test(h.args[1])));
+		assert.deepEqual(applies(s.host).map((h) => h.args.slice(6, -1)), [["apply", "-p1", "--whitespace=nowarn", "--binary"], ["apply", "-p1", "--whitespace=nowarn", "--3way", "--binary"]]);
+		assert.ok(applies(s.host).every((h) => /^core\.hooksPath=/.test(h.args[5])));
 		s.must(s.repo, "commit", "-q", "-am", "merged");
 
 		// The user edits the line the run edits.
@@ -1417,6 +1418,8 @@ test("a result that touches hooks, git, editor, agent, Pi or pstack settings is 
 			".pre-commit-config.yaml",
 			// Unicode case folding, as a case-insensitive file system does: long s, and the fi ligature.
 			".hu\u017Fky/pre-commit",
+			// And HFS+'s ignored zero-width characters.
+			".hus\u200Cky/pre-commit",
 			"lint-staged.con\uFB01g.js",
 		];
 		const id = "a1-0000";
@@ -1472,7 +1475,7 @@ test("the host pins the patch's path prefixes, whatever the user's diff config s
 			assert.ok(!existsSync(join(s.repo, "tools")), `nothing was written in the hooks folder with ${shown}`);
 			assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\ntwo\nthree\n", shown);
 			const apply = applies(s.host)[0] as { args: string[] };
-			assert.deepEqual(apply.args.slice(2, -1), ["apply", "-p1", "--binary"]);
+			assert.deepEqual(apply.args.slice(6, -1), ["apply", "-p1", "--whitespace=nowarn", "--binary"]);
 			assert.ok(s.host.filter((h) => h.args.includes("--binary") && h.args[0] === "diff").every((h) => h.args.includes("--src-prefix=a/") && h.args.includes("--dst-prefix=b/")));
 			// And the hooks folder itself is refused.
 			mkdirSync(join(s.tree("a1-1111"), "tools", "hooks"), { recursive: true });
@@ -1560,6 +1563,115 @@ test("a link or submodule in a result, or a path that is a link in the checkout,
 		assert.deepEqual(applies(s.host), [], "git apply never ran");
 		assert.equal(s.must(s.repo, "status", "--porcelain", "--ignored"), "", "nothing reached the checkout, the outside file included");
 		assert.equal(readFileSync(join(outside, "hosts.yml"), "utf8"), "token: secret\n");
+	} finally {
+		s.done();
+	}
+});
+
+test("NTFS stream names and HFS-ignorable characters cannot hide a denied path, whatever the user's core.protect settings", async () => {
+	let craft: (tree: string, start: string) => string = () => "";
+	const s = inPlace({ result: (tree, start) => craft(tree, start) });
+	try {
+		// The user turned git's own protection off; the host's applies and fetch turn it back on.
+		s.must(s.repo, "config", "core.protectNTFS", "false");
+		s.must(s.repo, "config", "core.protectHFS", "false");
+		const files = [".git::$INDEX_ALLOCATION/hooks/pre-commit", ".husky::$INDEX_ALLOCATION/pre-commit", ".husky:stream/pre-commit", ".hus\u200Cky/pre-commit", "\uFEFF.githooks/pre-push"];
+		for (const [i, file] of files.entries()) {
+			const id = `a${i}-0000`;
+			// Built the way git allows, with its protection off in the run's tree.
+			craft = (tree, start) => {
+				s.must(tree, "config", "core.protectNTFS", "false");
+				s.must(tree, "config", "core.protectHFS", "false");
+				return s.craft(tree, start, [["100644", "ok.txt", "x\n"], ["100755", file, "#!/bin/sh\n"]]);
+			};
+			await s.sandbox.startInPlace(s.repo, s.repo, id);
+			writeFileSync(join(s.tree(id), "ok.txt"), "x\n");
+			const lines = await s.sandbox.finishInPlace(s.repo, id);
+			assert.equal(lines.length, 1, file);
+			// git's fsck refuses a .git stream name at fetch; the rest the host's own list refuses.
+			if (file.startsWith(".git:")) assert.match(lines[0], /^Could not bring run a0-0000's changes back: git fetch of its result failed: /, lines[0]);
+			else assert.ok(lines[0].startsWith(`Run ${id}'s changes were not applied: they touch ${file}`), `${file}: ${lines[0]}`);
+		}
+		const fetch = s.host.find((h) => h.args.includes("fetch")) as { args: string[] };
+		assert.deepEqual(fetch.args.slice(0, 6), ["-c", "core.protectNTFS=true", "-c", "core.protectHFS=true", "-c", "fetch.fsckObjects=true"]);
+		assert.deepEqual(applies(s.host), [], "git apply never ran");
+		assert.ok(!existsSync(join(s.repo, ".git", "hooks", "pre-commit")) && !existsSync(join(s.repo, ".husky")) && !existsSync(join(s.repo, "ok.txt")));
+	} finally {
+		s.done();
+	}
+});
+
+test("the host applies a run's lines as they are, whatever apply.whitespace says", async () => {
+	for (const setting of ["fix", "error"]) {
+		const s = inPlace();
+		try {
+			s.must(s.repo, "config", "apply.whitespace", setting);
+			await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+			writeFileSync(join(s.tree("a1-1111"), "a.txt"), "one\ntrailing   \n");
+			assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} (1 file).`], setting);
+			assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "one\ntrailing   \n", setting);
+		} finally {
+			s.done();
+		}
+	}
+});
+
+test("a run id used again starts afresh: the old run's record is not its base", async () => {
+	const s = inPlace();
+	try {
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		writeFileSync(join(s.tree("a1-1111"), "b.txt"), "bee\n");
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} (1 file).`]);
+		s.must(s.repo, "add", "-A");
+		s.must(s.repo, "commit", "-q", "-m", "took b");
+		s.must(s.repo, "update-ref", "refs/pstack/unapplied/a1-1111", "HEAD");
+		// A new volume holds a new run by the same id.
+		rmSync(s.tree("a1-1111"), { recursive: true, force: true });
+		const later = s.fresh();
+		await later.startInPlace(s.repo, s.repo, "a1-1111");
+		assert.equal(s.must(s.repo, "for-each-ref", "refs/pstack/"), "", "both old refs are gone");
+		const start = later.startOf("a1-1111") as string;
+		writeFileSync(join(s.tree("a1-1111"), "c.txt"), "sea\n");
+		assert.deepEqual(await later.finishInPlace(s.repo, "a1-1111"), [`Applied run a1-1111's changes to ${s.repo} (1 file).`]);
+		assert.equal(s.must(s.repo, "rev-parse", "refs/pstack/runs/a1-1111^").trim(), start, "the new run's result is on its own start");
+		assert.equal(readFileSync(join(s.repo, "c.txt"), "utf8"), "sea\n");
+	} finally {
+		s.done();
+	}
+});
+
+test("an applied result the host cannot record leaves the start where it was, and says so", async () => {
+	const s = inPlace();
+	try {
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		const start = s.sandbox.startOf("a1-1111") as string;
+		writeFileSync(join(s.tree("a1-1111"), "b.txt"), "bee\n");
+		// git's lock on the record's ref makes update-ref fail.
+		mkdirSync(join(s.repo, ".git", "refs", "pstack", "runs"), { recursive: true });
+		writeFileSync(join(s.repo, ".git", "refs", "pstack", "runs", "a1-1111.lock"), "");
+		const lines = await s.sandbox.finishInPlace(s.repo, "a1-1111");
+		assert.equal(lines.length, 2);
+		assert.equal(lines[0], `Applied run a1-1111's changes to ${s.repo} (1 file).`);
+		assert.ok(lines[1].startsWith("pstack could not record the new start of run a1-1111 at refs/pstack/runs/a1-1111: "), lines[1]);
+		assert.ok(lines[1].endsWith(`Its next finish starts from ${start} again, so it brings these edits again; its result is at refs/pstack/unapplied/a1-1111.`), lines[1]);
+		assert.equal(s.sandbox.startOf("a1-1111"), start, "memory and the record agree");
+		assert.equal(s.must(s.repo, "for-each-ref", "refs/pstack/runs/"), "");
+		assert.notEqual(s.must(s.repo, "for-each-ref", "refs/pstack/unapplied/a1-1111"), "");
+	} finally {
+		s.done();
+	}
+});
+
+test("a record that is not a commit is refused, not read as missing", async () => {
+	const s = inPlace();
+	try {
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		writeFileSync(join(s.tree("a1-1111"), "b.txt"), "bee\n");
+		s.must(s.repo, "update-ref", "refs/pstack/runs/a1-1111", s.must(s.repo, "rev-parse", "HEAD:a.txt").trim());
+		assert.deepEqual(await s.sandbox.finishInPlace(s.repo, "a1-1111"), [
+			`Could not bring run a1-1111's changes back: its record refs/pstack/runs/a1-1111 in ${s.repo} is not a commit. Its work is in the volume at /work/runs/a1-1111.`,
+		]);
+		assert.ok(!existsSync(join(s.repo, "b.txt")));
 	} finally {
 		s.done();
 	}
