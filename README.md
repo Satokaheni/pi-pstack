@@ -38,7 +38,7 @@ After the script finishes:
 
 To get only the pstack package: `pi install git:github.com/Satokaheni/pi-pstack`
 
-After you update pstack, restart Pi. `/reload` keeps the running session's pstack code, so a fix (a safety fix included) applies only after a restart.
+After you update pstack, restart Pi. `/reload` keeps the running session's pstack code, so a fix (a safety fix included) applies only after a restart. `/reload` still refreshes skills, agent files and project context, and running subagents pick them up: see [Resume and refresh](#resume-and-refresh).
 
 ## The dashboard
 
@@ -79,9 +79,13 @@ The default flow (a [workflow file](#workflow-file) can change it):
 | `/approve` | Approves the reported plan, so the stories start. |
 | `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else: a Curator edit that changes a role's model, thinking, readonly, kind or skills still waits for you. The tab bar shows `AUTO`. |
 | `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. While it is on, this session's `bash` and `powershell` run without your GitHub credentials. In every mode and session, pstack refuses the commands it recognizes as merging a PR or deleting a remote branch (best effort; see below). |
+| `/curator-history` | Lists the Curator's edits to your role files, newest first: id, time, role, epic and a one-line reason. |
+| `/curator-undo <id>` | Puts a role file back as it was before that Curator edit (an edit that created your copy removes it, so the packaged role applies again). With no id it lists the last 10 edits. The undo is recorded too, so you can undo it. |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: accept it as it is, grant n more rounds (default 1), or drop it and block the stories that depend on it. |
 | `/story spec retry [n]\|pass` | The same for a stuck spec loop. |
 | `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
+
+**Undoing Curator edits.** Before pstack writes a Curator edit to `~/.pi/agent/pstack/agents/` (including one you approved later with Apply), it saves the file as it was before and after, the epic and the Curator's one-line reason in `~/.pi/agent/pstack/curator-history/`. If that cannot be saved, the edit is not written. If the role file itself cannot be written, pstack says why and takes the entry back out, for an edit and for an undo. The newest 100 edits are kept. `/curator-undo` restores the earlier file straight away when the file is still as the edit left it. If you or something else changed it since, pstack shows what would change and asks first; with no UI it refuses and leaves the file alone.
 
 **Rubber duck.** Before the orchestrator asks you anything, it talks the decision through with a read-only Rubber Duck from the other model family (`rubberDuck` in `workflow.json`: an Anthropic orchestrator gets `rubber-duck-openai`, an OpenAI one `rubber-duck-anthropic`). `ask_user` refuses a question without a recommendation and a finished duck run since the last question, and each question shows the recommendation and the duck's verdict, such as "Second opinion (gpt-6-sol): disagrees. It would pick: B.", so a dissent is never hidden. Commands you type need no duck.
 
@@ -181,6 +185,59 @@ To change a role's model, copy its file, such as `agents/code-writer.md`, to `~/
 | story-splitter, runtime-prover, deslopper, curator | anthropic/claude-sonnet-5 | medium |
 
 Epic state and lessons live in `.pi/pstack/` in the main checkout. pstack adds that folder to `.git/info/exclude`, so it stays on your machine.
+
+## Resume and refresh
+
+pstack saves each subagent's conversation, so a restart or a reload doesn't lose its work.
+
+- **What is saved.** On the host, each conversation is `<main checkout>/.pi/pstack/sessions/<id>.jsonl`. In a container it is `/work/.pstack/sessions/`. The run record is `.pi/pstack/runs.json`.
+- **Main session.** Pi's `/resume` and `pi --continue` bring back the main conversation. pstack handles the subagents.
+
+### After Pi quits
+
+When Pi quits, a running subagent is cut off. It isn't dismissed, and for an epic role the quit never counts as a failed run. On the next start, pstack offers each cut-off subagent with three choices: continue, dismiss or later. A role whose story has moved past its step is offered only dismiss or later.
+
+- Continue starts it again from its saved conversation, with the same id, model and environment.
+- Dismiss gives it up. For an epic role, the orchestrator is told, and it can start a fresh one. An own container run's edits come back to your checkout first.
+- Later leaves it cut off. Esc means later.
+
+Nothing is continued automatically. Only the window that drives the epic is offered its roles. Your own runs (not epic roles) are offered only in the conversation that started them.
+
+A story waits on its cut-off role. Its next steps say `waiting on your choice for the cut-off <role> on <story>: run /resume-agents`.
+
+With no UI, or in auto mode, epic roles are dismissed so the epic keeps moving. Own runs stay cut off. Cut-off rubber ducks are always dismissed at startup, because their question is gone.
+
+If Pi quits after one of your own container runs ended but before its work reached your repo, pstack finishes that when you next open the conversation in a container session, and the result arrives as a report. If it fails, pstack says why and tries again the next time, or at `/resume-agents`. Until then the work stays in the container's volume, and it is never pruned.
+
+If `runs.json` or a role file can't be read, pstack dismisses nothing and warns you. Repair the file or delete it, then run `/resume-agents`. If an epic's `state.json` can't be read, its cut-off roles keep waiting too, and pstack offers them once it can read the file again.
+
+### Follow-ups
+
+The main session can send a message to a subagent it started once that subagent has finished. It calls `task` with `followUp` set to the run's id and the message as `prompt`. The subagent continues its saved conversation under the same id, with the same agent, model, folder and place (host or container), and its answer arrives as a new report. A container run brings back only what changed since its last report. Only the conversation that started a run can follow it up. A running subagent can't take a follow-up, and one whose work is still coming back to your repo counts as running. Neither can an epic role, a rubber duck, or a run that was cut off (use `/resume-agents`) or dismissed. Subagents can't send follow-ups.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `/resume-agents` | Offers the cut-off subagents again, at any time. |
+| `/reload` | Refreshes running subagents (below), along with Pi's own reload. |
+| `/refresh` | Does the same as `/reload`. |
+
+### Refresh
+
+`/reload` and `/refresh` mark each running subagent that saves its session. A marked subagent shows `refresh pending` on the dashboard. At its next safe break it stops and continues from its saved conversation, with the current skills, agent files and project context. A safe break is the end of a turn that ran tools. A run that finishes first isn't restarted. A long test run delays the refresh until it ends.
+
+pstack says: `Refreshing <n> subagents at their next safe break.` If the agent image is out of date, it adds: `Extension and Pi changes apply after you restart Pi.`
+
+Only skills, agent files and project context refresh. A new Pi version or extension needs a full restart of Pi. A run that the isolation policy now refuses is not refreshed. In a container, edited skills in `~/.pi/agent/skills` and `~/.agents/skills` reach runs through the read-only mounts. Package skills come from the image.
+
+### herdr
+
+If you run Pi in herdr, its pane shows as blocked while pstack waits on you. That is while a Pi question box is open, and while the epic waits for `/approve`, a stuck story waits for `/story`, or a cut-off role waits for your choice (`/resume-agents`). The pane's label says which. pstack only emits `herdr:blocked` events on Pi's event bus, and herdr's Pi integration decides what to show. Only the window that drives the epic holds its label, and subagents hold none. pstack never runs herdr or touches its socket.
+
+### Several Pi windows
+
+Only one Pi window drives an epic. Other windows show it read-only, as `epic <name> is driven by another Pi window`, and refuse epic commands. A window takes over an epic when its owner's heartbeat is more than 120 s old or its process has exited. For 45 s after a window wakes from sleep, a stale owner whose process is still running is not taken over.
 
 ## Workflow file
 
@@ -283,7 +340,7 @@ When an epic starts, pstack also checks that every agent the workflow names has 
 
 pstack can run agent work in a container that holds no GitHub, git or SSH credentials. It does hold one secret: the model provider key for the run (an Anthropic or OpenAI key from Pi's `auth.json`), which is passed in so the agent can call its model. Isolation stays off until a container engine answers. pstack installs no engine: it uses Docker or Podman if one is already running, found from the commands your harness files and role files mention, then from your PATH. It starts, installs and repairs nothing.
 
-**What runs in the container.** Every subagent and role run, each story's worktree and its test and check commands, the epic folder's spec, plans and proof, and, with orchestrator mode on, the main session's `bash`, `grep`, `find`, `ls` and `read`. There is one container per Pi session, running as a non-root user with every capability dropped, a read-only root file system, and the default bridge network. Your checkout is mounted read-only at `/src`, and a session in a linked worktree gets that worktree read-only at `/session` too. Work goes in a Docker or Podman volume, `pstack-repo-<hash>`, and a shared `pstack-cache` volume holds the npm, pip and Bun caches. No engine socket is mounted. The container gets no `GH_TOKEN`, no ssh agent, no git config and no `gh` login, and its git runs with no prompt, no ssh, no credential helper and no askpass program. Besides those git settings, the only environment it gets is `PSTACK_*` names and the model provider key for the run, read from Pi's `auth.json` (`api_key` entries only; an OAuth login gives no key, so such a run stops at start and names the provider).
+**What runs in the container.** Every subagent and role run, each story's worktree and its test and check commands, the epic folder's spec, plans and proof, and, with orchestrator mode on, the main session's `bash`, `grep`, `find`, `ls` and `read`. There is one container per Pi session, running as a non-root user with every capability dropped, a read-only root file system, and the default bridge network. Your own skill folders, `~/.pi/agent/skills` and `~/.agents/skills`, are mounted read-only too, each only when it exists, so a `/reload` picks up edited skills; a link in them that points outside the folder does not resolve in the container, and package skills come from the image and change after a restart. Your checkout is mounted read-only at `/src`, and a session in a linked worktree gets that worktree read-only at `/session` too. Work goes in a Docker or Podman volume, `pstack-repo-<hash>`, and a shared `pstack-cache` volume holds the npm, pip and Bun caches. No engine socket is mounted. The container gets no `GH_TOKEN`, no ssh agent, no git config and no `gh` login, and its git runs with no prompt, no ssh, no credential helper and no askpass program. Besides those git settings, the only environment it gets is `PSTACK_*` names and the model provider key for the run, read from Pi's `auth.json` (`api_key` entries only; an OAuth login gives no key, so such a run stops at start and names the provider).
 
 **How work comes back.** pstack pushes, opens PRs and writes issues itself, on the host, as before. A story's branch comes out of the container as a git bundle, which pstack fetches into your repo with object checks, never by force. If your copy of a `pstack/` branch has commits the container's lacks, pstack keeps yours, puts the container's at `refs/pstack/diverged/<branch>` and says so. A subagent that edits your checkout in place (an own-session subagent) works on a copy in the container. Its edits come back as a patch that pstack builds on the host from git trees, never from text the agent wrote, and applies to your checkout. Some paths are refused, because they could run a command with your credentials: links, submodules, git and hook folders, editor and coding-agent settings, the context files coding agents load (`AGENTS.md`, `CLAUDE.md` and the like), and Pi and pstack settings. The list is `DENIED_PATHS` in `extensions/pstack/container.ts`. A refused result is kept, and nothing from it is applied.
 

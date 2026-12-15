@@ -9,7 +9,8 @@ import { type Engine, type ExecLike, defaultExec, MAX_EXEC_OUTPUT, type StreamEx
 import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mechanics.ts";
 import { probeStatus } from "./probe.ts";
 import { slugify } from "./runner.ts";
-import { isSandboxPaused, killLocal, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
+import { SANDBOX_SESSIONS_DIR } from "./runs.ts";
+import { isSandboxPaused, killLocal, notBroughtBack, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
 import { epicDir } from "./store.ts";
 
 export interface ContainerConfig {
@@ -376,6 +377,8 @@ export class ContainerSandbox implements Sandbox {
 	private readonly starts = new Map<string, string>();
 	/** Each in-place run's host checkout, by run id: the main checkout, or the session's linked worktree. Its result applies there. */
 	private readonly checkouts = new Map<string, string>();
+	/** The finish under way for each in-place run, by run id. It is here, and not in the module, so that a /reload keeps it. */
+	private readonly finishing = new Map<string, Promise<string[]>>();
 
 	constructor(
 		private readonly c: ContainerConfig,
@@ -395,6 +398,11 @@ export class ContainerSandbox implements Sandbox {
 
 	get engine(): Engine {
 		return this.c.engine;
+	}
+
+	/** The agent image tag this container runs. */
+	get image(): string {
+		return this.c.image;
 	}
 
 	/** The main checkout this container mounts at /src: the host repo exports and in-place runs go to, whatever cwd a model names. */
@@ -508,6 +516,12 @@ export class ContainerSandbox implements Sandbox {
 			// A running container is trusted as set up, so one whose setup failed must not stay.
 			await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
 			throw new Error(`Could not set up Pi's agent folder in container ${name}: ${`${setup.stderr ?? ""}${setup.stdout}`.trim()}`);
+		}
+		// Each run's Pi saves its session in the repo volume, which outlives the container.
+		const sessions = await this.run(enginePath, ["exec", name, "mkdir", "-p", SANDBOX_SESSIONS_DIR], ENGINE_TIMEOUT_MS);
+		if (sessions.code !== 0) {
+			await this.run(enginePath, ["rm", "-f", name], ENGINE_TIMEOUT_MS);
+			throw new Error(`Could not make the sessions folder in container ${name}: ${`${sessions.stderr ?? ""}${sessions.stdout}`.trim()}`);
 		}
 	}
 
@@ -874,6 +888,42 @@ export class ContainerSandbox implements Sandbox {
 		return this.starts.get(runId);
 	}
 
+	/** The host checkout an in-place run's changes apply to: the main checkout, or the session's linked worktree. */
+	checkoutOf(runId: string): string | undefined {
+		return this.checkouts.get(runId);
+	}
+
+	/**
+	 * Takes back an in-place run that an earlier process started, from its record: its start and the host checkout its
+	 * changes apply to. Touches no ref: once a finish has applied, the host's record (refs/pstack/runs/<runId>) is still
+	 * what the next finish diffs against. Throws for a bad value, or when this process already knows the run differently.
+	 */
+	adoptRun(runId: string, start: string, checkout: string): void {
+		checkRunId(runId);
+		if (!/^[0-9a-f]{40}$/.test(start)) throw new Error(`${start} is not a full commit id`);
+		if (!path.isAbsolute(checkout)) throw new Error(`${checkout} is not an absolute path`);
+		const knownStart = this.starts.get(runId);
+		const knownCheckout = this.checkouts.get(runId);
+		if ((knownStart !== undefined && knownStart !== start) || (knownCheckout !== undefined && knownCheckout !== checkout)) {
+			throw new Error(`run ${runId} is already known in this session with another start or checkout`);
+		}
+		this.starts.set(runId, start);
+		this.checkouts.set(runId, checkout);
+	}
+
+	/**
+	 * Removes an in-place run's tree, /work/runs/<runId>, from the clone; when git cannot (the folder is not a worktree it
+	 * knows), the folder goes and git forgets any stale entry. removeWorktree takes only /work/trees.
+	 */
+	async removeRun(runId: string): Promise<void> {
+		const dir = `${RUNS}/${checkRunId(runId)}`;
+		await this.ready();
+		const removed = await this.git(["-C", REPO, "worktree", "remove", "--force", dir], "/work");
+		if (!removed.error) return;
+		await this.mustRun(["rm", "-rf", dir]);
+		await this.mustGit(["-C", REPO, "worktree", "prune"], "/work");
+	}
+
 	/**
 	 * Commits the run's tree on its start in the container and brings that commit to the host as a bundle, into
 	 * refs/pstack/unapplied/<runId>. The host then lists the changes from git's own tree diff, refuses links and files
@@ -888,14 +938,30 @@ export class ContainerSandbox implements Sandbox {
 	 * it must equal the host's record: storage the agent can write never picks the diff base after the first finish.
 	 * When the host cannot write the record, memory stays at the old start too, and the line says so. startInPlace
 	 * deletes an old record for its id, so a reused run id starts afresh.
+	 *
+	 * Two finishes of one run go one after the other, so the second diffs from where the first left off.
 	 */
 	async finishInPlace(mainRoot: string, runId: string, start?: string): Promise<string[]> {
 		checkRunId(runId);
+		const earlier = this.finishing.get(runId);
+		const turn = (async () => {
+			await earlier?.catch(() => undefined);
+			return this.finishOnce(mainRoot, runId, start);
+		})();
+		this.finishing.set(runId, turn);
+		try {
+			return await turn;
+		} finally {
+			if (this.finishing.get(runId) === turn) this.finishing.delete(runId);
+		}
+	}
+
+	private async finishOnce(mainRoot: string, runId: string, start?: string): Promise<string[]> {
 		// The checkout the run started from: a linked worktree's result applies there. Its refs are the main repo's.
 		const checkout = this.checkouts.get(runId) ?? mainRoot;
 		const dir = `${RUNS}/${runId}`;
 		const where = `Its work is in the volume at ${dir}.`;
-		const notBack = (why: string) => [`Could not bring run ${runId}'s changes back: ${why}. ${where}`];
+		const notBack = (why: string) => [`${notBroughtBack(runId)}: ${why}. ${where}`];
 		const resultRef = `refs/pstack/result/${runId}`;
 		const hostRef = `refs/pstack/unapplied/${runId}`;
 		const appliedRef = `refs/pstack/runs/${runId}`;
@@ -1232,6 +1298,25 @@ export class ContainerSandbox implements Sandbox {
 		if (!inside || inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) return "outside the epic folder";
 		// From the checkout down: the container cannot write there (/src is read-only), but the host side is checked anyway.
 		return linkOnTheWay(mainRoot, dest);
+	}
+
+	/** In the repo volume, so it outlives the container. A path only: start() makes the folder. */
+	sessionFile(_mainRoot: string, runId: string): string {
+		if (this.lost) throw this.paused();
+		return `${SANDBOX_SESSIONS_DIR}/${checkRunId(runId)}.jsonl`;
+	}
+
+	async sessionExists(mainRoot: string, runId: string): Promise<boolean> {
+		const file = this.sessionFile(mainRoot, runId);
+		await this.ready();
+		const out = await this.engineCall(execArgs(this.c, { dir: "/work", env: {}, interactive: false }, ["test", "-f", file]), ENGINE_TIMEOUT_MS);
+		return out.code === 0;
+	}
+
+	async removeSession(mainRoot: string, runId: string): Promise<void> {
+		const file = this.sessionFile(mainRoot, runId);
+		await this.ready();
+		await this.mustRun(["rm", "-f", file]);
 	}
 
 	/** A command in the container, outside any tree, that must succeed: returns its stdout, else throws with its output. */

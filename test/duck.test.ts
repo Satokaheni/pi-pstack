@@ -113,6 +113,8 @@ test("the rubber duck runs read-only in the main checkout, on the other family, 
 	assert.deepEqual(options.env, { PSTACK_ROLE: "rubber-duck-openai", PSTACK_STAGE: "duck", PSTACK_STORY: "", PSTACK_READONLY_HELPER: "1" });
 	assert.match(options.agentPrompt ?? "", /# Rubber Duck/);
 	assert.ok(!existsSync(join(dirs.repo, ".pi", "pstack", "epics")), "no epic was touched");
+	assert.equal(options.sessionFile, join(dirs.repo, ".pi", "pstack", "sessions", "a1.jsonl"));
+	assert.deepEqual(options.record, { kind: "duck", epic: undefined });
 
 	assert.match(await t.tool("ask_user", { questions: [question], duck_run: "a1" }), /still running/);
 	const message = t.nextMessage();

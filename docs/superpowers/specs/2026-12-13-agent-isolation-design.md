@@ -145,7 +145,7 @@ Under this design the extension never runs git inside a tree an agent can write 
 
 - **Epic folder.** Today agents write into `<repo>/.pi/pstack/epics/<slug>/` on the host: the spec, the plans, and `proof/<story>/`. Under isolation that folder lives in the repo volume. The host copies it out after each role run as data only: Markdown, logs and screenshots, which the host reads and never runs.
 - **No writable mount into the host repo's `.pi/`.** Agents never get one. `workflow.json` and the role files live in that tree and decide the test command and `requireIsolation`.
-- **Read-only mounts.** Each of these is mounted read-only at a fixed path: the role files, `pkgDir`'s skills, the lessons file, and `~/.pi/agent/pstack/agents`. Briefs name those paths. Lessons the curator writes come back through `submit_result`, and the host appends them.
+- **Read-only mounts.** Each of these is mounted read-only at a fixed path: the role files, `pkgDir`'s skills, the lessons file, `~/.pi/agent/pstack/agents`, and the user's skill folders (`~/.pi/agent/skills`, `~/.agents/skills`, each only when it exists), for refresh (resume-refresh design). Briefs name those paths. Lessons the curator writes come back through `submit_result`, and the host appends them.
 
 ### 4b. Runtime proof under isolation
 

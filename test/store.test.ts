@@ -107,7 +107,7 @@ test("recover clears running but keeps stage", () => {
 	state.running = ["e1"];
 	const snapshot = structuredClone(state);
 
-	const recovered = recoverAfterRestart(state);
+	const recovered = recoverAfterRestart(state, new Set());
 	assert.deepEqual(state, snapshot, "input is not mutated");
 	assert.deepEqual(recovered.stories.s1.running, []);
 	assert.deepEqual(recovered.running, []);
@@ -129,4 +129,17 @@ test("a plan stored before the gate loads as none in a container epic only", () 
 		// A container story saved at its proof step moves past it; a plain one stays for its prover.
 		assert.equal(loaded?.stories.s1.stage === "proof", mode === "plain", `${mode}: ${loaded?.stories.s1.stage}`);
 	}
+});
+
+test("saveEpic retries a transient rename error before giving up", { skip: process.platform !== "win32" }, () => {
+	// On Windows, renaming a file over a non-empty directory fails with EPERM, a transient code the shared retry waits on.
+	const dir = join(base, "retry-epic");
+	const state = startEpic("retry", "tiny", Date.UTC(2026, 11, 14), DEFAULT_STEPS);
+	const target = join(epicDir(dir, state.slug), "state.json");
+	mkdirSync(target, { recursive: true });
+	writeFileSync(join(target, "keep"), "x");
+	const started = Date.now();
+	assert.throws(() => saveEpic(dir, state), (err: NodeJS.ErrnoException) => err.code === "EPERM");
+	assert.ok(Date.now() - started >= 75, "waited between retries");
+	assert.deepEqual(readdirSync(epicDir(dir, state.slug)).filter((f) => f.endsWith(".tmp")), []);
 });

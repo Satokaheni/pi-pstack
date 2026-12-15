@@ -42,6 +42,8 @@ interface Track {
 	rounds: Record<string, number>;
 	extraRounds: Record<string, number>;
 	running: string[];
+	/** Ids in `running` that a restart cut off and the user has not yet resumed or dismissed. */
+	cutOff?: string[];
 }
 
 export interface StoryState extends Track {
@@ -227,6 +229,37 @@ function epicAt(state: EpicState, phase: string): string {
 	return `the epic is at ${state.phase} (${state.approved ? "approved" : "auto mode treats approval as given"})`;
 }
 
+/** What a step waits on while a cut-off run is undecided. `story` is undefined for a project step. */
+export function waitingOnCutOff(state: EpicState, stage: string, story: string | undefined): string {
+	const role = findStep(state.steps, stage) ? roleName(state, stage) : stage;
+	return `waiting on your choice for the cut-off ${role} on ${story ?? "the epic"}: run /resume-agents`;
+}
+
+const tracksOf = (state: EpicState): Track[] => [state, ...Object.values(state.stories)];
+
+/** The user's choice for one cut-off run: continue keeps it running; dismiss also drops it, freeing its step. */
+export function resolveCutOff(state: EpicState, runId: string, choice: "continue" | "dismiss"): EpicState {
+	const next = structuredClone(state);
+	for (const track of tracksOf(next)) {
+		if (!track.cutOff?.includes(runId)) continue;
+		track.cutOff = track.cutOff.filter((id) => id !== runId);
+		if (track.cutOff.length === 0) delete track.cutOff;
+		if (choice === "dismiss") track.running = track.running.filter((id) => id !== runId);
+	}
+	return next;
+}
+
+/** Dismisses every cut-off run. */
+export function dismissAllCutOff(state: EpicState): EpicState {
+	const next = structuredClone(state);
+	for (const track of tracksOf(next)) {
+		const cut = new Set(track.cutOff ?? []);
+		track.running = track.running.filter((id) => !cut.has(id));
+		delete track.cutOff;
+	}
+	return next;
+}
+
 export function storyOf(state: EpicState, id: string): StoryState | undefined {
 	return Object.hasOwn(state.stories, id) ? state.stories[id] : undefined;
 }
@@ -314,6 +347,7 @@ export function checkSpawn(state: EpicState, config: WorkflowConfig, stage: stri
 			return refuse(`The ${counter} loop is stuck after ${state.rounds[counter]} failing rounds. Report the disagreement to the user, who can run /story ${counter} retry [n] or /story ${counter} pass.`);
 		}
 		if (phaseOf(step) !== phase) return refuse(`${role} is out of order: ${epicAt(state, phase)}, so the next stage is ${expectedStage(state, phase)}.`);
+		if (state.cutOff?.length) return refuse(waitingOnCutOff(state, stage, undefined));
 		if (state.running.length > 0) return refuse(`${role} is already running (${state.running.join(", ")}).`);
 		return { ok: true };
 	}
@@ -324,6 +358,7 @@ export function checkSpawn(state: EpicState, config: WorkflowConfig, stage: stri
 	if (story === undefined) return refuse(`${role} needs a story id.`);
 	const s = storyOf(state, story);
 	if (!s) return refuse(`Unknown story ${story}. Stories: ${state.order.join(", ")}.`);
+	if (s.cutOff?.length) return refuse(waitingOnCutOff(state, findStep(state.steps, s.stage) && agentsOf(stepOf(state, s.stage)).length > 0 ? s.stage : stage, story));
 	const resting = restingReason(state, s, story);
 	if (resting) return refuse(resting);
 	if (s.stage !== stage) {

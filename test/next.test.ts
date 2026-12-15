@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approve, startEpic, type EpicState } from "../extensions/pstack/epic.ts";
-import { nextSteps, panelLeft, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "../extensions/pstack/next.ts";
+import { approve, recordSpawn, startEpic, type EpicState } from "../extensions/pstack/epic.ts";
+import { recoverAfterRestart } from "../extensions/pstack/store.ts";
+import { nextSteps, panelLeft, planPending, spawnProblem, stepsOfRole, waitingOnUser, type Board, type RoleRun } from "../extensions/pstack/next.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
@@ -70,4 +71,46 @@ test("nextSteps names the epic's project step and its agents", () => {
 	assert.equal(nextSteps({ ...board(state), config: DEFAULT_WORKFLOW }), "Next: spawn spec-planner (spec).");
 	const done = { ...state, phase: "curate" };
 	assert.equal(nextSteps({ ...board(done), config: DEFAULT_WORKFLOW }), "Next: spawn curator (curator).");
+});
+
+test("the next-steps text names the cut-off role, story and /resume-agents", () => {
+	const state = atReview();
+	state.stories.s1.running = ["r7"];
+	state.stories.s1.cutOff = ["r7"];
+	const text = nextSteps(board(state));
+	assert.match(text, /waiting on your choice for the cut-off rev-a, rev-b on s1: run \/resume-agents/);
+	assert.doesNotMatch(text, /story s1: review running/);
+});
+
+test("waitingOnUser names /approve for an epic awaiting approval, and nothing in auto mode", () => {
+	const state = startEpic("Add a flag", "small", NOW, PANEL);
+	state.phase = "awaiting-approval";
+	// A small epic's plan review runs before approval: until it has passed, the user is not the one waited on.
+	assert.equal(waitingOnUser(state, false), undefined);
+	state.stories.s1.stage = "code";
+	assert.equal(waitingOnUser(state, false), "epic Add a flag: waiting for /approve");
+	assert.equal(waitingOnUser(state, true), undefined);
+	assert.equal(waitingOnUser({ ...state, approved: true }, false), undefined);
+	assert.equal(waitingOnUser(approve(state, config), false), undefined);
+});
+
+test("waitingOnUser names /story for a stuck story and /resume-agents for an undecided cut-off role", () => {
+	const state = approve(startEpic("Add a flag", "small", NOW, PANEL), config);
+	assert.equal(waitingOnUser(state, false), undefined);
+	const stuck = structuredClone(state);
+	stuck.stories.s1.stage = "stuck";
+	assert.equal(waitingOnUser(stuck, false), "epic Add a flag: story s1 is stuck, waiting for /story");
+	assert.equal(waitingOnUser(stuck, true), "epic Add a flag: story s1 is stuck, waiting for /story");
+	let cut = structuredClone(state);
+	cut.stories.s1.stage = "review";
+	cut = recoverAfterRestart(recordSpawn(cut, "review", "s1", "a3"), new Set(["a3"]));
+	assert.match(waitingOnUser(cut, false) ?? "", /^epic Add a flag: waiting on your choice for the cut-off .+ on s1: run \/resume-agents$/);
+	// A stuck story comes before a cut-off role.
+	cut.stories.s1.stage = "stuck";
+	assert.equal(waitingOnUser(cut, false), "epic Add a flag: story s1 is stuck, waiting for /story");
+	// A project step's cut-off role is the epic's.
+	const project = structuredClone(state);
+	project.cutOff = ["e1"];
+	assert.match(waitingOnUser(project, false) ?? "", /^epic Add a flag: waiting on your choice for the cut-off .+ on the epic: run \/resume-agents$/);
+	assert.equal(waitingOnUser({ ...project, phase: "done" }, false), undefined);
 });

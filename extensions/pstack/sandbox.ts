@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { OrchestratorDeps } from "./effects.ts";
 import type { CommandResult, ToolOutput } from "./mechanics.ts";
+import { hostSessionFile } from "./runs.ts";
 import { epicDir } from "./store.ts";
 
 export type SandboxMode = "plain" | "container";
@@ -24,6 +25,12 @@ export interface Tree {
 	branch: string;
 	dir: string;
 }
+
+/**
+ * How finishInPlace's report starts when the run's work did not reach the host: it is still only in the volume. Anything
+ * else it reports is final: applied, merged with conflict markers, nothing changed, or refused and kept in the host's repo.
+ */
+export const notBroughtBack = (runId: string): string => `Could not bring run ${runId}'s changes back`;
 
 export interface PiLaunch {
 	command: string;
@@ -63,11 +70,23 @@ export interface Sandbox {
 	startInPlace?(mainRoot: string, cwd: string, id: string): Promise<string>;
 	/**
 	 * A container's own: that run's changes since `start` (default: its start, or its last applied finish) applied to the
-	 * checkout as a patch the host makes from git trees. Returns report lines.
+	 * checkout as a patch the host makes from git trees. Returns report lines (see notBroughtBack). Two finishes of one run
+	 * go one after the other.
 	 */
 	finishInPlace?(mainRoot: string, runId: string, start?: string): Promise<string[]>;
 	/** A container's own: the commit that run's next finish diffs against. */
 	startOf?(runId: string): string | undefined;
+	/** A container's own: the host checkout that run's changes apply to. */
+	checkoutOf?(runId: string): string | undefined;
+	/** A container's own: takes back a run an earlier process started, from its recorded start and checkout. Throws with why. */
+	adoptRun?(runId: string, start: string, checkout: string): void;
+	/** A container's own: removes that run's tree, /work/runs/<runId>, from the volume. Rejects with why. */
+	removeRun?(runId: string): Promise<void>;
+	/** Where the run's Pi saves its session, as that Pi sees it. A path only: it makes nothing. */
+	sessionFile(mainRoot: string, runId: string): string;
+	sessionExists(mainRoot: string, runId: string): Promise<boolean>;
+	/** Removes the run's session file, only that file. Nothing there is not an error. */
+	removeSession(mainRoot: string, runId: string): Promise<void>;
 	/** A container's own: why a run on `model` cannot start in it, for want of an API key. */
 	keyProblem?(model?: string): string | undefined;
 }
@@ -160,7 +179,16 @@ export class PlainSandbox implements Sandbox {
 				// A temp folder left behind is harmless.
 			}
 		};
-		return { ...piInvocation(args(paths)), cwd, env, cleanup };
+		const piArgs = args(paths);
+		// The sessions folder is made when the first run that saves its session starts, private to the user.
+		const session = piArgs.indexOf("--session");
+		try {
+			if (session >= 0) fs.mkdirSync(path.dirname(piArgs[session + 1]), { recursive: true, mode: 0o700 });
+		} catch (error) {
+			cleanup();
+			throw error;
+		}
+		return { ...piInvocation(piArgs), cwd, env, cleanup };
 	}
 
 	async stopRun(_runId: string, pid: number | undefined, exited?: () => boolean): Promise<void> {
@@ -178,5 +206,31 @@ export class PlainSandbox implements Sandbox {
 
 	toSandboxPath(hostPath: string): string {
 		return hostPath;
+	}
+
+	sessionFile(mainRoot: string, runId: string): string {
+		return hostSessionFile(mainRoot, runId);
+	}
+
+	async sessionExists(mainRoot: string, runId: string): Promise<boolean> {
+		try {
+			return fs.lstatSync(this.sessionFile(mainRoot, runId)).isFile();
+		} catch {
+			return false;
+		}
+	}
+
+	/** lstat then unlink: a link is removed, not followed, and a folder is refused, never deleted recursively. */
+	async removeSession(mainRoot: string, runId: string): Promise<void> {
+		const file = this.sessionFile(mainRoot, runId);
+		let stat: fs.Stats;
+		try {
+			stat = fs.lstatSync(file);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+			throw error;
+		}
+		if (stat.isDirectory()) throw new Error(`${file} is not a file, so it was left alone`);
+		fs.unlinkSync(file);
 	}
 }

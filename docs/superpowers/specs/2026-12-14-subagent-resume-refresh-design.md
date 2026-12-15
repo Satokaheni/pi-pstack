@@ -27,7 +27,6 @@ The gap is the subagents. `runner.ts` starts each one with `--no-session`, so it
 - Applying a new Pi version, extension or package list to running subagents in a container. Those change the image, so they apply when the user next starts Pi.
 - Bringing the user's uncommitted host edits (an AGENTS.md change, say) into a story worktree that already exists. Refresh reloads what the subagent can already see.
 - Sending messages to a running subagent, or keeping subagents alive as long-lived processes (approach 2 below).
-- The herdr "blocked" hook. It is a separate small change.
 
 ## Anti-goals
 
@@ -74,13 +73,14 @@ pstack keeps one record per subagent run in `<main checkout>/.pi/pstack/runs.jso
 - the session file path;
 - owner: the Pi process that started it (an instance id and its pid);
 - state: `running`, `finished`, `cut-off` or `dismissed`;
-- start time, last activity time, and the last tool step in one line (the same text the dashboard shows).
+- start time, last activity time, and the last tool step in one line (the same text the dashboard shows);
+- `bringBackPending`, for an own container run that has ended and whose work has not reached the host yet.
 
 The run keeps its id when it is continued, so the epic's `running` lists, the dashboard and the record agree.
 
 Under host mode an own-session subagent works in the user's checkout and could edit this file. So pstack treats what it reads back as data: a session path outside the sessions folder, an unknown agent, or an unknown epic or story drops the entry with a warning. (My call.)
 
-Retention: a `finished` or `dismissed` entry and its session file are deleted 7 days after it ends; an epic role's are kept until the epic is done. (My call; the builder may pick a different period.)
+Retention: a `finished` or `dismissed` entry and its session file are deleted 7 days after it ends; an epic role's are kept until the epic is done. (My call; the builder may pick a different period.) An entry with `bringBackPending` is never deleted, nor its tree in the volume: that tree holds the only copy of the work.
 
 ### 3. Who owns a run
 
@@ -91,7 +91,7 @@ Each Pi process gets an instance id at startup and refreshes a small heartbeat f
 At `session_start` with reason `startup` or `resume`, the main session (not a subagent) looks for cut-off runs in its repo that it may offer:
 
 - epic roles, when this window drives the epic (section 8);
-- other runs only when the conversation that started them is the one now open, after `pi --continue` or `/resume`. Their report goes back into that conversation as a background run's report does today. A new, unrelated conversation is never handed a subagent it did not start. (My call.)
+- other runs only when the conversation that started them is the one now open, after `pi --continue` or `/resume`. Their report goes back into that conversation as a background run's report does today. A new, unrelated conversation is never handed a subagent it did not start. (My call.) The startup offer waits for the sandbox choice, so it looks at which conversation is open when it is made, not when Pi started.
 
 If there are any, it shows them:
 
@@ -105,15 +105,23 @@ pstack: 3 subagents were cut off when Pi stopped
 Continue the checked ones?   (Enter: continue · d: dismiss · Esc: later)
 ```
 
-- **Continue** starts the run again through the same runner path, with its saved session, same run id, same model, same environment (`PSTACK_STAGE`, `PSTACK_RESULT` and the credential rule for its step kind), and this prompt: "You were interrupted by a restart at <time>. Your earlier work is in this conversation and in <worktree>. Check `git status` there before you continue, then carry on." The state goes back to `running` under the new owner.
-- **Dismiss** marks it `dismissed`. For an epic role this does what the restart does today: the story's `running` entry is cleared and the orchestrator spawns a fresh role through its normal flow.
+- **Continue** starts the run again through the same runner path, with its saved session, same run id, same model, same environment (`PSTACK_STAGE`, `PSTACK_RESULT` and the credential rule for its step kind), and this prompt: "You were interrupted by a restart at <time>. Your earlier work is in this conversation and in <worktree>. Check `git status` there before you continue, then carry on." The state goes back to `running` under the new owner. A continue that fails after that puts the record back to `cut-off`, so it can be dismissed or offered again in the same window.
+- **Dismiss** marks it `dismissed`, after checking under the lock that it is still cut off; if another window took it meanwhile, nothing is applied. An own container run's edits are then brought back to the checkout. For an epic role this does what the restart does today: the story's `running` entry is cleared and the orchestrator spawns a fresh role through its normal flow.
 - **Later** leaves it `cut-off`. A `pstack resume` command shows the list again at any time. An epic story with a cut-off role waits: the epic's next-steps text says "waiting on your choice for the cut-off <role> on <story>: run pstack resume", and the orchestrator cannot spawn that step until the user decides. This needs a new waiting condition in `epic.ts`.
 
 Without a UI (headless or print mode), and in auto mode (`/auto on`), pstack never continues anything: epic roles are dismissed as today, so the epic keeps moving, and other runs stay `cut-off` until their conversation is next opened with a UI. (My call: continuing needs a yes; dismissing is what happens today.)
 
 **Rubber ducks are dismiss-only after a restart.** pstack keeps in memory which duck backs which question, and that link is gone after a restart, so a continued duck could not finish its job. Dismissing it lets the orchestrator ask the question again through its normal flow. (My call. A refresh, unlike a restart, keeps the link, so ducks are refreshed like other runs.)
 
-**Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss.
+**A quit is not a result.** When Pi quits, the role runs it stops have no result: the epic keeps them in `running`, and neither a round nor a "no result" is counted for them. An offer still under way when Pi quits asks, dismisses and continues nothing more; the next start offers those runs.
+
+**Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss. Dropping a story clears its cut-off runs, so nothing waits on the user for them.
+
+**Where a continued role works.** A story's role works in the story's own worktree and branch from the epic, whatever its record says. Only an epic-level role uses its record's folder, after checking that it is inside this repo's main checkout or one of its linked worktrees.
+
+**Unfinished bring-backs.** An own container run's work is brought to the host after the run ends, so Pi can quit in between. `bringBackPending` is set with the end state and cleared only once the work is back. At the next start, in a container session and in the conversation that started the run, pstack takes each such run whose owner is gone, checks its recorded checkout, worktree and branch like any other data, brings the work back, and shows the result like a background report. If that fails, the flag stays, the user is told, and the next start or `/resume-agents` tries again. Work that applied with conflicts, or that was refused and kept in the host's repo, has reached the host and is not tried again.
+
+**What cannot be read is not stale.** While `runs.json`, a role file or an epic's `state.json` cannot be read, the runs it would speak for keep their state: none is dismissed, pruned or offered until it reads again.
 
 **Isolated mode.** Continuing starts the session's container if it is not up. If the repo volume or the worktree in it is gone, the run cannot continue: pstack says so and offers dismiss.
 
@@ -155,9 +163,38 @@ Each window owns its own runs (section 3). A refresh in one window refreshes onl
 
 - Only the owning window runs `resumeAfterRestart`, spawns and continues roles, records results and saves the epic.
 - Other windows show the epic on the dashboard, read-only, and refuse epic commands with "epic <name> is driven by another Pi window".
-- When the owner's heartbeat goes stale, the next window to start claims the epic under the same lock.
+- When the owner's heartbeat goes stale, the next window to start claims the epic under the same lock. A window that could not get the lock at startup does not drive the epic, and takes it over, with its cut-off roles, at its next claim.
 
 (My call. This gap exists today, but this design is where several windows on one repo become routine.)
+
+### 9. herdr: show when pstack waits on the user
+
+(Added at the user's request after approval; revised after reading herdr 0.9.5's Pi integration, version 9.) The user runs Pi inside herdr, which shows each pane as working, idle or blocked. herdr's Pi extension (`~/.pi/agent/extensions/herdr-agent-state.ts`) reports working on `agent_start` and idle on `agent_settled`, and reports blocked only while some extension has emitted `herdr:blocked` with `{ active: true, label }` on Pi's shared event bus (`pi.events`); each `{ active: false }` undoes one. It does not listen to `ui_prompt_start`, and Pi does not emit `herdr:blocked` itself. So today a rubber-duck question shows as working, and an epic waiting for `/approve` shows as idle.
+
+- pstack forwards Pi's own `ui_prompt_start` and `ui_prompt_end` to `herdr:blocked`, so every question box in the main session (rubber-duck questions, the curator's confirm, the orchestrator's confirm) shows as blocked while it is open.
+- pstack works out one "waiting on you" line from the epic's state, or none: waiting for `/approve`, a story stuck for `/story`, a cut-off subagent left for later (`/resume-agents`). While there is a line, pstack holds one `herdr:blocked` with that line as its label; when the line changes it releases the old one and holds the new one.
+- After `/reload` herdr's extension starts again with nothing held, so pstack re-emits what it holds on `session_start` with reason `reload`.
+- It only emits events; it never runs herdr or talks to its socket, so it costs nothing outside herdr and cannot take over herdr's own reporting. Subagents never emit.
+
+### 10. Follow-up messages to a finished subagent
+
+(Added at the user's request, from Prime Agent's retained subagents.) Today a subagent's report comes back and its conversation is lost. Once every run is saved (section 1), the main session can send a finished subagent a follow-up ("a6, also check the error path") and it answers with its whole context, instead of briefing a new one from scratch.
+
+- The `task` tool takes `followUp: "<id>"` with `prompt` as the message. It continues that run with the same id, model, read-only setting and environment, and the answer comes back like any background report.
+- Only the conversation's own finished runs: `kind` own, `origin` equal to the current session id, state `finished`. Epic roles are driven by the epic, ducks answer once, and a running or cut-off run has its own path. (My call.)
+- It refuses with a reason when the session file or worktree is gone, or the run is running, cut off, dismissed or pruned. A run whose work is still coming back (`bringBackPending`, with a live owner) counts as running. One follow-up at a time per run, claimed under the lock.
+
+### 11. Undoable curator edits
+
+(Added at the user's request, from Prime Agent's reversible refinements.) The curator's accepted edits overwrite the user's role files in `~/.pi/agent/pstack/agents/` and leave no trace. A bad edit can only be found and reverted by hand.
+
+- Every applied edit, whether accepted at once or applied later from the held list, writes one history entry first: id, time, role, file, the epic, the curator's reason, the full file before (or none when the user had no copy) and after.
+- The curator may give a one-line `why` with each edit; it is optional, so older curator output still parses.
+- `/curator-history` lists entries, newest first. `/curator-undo <id>` puts the file back as it was before that edit, or removes the user copy when there was none, so the packaged role applies again. Undo is itself an entry, so it can be undone.
+- When the role file cannot be written or removed after the entry was saved, the entry is taken back out and the message says why, for an edit and for an undo. It stays only when the failed write did change the file, since it then holds the only copy of the earlier text.
+- If the file changed after that edit, undo shows the difference and asks before overwriting; with no UI it refuses. (My call.)
+- History lives in `~/.pi/agent/pstack/curator-history/`, one JSON file per entry, written atomically; the newest 100 are kept.
+- Not taken: automatic tracking of whether an edit helped. Prime Agent records an outcome per refinement; pstack has no reliable signal for that yet.
 
 ## Testing
 

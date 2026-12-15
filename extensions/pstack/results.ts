@@ -76,7 +76,7 @@ export const IssuesResultSchema = Type.Object({
 export type IssuesResult = Static<typeof IssuesResultSchema>;
 
 export const CuratorResultSchema = Type.Object({
-	edits: Type.Array(Type.Object({ role: Type.String(), content: Type.String() })),
+	edits: Type.Array(Type.Object({ role: Type.String(), content: Type.String(), why: Type.Optional(Type.String()) })),
 });
 export type CuratorResult = Static<typeof CuratorResultSchema>;
 

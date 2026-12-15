@@ -25,4 +25,4 @@ You improve the role instructions after an epic. Your brief is the whole task. I
 
 ## Finish
 
-Call `submit_result` with `edits`: a list of `{ role, content }`, where `role` is the role name and `content` is **the full new file content**, frontmatter included. Then end with a 1 to 3 line summary that names each role you changed and the lesson behind it. The extension reads only `submit_result`.
+Call `submit_result` with `edits`: a list of `{ role, content, why }`, where `role` is the role name and `content` is **the full new file content**, frontmatter included. For each edit, add `why`: one line on what the edit fixes. Then end with a 1 to 3 line summary that names each role you changed and the lesson behind it. The extension reads only `submit_result`.

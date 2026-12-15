@@ -108,7 +108,8 @@ test("chooseSandbox gives the container when the probe finds nothing", async () 
 	// The probe: last, right after the start, through the agents' exec path, by its real path.
 	const probe = calls.at(-1) as Call;
 	assert.deepEqual(probe.args.slice(-3), [name, "node", PROBE]);
-	assert.equal(calls.at(-2)?.args.at(-1), "/opt/pstack/sandbox/agent-dir.sh", "nothing ran in the container between its setup and the probe");
+	assert.equal(calls.at(-3)?.args.at(-1), "/opt/pstack/sandbox/agent-dir.sh", "nothing ran in the container between its setup and the probe");
+	assert.deepEqual(calls.at(-2)?.args.slice(-3), ["mkdir", "-p", "/work/.pstack/sessions"], "the setup ends with the sessions folder");
 	const env = probe.env as Record<string, string>;
 	assert.equal(env.PSTACK_CANARY, readFileSync(join(pstack, "canary"), "utf8"));
 	assert.equal(env.PSTACK_CANARY_PATH, canaryPathEnv(w.home));
@@ -211,9 +212,12 @@ test("a paused epic's sandbox throws SandboxPaused for every call but stopRun", 
 		() => paused.launchPi(),
 		() => paused.seedEpic(),
 		() => paused.syncEpic(),
+		() => paused.sessionExists(),
+		() => paused.removeSession(),
 	];
 	for (const call of calls) await assert.rejects(call(), (error: Error) => error instanceof SandboxPaused && error.message === why);
 	assert.throws(() => paused.toSandboxPath(), SandboxPaused);
+	assert.throws(() => paused.sessionFile(), SandboxPaused);
 	await paused.stopRun();
 });
 
@@ -383,4 +387,37 @@ test("a linked worktree session gets /session, and pstack's own files read at /o
 	const w2 = world();
 	await chooseSandbox({ ...w2, sessionRoot: w2.mainRoot, config: DEFAULT_WORKFLOW, deps: deps(), run: engine(plain) });
 	for (const run of plain.filter((c) => c.args[0] === "run")) assert.ok(!valuesOf(run.args, "--mount").some((m) => m.includes("dst=/session")));
+});
+
+async function readOnlyMounts(w: ReturnType<typeof world>): Promise<string[]> {
+	const calls: Call[] = [];
+	await chooseSandbox({ ...w, config: DEFAULT_WORKFLOW, deps: deps(), run: engine(calls) });
+	const run = calls.find((c) => c.args[0] === "run") as Call;
+	return valuesOf(run.args, "--mount").filter((m) => m.endsWith(",readonly"));
+}
+
+test("the container mounts the user's skills folders read-only at fixed paths", async () => {
+	const w = world();
+	mkdirSync(join(w.home, ".pi", "agent", "skills", "mine"), { recursive: true });
+	mkdirSync(join(w.home, ".agents", "skills"), { recursive: true });
+	const mounts = await readOnlyMounts(w);
+	assert.ok(mounts.includes(`type=bind,src=${join(w.home, ".pi", "agent", "skills")},dst=/opt/pstack/user-skills/pi-agent,readonly`), mounts.join("\n"));
+	assert.ok(mounts.includes(`type=bind,src=${join(w.home, ".agents", "skills")},dst=/opt/pstack/user-skills/agents,readonly`), mounts.join("\n"));
+});
+
+test("a missing skills folder is not mounted", async () => {
+	const w = world();
+	mkdirSync(join(w.home, ".agents", "skills"), { recursive: true });
+	const mounts = await readOnlyMounts(w);
+	assert.ok(mounts.some((m) => m.endsWith("dst=/opt/pstack/user-skills/agents,readonly")));
+	assert.ok(!mounts.some((m) => m.includes("user-skills/pi-agent")), mounts.join("\n"));
+	assert.ok(!mounts.some((m) => m.includes(join(w.home, ".pi", "agent", "skills"))));
+});
+
+test("package skills are not mounted: they come from the image", async () => {
+	const w = world();
+	mkdirSync(join(w.home, ".pi", "agent", "npm", "node_modules", "pi-tuck", "skills"), { recursive: true });
+	const mounts = await readOnlyMounts(w);
+	assert.deepEqual(mounts.filter((m) => m.includes("user-skills")), []);
+	assert.ok(!mounts.some((m) => m.includes("pi-tuck")), mounts.join("\n"));
 });

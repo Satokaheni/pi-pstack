@@ -61,8 +61,10 @@ function walkedFiles(dir: string, prefix = ""): string[] {
 	});
 }
 
-// Regular files only: a link would point outside the context, or at the host.
-function copyPackage(pkgDir: string, to: string): void {
+// The package files that go into the context, by their path in it. Regular files only: a link would point outside the
+// context, or at the host.
+function packageFiles(pkgDir: string): { parts: string[]; from: string }[] {
+	const files: { parts: string[]; from: string }[] = [];
 	for (const rel of trackedFiles(pkgDir) ?? walkedFiles(pkgDir)) {
 		const parts = rel.split("/");
 		if (parts.some((part) => LEFT_OUT.has(part))) continue;
@@ -73,7 +75,13 @@ function copyPackage(pkgDir: string, to: string): void {
 		} catch {
 			continue;
 		}
-		if (!stat.isFile()) continue;
+		if (stat.isFile()) files.push({ parts, from });
+	}
+	return files;
+}
+
+function copyPackage(pkgDir: string, to: string): void {
+	for (const { parts, from } of packageFiles(pkgDir)) {
 		mkdirSync(join(to, ...parts.slice(0, -1)), { recursive: true });
 		copyFileSync(from, join(to, ...parts));
 	}
@@ -87,17 +95,20 @@ function filesUnder(dir: string, prefix = ""): string[] {
 }
 
 // Code-unit order and forward slashes, so the same context hashes the same on every machine.
-function contextHash(dir: string, base: string | undefined): string {
+function hashFiles(files: { rel: string; bytes: () => Buffer }[], base: string | undefined): string {
 	const hash = createHash("sha256");
-	const paths = filesUnder(dir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-	for (const rel of paths) {
-		const bytes = readFileSync(join(dir, ...rel.split("/")));
-		hash.update(`${rel}\0${bytes.length}\0`);
-		hash.update(bytes);
+	for (const { rel, bytes } of [...files].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))) {
+		const content = bytes();
+		hash.update(`${rel}\0${content.length}\0`);
+		hash.update(content);
 	}
 	// The base is a build argument, not a file, but a different base is a different image.
 	hash.update(`base\0${base ?? ""}`);
 	return hash.digest("hex").slice(0, 12);
+}
+
+function contextHash(dir: string, base: string | undefined): string {
+	return hashFiles(filesUnder(dir).map((rel) => ({ rel, bytes: () => readFileSync(join(dir, ...rel.split("/"))) })), base);
 }
 
 function canonical(path: string): string {
@@ -126,7 +137,9 @@ function isPstack(source: string, pkgDir: string, settingsDir: string): boolean 
 	return last?.replace(/(.)@.*$/, "$1").replace(/\.git$/i, "") === "pi-pstack";
 }
 
-export function buildContext(home: string, inputs: ImageInputs): { dir: string; tag: string; skipped: string[] } {
+// The Containerfile for these inputs: the template with Pi's version and the npm packages pinned. `skipped`: the packages
+// the image leaves out.
+function containerfileFor(inputs: ImageInputs): { containerfile: string; skipped: string[] } {
 	const installs: string[] = [];
 	const skipped: string[] = [];
 	for (const source of inputs.packages) {
@@ -134,6 +147,24 @@ export function buildContext(home: string, inputs: ImageInputs): { dir: string; 
 		if (source.startsWith("npm:")) installs.push(execForm(["pi", "install", source]));
 		else skipped.push(source);
 	}
+	const template = readFileSync(join(inputs.pkgDir, "sandbox", "Containerfile"), "utf8");
+	const containerfile = template.replaceAll("{{PI_VERSION}}", () => inputs.piVersion).replaceAll("{{PI_PACKAGES}}", () => installs.join("\n"));
+	return { containerfile, skipped };
+}
+
+/**
+ * The tag buildContext would give these inputs, hashed from the files where they are: nothing is copied or written. A
+ * running container whose image has another tag runs an older pstack, Pi or package pin.
+ */
+export function imageTag(inputs: ImageInputs): string {
+	const { containerfile } = containerfileFor(inputs);
+	const files = packageFiles(inputs.pkgDir).map(({ parts, from }) => ({ rel: ["pstack", ...parts].join("/"), bytes: () => readFileSync(from) }));
+	files.push({ rel: "Containerfile", bytes: () => Buffer.from(containerfile, "utf8") });
+	return `pstack-agent:${hashFiles(files, inputs.base)}`;
+}
+
+export function buildContext(home: string, inputs: ImageInputs): { dir: string; tag: string; skipped: string[] } {
+	const { containerfile, skipped } = containerfileFor(inputs);
 
 	// Each context is written to a fresh folder and renamed to its tag's name, so concurrent sessions never share a
 	// half-written folder and a tag always names the folder that was built. Older folders are left in place.
@@ -142,8 +173,6 @@ export function buildContext(home: string, inputs: ImageInputs): { dir: string; 
 	const tmp = mkdtempSync(join(pstackDir, "image-tmp-"));
 	try {
 		copyPackage(inputs.pkgDir, join(tmp, "pstack"));
-		const template = readFileSync(join(inputs.pkgDir, "sandbox", "Containerfile"), "utf8");
-		const containerfile = template.replaceAll("{{PI_VERSION}}", () => inputs.piVersion).replaceAll("{{PI_PACKAGES}}", () => installs.join("\n"));
 		writeFileSync(join(tmp, "Containerfile"), containerfile);
 		const hash = contextHash(tmp, inputs.base);
 		const dir = join(pstackDir, `image-${hash}`);

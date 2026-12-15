@@ -1,12 +1,12 @@
 // Which sandbox a session's agents run in, and whether an epic can run in it now: a probed container when an engine
 // answers, else the host.
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { type ContainerConfig, ContainerSandbox, execArgs, imageDirs, PROVIDER_KEYS, repoHash, sandboxEnv } from "./container.ts";
 import type { OrchestratorDeps } from "./effects.ts";
 import { defaultExec, type Engine, type ExecLike, type Mention, readIsolation, resolveEngine } from "./engine.ts";
-import { buildContext, ensureImage, piVersion } from "./image.ts";
+import { buildContext, ensureImage, type ImageInputs, imageTag, piVersion } from "./image.ts";
 import type { CommandResult, ToolOutput } from "./mechanics.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "./probe.ts";
 import { type PiLaunch, PlainSandbox, type Sandbox, type SandboxMode, SandboxPaused, type Tree } from "./sandbox.ts";
@@ -162,6 +162,31 @@ export async function reapDeadContainers(o: {
 	return removed;
 }
 
+/** What the agent image is built from: Pi's version, the packages in Pi's settings.json, pi-pstack and the base. */
+function imageInputs(home: string, pkgDir: string, base: string | undefined): ImageInputs {
+	const settingsDir = join(home, ".pi", "agent");
+	return { piVersion: piVersion(), packages: settingsPackages(settingsDir), pkgDir, settingsDir, base };
+}
+
+/** The agent image tag chooseSandbox would build now, from the files as they are; nothing is written. */
+export function agentImageTag(home: string, pkgDir: string, base: string | undefined): string {
+	return imageTag(imageInputs(home, pkgDir, base));
+}
+
+/** Where the user's own skill folders are mounted; agent-dir.sh links Pi's skill folders to these. */
+export const USER_SKILLS = "/opt/pstack/user-skills";
+
+/**
+ * The user's skill folders, read-only, each only when it exists: `~/.pi/agent/skills` and `~/.agents/skills`, the two
+ * user folders Pi 1.10 scans. Package skills are not here: they come from the image, fresh after a restart.
+ */
+export function userSkillMounts(home: string): { host: string; sandbox: string }[] {
+	return [
+		{ host: join(home, ".pi", "agent", "skills"), sandbox: `${USER_SKILLS}/pi-agent` },
+		{ host: join(home, ".agents", "skills"), sandbox: `${USER_SKILLS}/agents` },
+	].filter((m) => existsSync(m.host) && statSync(m.host).isDirectory());
+}
+
 /**
  * resolveEngine, ensureImage, ensureStarted, writeCanary, probe. Any failure or probe hit gives PlainSandbox with the reason as status.
  * `generation` counts the choices of a session, so each gets a fresh container that no run has used.
@@ -194,14 +219,14 @@ export async function chooseSandbox(o: {
 		if ((o.generation ?? 1) === 1) await reapDeadContainers({ enginePath, home: o.home, mainRoot: o.mainRoot, run: o.run ?? defaultExec, alive: o.alive, log: o.log });
 		const settingsDir = join(o.home, ".pi", "agent");
 		const base = o.config.isolation.image;
-		const context = buildContext(o.home, { piVersion: piVersion(), packages: settingsPackages(settingsDir), pkgDir: o.pkgDir, settingsDir, base });
+		const context = buildContext(o.home, imageInputs(o.home, o.pkgDir, base));
 		skipped = context.skipped;
 		await ensureImage(engine, enginePath, context, base, o.run);
 
 		const hash = repoHash(o.mainRoot);
 		// The random part: a /reload's new core, or a crashed session whose pid came back, must never adopt a used container.
 		const name = `pstack-${hash}-${process.pid}-${o.generation ?? 1}-${randomBytes(4).toString("hex")}`;
-		const readOnly = [{ host: userAgents, sandbox: "/roles/user" }];
+		const readOnly = [{ host: userAgents, sandbox: "/roles/user" }, ...userSkillMounts(o.home)];
 		// Both engines refuse a bind mount whose source is missing.
 		mkdirSync(userAgents, { recursive: true });
 		const config: ContainerConfig = {
@@ -307,6 +332,18 @@ export class PausedSandbox implements Sandbox {
 	}
 
 	toSandboxPath(): string {
+		throw new SandboxPaused(this.why);
+	}
+
+	sessionFile(): string {
+		throw new SandboxPaused(this.why);
+	}
+
+	async sessionExists(): Promise<boolean> {
+		throw new SandboxPaused(this.why);
+	}
+
+	async removeSession(): Promise<void> {
 		throw new SandboxPaused(this.why);
 	}
 }

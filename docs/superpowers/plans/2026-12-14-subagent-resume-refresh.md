@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Save every subagent's conversation, offer to continue the ones a restart cut off, and make `/reload` (and `/refresh`) restart running subagents at their next safe break with fresh skills and agent files.
+**Goal:** Save every subagent's conversation, offer to continue the ones a restart cut off, make `/reload` (and `/refresh`) restart running subagents at their next safe break with fresh skills and agent files, tell herdr when pstack is waiting on the user, let the main session send a finished subagent a follow-up, and make curator edits undoable.
 
 **Architecture:** Two new modules hold the shared state on disk: `owners.ts` (which Pi window is alive, a file lock, and who drives an epic) and `runs.ts` (one host-written record per subagent run in `.pi/pstack/runs.json`). `runner.ts` gains saved sessions, ids that survive a restart, a journal hook that writes the record, continuing a run from its session, and a refresh that stops a run at `turn_end` and continues it in place. The orchestrator and `index.ts` wire these into restart, `/resume-agents`, `/refresh` and Pi's `/reload`.
 
@@ -27,6 +27,12 @@
   - refresh notice: `Refreshing <n> subagents at their next safe break.` and, when the image changed, ` Extension and Pi changes apply after you restart Pi.`
   - waiting text: `waiting on your choice for the cut-off <role> on <story>: run /resume-agents`
   - read-only epic refusal: `epic <name> is driven by another Pi window`
+- herdr: pstack only emits `herdr:blocked` on `pi.events`; tests use a fake emit and never run herdr.
+- **Container runs that bring work back as a patch** (isolation Task 13, final names as of commit 81fe9f5): a run the task tool starts in a container session has `SubagentRun.sandboxRunId` (`<task id>-<8 hex>`), works in `/work/runs/<sandboxRunId>`, and is brought back by the task tool's `bringBack` closure (in `index.ts`), which `reportOf` runs when the run ends and which calls `ContainerSandbox.finishInPlace(mainRoot, runId, start?)`. Your machine keeps the applied point in `refs/pstack/runs/<runId>` and a fetched result in `refs/pstack/unapplied/<runId>`; with no `start`, `finishInPlace` uses that ref, and a refused or failed apply leaves it where it was. `startInPlace` deletes both refs. So:
+  - the run record stores `sandboxRunId`; resume never stores or passes the start commit (the ref on your machine already holds it);
+  - continuing such a run (Tasks 4, 7, 12) reuses its `sandboxRunId` and worktree and never calls `startInPlace`;
+  - only the run's real end brings work back: a refresh stop (Task 4) does not run `bringBack`, and a restart cut-off never ran it;
+  - dismissing a cut-off own container run first runs `finishInPlace` for it, so its work comes back instead of waiting in the container to be pruned.
 - Commands: `/resume-agents` shows the cut-off list; `/refresh` calls `ctx.reload()`. (Pi's own `/resume` and `/reload` are taken; neither name is.)
 
 ## Review Focus
@@ -105,7 +111,7 @@
 ### Task 3: Saved sessions, lasting ids, the journal and continuing a run
 
 **Files:**
-- Modify: `extensions/pstack/runner.ts` (`SpawnOptions`, `SubagentManager.start`, `reserveId`, the `launchPi` argument builder), `extensions/pstack/sandbox.ts` (`Sandbox`, `PlainSandbox`), `extensions/pstack/container.ts` (`ContainerSandbox`)
+- Modify: `extensions/pstack/runner.ts` (`SpawnOptions`, `SubagentManager.start`, `reserveId`, the `launchPi` argument builder), `extensions/pstack/sandbox.ts` (`Sandbox`, `PlainSandbox`), `extensions/pstack/container.ts` (`ContainerSandbox`), `extensions/pstack/runs.ts` (`RunRecord` gains `sandboxRunId?: string`, kept only when it matches `^<id>-[0-9a-f]{8}$` for the record's own id)
 - Test: `test/runner-sessions.test.ts`, `test/sandbox.test.ts`, `test/container.test.ts`
 
 **Interfaces:**
@@ -115,12 +121,14 @@
   - `SpawnOptions` gains `sessionFile?: string` (unset only for helpers a subagent starts, which keep `--no-session`), `continueNote?: string` and `agentSource?: () => string | undefined` (re-reads the agent or role prompt from disk; used by Task 4)
   - `interface RunJournal { started(run: SubagentRun, options: SpawnOptions): void; activity(run: SubagentRun): void; ended(run: SubagentRun): void }`
   - `new SubagentManager(onUsage, journal?: RunJournal)`; `SubagentManager.seedIds(ids: string[]): void` — sets the counter past the largest `a<n>` in `ids`
+  - `SpawnOptions` gains `sandboxRunId?: string`: a continued container run passes its recorded value, and the task tool uses it instead of making a new one or calling `startInPlace`
   - `SubagentManager.start` with `continueNote` set: the same id, `--session <sessionFile>`, no `task.md` file, and `continueNote` as the only prompt argument
 
 - [ ] **Step 1: Write the failing tests:**
   - `the runner passes --session with the run's session file and never --no-session` (fake sandbox records the args: includes `"--session", "<file>"`, excludes `"--no-session"`)
   - `a continued run passes the note as its prompt and sends no task.md` (args end with the note; `files` has no `task.md`)
   - `seedIds(["a3", "a12", "x"]) makes the next id a13`
+  - `loadRuns keeps sandboxRunId a3-0123abcd on record a3 and drops a3-xyz or a4-0123abcd` (the field is dropped, not the record)
   - `the journal sees started, then activity at most every 15 s, then ended` (fake clock; two tool events 5 s apart → one activity call)
   - `PlainSandbox.sessionFile is <root>/.pi/pstack/sessions/<id>.jsonl and the folder exists`
   - `ContainerSandbox.sessionFile is /work/.pstack/sessions/<id>.jsonl` (fake exec sees `mkdir -p /work/.pstack/sessions` once)
@@ -158,7 +166,7 @@ Behaviour:
   - `refreshAll counts only running runs with a session file`
   - `a run still launching when refresh is called is stopped at its first turn_end with tool results`
 - [ ] **Step 2:** Run `npm test`; they fail.
-- [ ] **Step 3:** Implement. Keep the run's `SpawnOptions` in the `processes` map so the restart can rebuild its launch; mark the stop with a `refreshing` set beside `stopped` so `finish` restarts instead of ending.
+- [ ] **Step 3:** Implement. Keep the run's `SpawnOptions` in the `processes` map so the restart can rebuild its launch; mark the stop with a `refreshing` set beside `stopped` so `finish` restarts instead of ending. A refresh stop is not the run's end: the task tool's `bringBack` does not run for it, so a container run's work comes back once, when it really ends. Test: `a refresh stop of a container run does not call finishInPlace; its real end calls it once`.
 - [ ] **Step 4:** Run `npm test`; all pass.
 - [ ] **Step 5:** Commit: "Runner: refresh a run at its next safe break".
 
@@ -230,7 +238,9 @@ Behaviour:
   - The index's `RunJournal` (Task 3) writes the record through `updateRuns`: `started` adds it (`kind`, `origin: ctx.sessionManager.getSessionId()` for own runs, `epic` for roles and ducks), `activity` sets `lastActivity` and `lastTool` (the run's `activity` text), `ended` sets `finished` or, for a stopped run, `dismissed`.
   - At `session_start` with reason `startup` or `resume` in the main session: `seedIds` from the record; `prune` and delete the removed session files (host files directly, container files through the sandbox); `recoverAfterRestart` with the cut-off role ids; then `offerable`. With a UI and auto mode off, `askResume`. With no UI, or in auto mode: epic roles and ducks are dismissed (`dismissAllCutOff` and records set `dismissed`), and own runs stay cut off.
   - **Continue:** `claimRun`; check the session file exists (`fs.existsSync`, or a sandbox `test -f`) and the worktree too; then start it with `continueNote: restartNote(...)`, the same id, model, readonly flags and environment rebuilt as at spawn (roles through `continueRole`, which also sets `roleRuns` and the `done` follow-up; own runs through the same background report path as `task`). A missing file or worktree gives `Cannot continue <id>: <reason>.` and offers dismiss instead.
-  - **Dismiss** sets the record `dismissed` and, for a role or duck, `resolveCutOff(..., "dismiss")`. **Later** changes nothing.
+  - **Dismiss** sets the record `dismissed` and, for a role or duck, `resolveCutOff(..., "dismiss")`. For an own container run with a `sandboxRunId`, it first calls `finishInPlace(mainRoot, sandboxRunId)` and shows its result lines; a refused apply still dismisses, and says the work stays in `/work/runs/<runId>` until it is pruned. **Later** changes nothing.
+  - Continuing an own container run passes its `sandboxRunId` (Task 3), so it works in the same folder from the same applied point.
+  - Prune also removes a pruned container run's `/work/runs/<runId>` through the sandbox (nothing else ever removes it). Tests: `dismissing a cut-off own container run brings its work back first`; `pruning a container run removes its /work/runs folder`.
   - `/resume-agents` runs the same offer at any time.
 
 - [ ] **Step 0: Confirm how Pi continues a session whose last tool call has no result** (a role cut off inside its `task` helper call). Read the same `dist` code for how a loaded session's context is built when an assistant tool call has no matching `toolResult`. Report the finding. If Pi fails or drops the call silently, `restartNote` adds: `Your last tool call did not finish; run it again if you still need it.` Do not run `pi`.
@@ -301,3 +311,87 @@ Behaviour:
 - [ ] **Step 2:** In `docs/harness/pi.md`, add one line pointing at Pi's `/resume` and `--continue` for the main session and at that section for subagents.
 - [ ] **Step 3:** Run `npm test`; all pass.
 - [ ] **Step 4:** Commit: "Docs: resume and refresh".
+
+### Task 11: Tell herdr when pstack waits on the user
+
+**Files:**
+- Create: `extensions/pstack/herdr.ts`
+- Modify: `extensions/pstack/next.ts` (a pure `waitingOnUser`), `extensions/pstack/orchestrator.ts` (updates the holder when the epic changes), `extensions/pstack/index.ts` (makes the holder in the main session, forwards the prompt events, re-emits on reload), `README.md` (one paragraph in "Resume and refresh")
+- Test: `test/herdr.test.ts`, `test/next.test.ts`
+
+**Interfaces:**
+- Consumes: `Track.cutOff` (Task 5), the `/resume-agents` command name (Task 7)
+- Produces:
+  - `waitingOnUser(state: EpicState, auto: boolean): string | undefined` in `next.ts`: `epic <name>: waiting for /approve` when the epic is awaiting approval and auto is off; `epic <name>: story <id> is stuck, waiting for /story` for a stuck story; `epic <name>: waiting on your choice for the cut-off <role> on <story>: run /resume-agents` for an undecided cut-off role; the first that applies, in that order; else undefined
+  - `HERDR_BLOCKED = "herdr:blocked"`
+  - `class HerdrBlocked { constructor(emit: (event: string, data: unknown) => void); prompt(open: boolean): void; waiting(label: string | undefined): void; replay(): void }` — `prompt` forwards one open or close of a Pi question box; `waiting` holds at most one label and emits `{ active: false }` then `{ active: true, label }` only when it changes; `replay` re-emits every hold after a reload. Labels are one line of at most 200 characters.
+
+The facts this rests on (herdr 0.9.5, Pi integration version 9, read 2026-12-14): the integration counts `herdr:blocked` events with `{ active: true, label }` up and `{ active: false }` down and reports blocked while the count is above zero, with the latest label; it ignores both outside Pi's TUI mode. It does not listen to `ui_prompt_start`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `waitingOnUser names /approve for an epic awaiting approval, and nothing in auto mode`
+  - `waitingOnUser names /story for a stuck story and /resume-agents for an undecided cut-off role`
+  - `a question box emits active true when it opens and active false when it closes`
+  - `waiting emits only when the label changes, releasing the old hold first`
+  - `replay re-emits the open prompt and the held label`
+  - `a label with a newline or over 200 characters is cut to one line of 200`
+  - `a subagent session makes no holder` (`PSTACK_SUBAGENT_ID` set, or `PSTACK_IN_SANDBOX=1`)
+- [ ] **Step 2:** Run `npm test`; they fail.
+- [ ] **Step 3:** Implement. In `index.ts`, wire `pi.on("ui_prompt_start")` and `pi.on("ui_prompt_end")` to `prompt`, call `replay` on `session_start` with reason `reload`, and update `waiting` wherever the orchestrator saves the epic. A window that does not drive the epic (Task 6) holds no label.
+- [ ] **Step 4:** Run `npm test`; all pass.
+- [ ] **Step 5:** Commit: "herdr: show when pstack waits on the user".
+
+### Task 12: Follow-up messages to a finished subagent
+
+**Files:**
+- Modify: `extensions/pstack/index.ts` (the `task` tool's parameters and handler), `extensions/pstack/resume.ts` (shares the own-run continue path from Task 7), `README.md` (one paragraph in "Resume and refresh")
+- Test: `test/followup.test.ts`
+
+**Interfaces:**
+- Consumes: `loadRuns`, `claimRun` (Task 2), `SpawnOptions.continueNote` and `sessionFile` (Task 3), Task 7's own-run continue path (session file and worktree checks, environment rebuilt as at spawn, background report)
+- Produces:
+  - `task` tool parameter `followUp?: string` (a run id); with it, `prompt` is the message and `role` and `agent` must be unset
+  - `canFollowUp(record: RunRecord | undefined, sessionId: string): string | undefined` in `resume.ts` — undefined when allowed, else exactly one of: `no run <id>`, `<id> belongs to another conversation`, `<id> is an epic role; the epic drives it`, `<id> is a rubber duck`, `<id> is still running`, `<id> was cut off; use /resume-agents`, `<id> was dismissed`
+  - Tool error text: `Cannot follow up <id>: <reason>.`
+
+- [ ] **Step 1: Write the failing tests:**
+  - `a follow-up continues the finished run with the same id and the message as its only prompt` (fake manager sees `continueNote` equal to the message and the recorded `sessionFile`)
+  - `the answer comes back as a background report like a new task`
+  - `canFollowUp refuses each case with its exact reason` (one assertion per reason above)
+  - `a follow-up whose session file is gone refuses and starts nothing`
+  - `two follow-ups to one run at once: the second is refused` (`claimRun` already held)
+  - `followUp with role or agent set is refused`
+- [ ] **Step 2:** Run `npm test`; they fail.
+- [ ] **Step 3:** Implement. The record goes `finished` → `running` → `finished`; `lastActivity` updates as for any run. A container run's follow-up reuses its `sandboxRunId`, never calls `startInPlace`, and its end brings back only what changed since the last apply. Test: `a follow-up to a container run brings back only its new edits`.
+- [ ] **Step 4:** Run `npm test`; all pass.
+- [ ] **Step 5:** Commit: "Task: follow-up messages to a finished subagent".
+
+### Task 13: Undoable curator edits
+
+**Files:**
+- Create: `extensions/pstack/curator-history.ts`
+- Modify: `extensions/pstack/results.ts` (`CuratorResultSchema` edits gain `why: Type.Optional(Type.String())`), `extensions/pstack/effects.ts` (`writeRole` records before writing), `extensions/pstack/index.ts` (`/curator-history`, `/curator-undo`), the curator's role file and its brief text in `briefs.ts` (ask for a one-line `why`), `README.md`
+- Test: `test/curator-history.test.ts`, `test/effects.test.ts`
+
+**Interfaces:**
+- Consumes: `writeJsonAtomic` (Task 1)
+- Produces:
+  - `HISTORY_KEEP = 100`; `historyDir(home: string): string` — `<home>/.pi/agent/pstack/curator-history`
+  - `interface HistoryEntry { id: string; at: string; role: string; target: string; epic?: string; why?: string; before: string | null; after: string; undoes?: string }` — ids `h<n>`, one past the largest kept
+  - `recordEdit(home: string, entry: Omit<HistoryEntry, "id" | "at">, now: Date): HistoryEntry` — writes `<id>.json`, then deletes the oldest past `HISTORY_KEEP`
+  - `listHistory(home: string): HistoryEntry[]` — newest first; skips unreadable files
+  - `undoEdit(home: string, id: string, confirm: (diff: string) => Promise<boolean> | undefined, now: Date): Promise<string>` — the result line
+
+- [ ] **Step 1: Write the failing tests:**
+  - `writeRole records an entry with the file before and after, the epic and the why`
+  - `an edit to a role the user had no copy of records before: null, and undo removes the user copy`
+  - `undo restores the file and records an entry with undoes set, which can itself be undone`
+  - `undo when the file changed since the edit asks with the difference; no answer means nothing is written`
+  - `undo with no UI and a changed file refuses: Cannot undo <id>: <file> changed since that edit and there is no UI to confirm.`
+  - `undo of an unknown id: No curator edit <id>.`
+  - `history keeps the newest 100 entries`
+  - `curator output without why still parses`
+- [ ] **Step 2:** Run `npm test`; they fail.
+- [ ] **Step 3:** Implement. An entry is written before the role file; a failed history write stops the role write and says why. `/curator-history` shows `id`, time, role, epic and `why`, one line each.
+- [ ] **Step 4:** Run `npm test`; all pass.
+- [ ] **Step 5:** Commit: "Curator: undoable edits with a history".

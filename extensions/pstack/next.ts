@@ -1,5 +1,5 @@
 // What the orchestrator can spawn now, and the spawn refusals beyond checkSpawn. Pure: reads the epic and the live role runs.
-import { checkSpawn, readyStories, stepForPhase, waitingOnMerge, type EpicState } from "./epic.ts";
+import { checkSpawn, readyStories, stepForPhase, waitingOnCutOff, waitingOnMerge, type EpicState } from "./epic.ts";
 import { agentsOf, findStep, preApprovalSteps, type Step, type Steps } from "./steps.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
@@ -63,6 +63,22 @@ function busyPorts(state: EpicState): Set<number> {
 	return new Set(ports);
 }
 
+/**
+ * What the epic waits on the user for, as a label for herdr's blocked state: /approve, a stuck story's /story, or the
+ * choice for a cut-off role (/resume-agents). The first that applies, in that order. Undefined when nothing waits on the user.
+ */
+export function waitingOnUser(state: EpicState, auto: boolean): string | undefined {
+	if (state.phase === "done") return undefined;
+	const name = `epic ${state.name}`;
+	if (state.phase === "awaiting-approval" && !state.approved && !auto && !planPending(state)) return `${name}: waiting for /approve`;
+	const stuck = state.order.find((id) => state.stories[id].stage === "stuck");
+	if (stuck !== undefined) return `${name}: story ${stuck} is stuck, waiting for /story`;
+	if (state.cutOff?.length) return `${name}: ${waitingOnCutOff(state, stepForPhase(state, state.phase)?.id ?? state.phase, undefined)}`;
+	const cut = state.order.find((id) => state.stories[id].cutOff?.length);
+	if (cut !== undefined) return `${name}: ${waitingOnCutOff(state, state.stories[cut].stage, cut)}`;
+	return undefined;
+}
+
 /** What the orchestrator can spawn now, what waits, and why. */
 export function nextSteps(board: Board): string {
 	const { state, config, auto } = board;
@@ -85,7 +101,8 @@ export function nextSteps(board: Board): string {
 		const s = state.stories[id];
 		if (s.testsPending) items.push(`story ${id}: tests running`);
 		if (s.checkPending) items.push(`story ${id}: ${s.stage} check running`);
-		if (s.running.length > 0) items.push(`story ${id}: ${s.stage} running (${s.running.join(", ")})`);
+		if (s.cutOff?.length) items.push(`story ${id}: ${waitingOnCutOff(state, s.stage, id)}`);
+		else if (s.running.length > 0) items.push(`story ${id}: ${s.stage} running (${s.running.join(", ")})`);
 		if (s.stage === "stuck") items.push(`story ${id} is stuck: ${s.stuckReason ?? "a loop hit its limit"}`);
 	}
 	if (state.phase === "awaiting-approval" && !state.approved && !auto && !planPending(state)) items.push("the plan waits for the user to type /approve");

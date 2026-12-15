@@ -6,7 +6,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ExecLike } from "../extensions/pstack/engine.ts";
-import { buildContext, ensureImage, type ImageInputs, piVersion } from "../extensions/pstack/image.ts";
+import { buildContext, ensureImage, imageTag, type ImageInputs, piVersion } from "../extensions/pstack/image.ts";
 import { exportFiles as exportWith, nameProblem, pathProblem } from "../sandbox/export-files.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -83,6 +83,42 @@ test("in a git work tree only tracked files go into the context", () => {
 	assert.ok(existsSync(join(ctx.dir, "pstack", "sandbox", "Containerfile")));
 	assert.ok(!existsSync(join(ctx.dir, "pstack", ".env")));
 	assert.ok(!existsSync(join(ctx.dir, "pstack", "scratch.md")));
+});
+
+test("imageTag is the tag buildContext gives, and writes nothing", () => {
+	const { home, pkgDir, inputs } = fixture();
+	const pstackDir = join(home, ".pi", "agent", "pstack");
+	const tag = imageTag(inputs);
+	assert.match(tag, /^pstack-agent:[0-9a-f]{12}$/);
+	assert.ok(!existsSync(pstackDir), "no context folder, no temp folder");
+	assert.equal(buildContext(home, inputs).tag, tag);
+	assert.equal(imageTag({ ...inputs, base: "node:22" }), buildContext(home, { ...inputs, base: "node:22" }).tag, "the base counts the same way");
+	const folders = readdirSync(pstackDir);
+
+	// The pins and the Containerfile change it, as they change the build.
+	assert.notEqual(imageTag({ ...inputs, piVersion: "1.2.4" }), tag);
+	assert.notEqual(imageTag({ ...inputs, packages: ["npm:pi-tuck@1.18.2"] }), tag);
+	write(join(pkgDir, "sandbox", "Containerfile"), `${readFileSync(join(pkgDir, "sandbox", "Containerfile"), "utf8")}\nRUN true\n`);
+	const edited = imageTag(inputs);
+	assert.notEqual(edited, tag);
+	assert.deepEqual(readdirSync(pstackDir), folders, "still nothing written");
+	assert.equal(buildContext(home, inputs).tag, edited);
+
+	// Left-out folders do not count here either.
+	write(join(pkgDir, "node_modules", "dep", "index.js"), "2");
+	assert.equal(imageTag(inputs), edited);
+});
+
+test("in a git work tree imageTag counts only tracked files, as buildContext does", () => {
+	const { home, pkgDir, inputs } = fixture();
+	rmSync(join(pkgDir, ".git"), { recursive: true });
+	const git = (...args: string[]) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], { cwd: pkgDir, stdio: "ignore" });
+	git("init", "-q");
+	git("add", "package.json", "extensions", "sandbox");
+	const tag = imageTag(inputs);
+	write(join(pkgDir, "scratch.md"), "untracked");
+	assert.equal(imageTag(inputs), tag);
+	assert.equal(buildContext(home, inputs).tag, tag);
 });
 
 test("local packages other than pi-pstack are skipped and reported", () => {

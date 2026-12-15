@@ -25,6 +25,20 @@ for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
 	fi
 done
 
+# The user's own skill folders, when pstack mounted them (read-only, from ~/.pi/agent/skills and ~/.agents/skills). Pi
+# 1.10 scans <agentDir>/skills and $HOME/.agents/skills and follows a linked folder, so each mount is linked in place.
+# A link inside a skill folder that points outside it does not resolve here.
+user_skills=/opt/pstack/user-skills
+if [ -d "$user_skills/pi-agent" ]; then
+	rm -rf "${dst:?}/skills"
+	ln -s "$user_skills/pi-agent" "$dst/skills"
+fi
+if [ -d "$user_skills/agents" ]; then
+	mkdir -p /home/agent/.agents
+	rm -rf /home/agent/.agents/skills
+	ln -s "$user_skills/agents" /home/agent/.agents/skills
+fi
+
 # Pi stores a local package's path relative to the agent folder (/opt/pstack as ../pstack), which would not resolve
 # from here, so the copy names local packages by absolute path.
 if [ -f "$src/settings.json" ]; then

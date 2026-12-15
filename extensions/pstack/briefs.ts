@@ -160,6 +160,7 @@ export function extensionFacts(input: FactsInput): string {
 			"Role files in use:",
 			...input.roleFiles.map((file) => `- ${p(file)}`),
 			`Accepted edits are written to the user copies in ${p(input.userAgentsDir)}.`,
+			"For each edit, add `why`: one line on what the edit fixes.",
 		);
 	}
 	return lines.join("\n");

@@ -19,6 +19,7 @@ import {
 	type EpicState,
 	type Step,
 } from "../extensions/pstack/epic.ts";
+import { nextSteps, waitingOnUser } from "../extensions/pstack/next.ts";
 import type { PlanResult } from "../extensions/pstack/results.ts";
 import type { NormalizedReview } from "../extensions/pstack/review.ts";
 import { agentsOf, findStep, roundsOf } from "../extensions/pstack/steps.ts";
@@ -412,6 +413,17 @@ test("retry grants a round; drop blocks dependents", () => {
 	assert.ok(!refused.ok && refused.reason.includes("blocked"), JSON.stringify(refused));
 	// Once every story is done, dropped or blocked, the epic moves to the curator.
 	assert.equal(storyCommand(dropped.state, cfg, "d", "drop").state.phase, "curate");
+});
+
+test("dropping a story that waits on a cut-off role stops waiting on the user's choice", () => {
+	const state = running([{ id: "a" }, { id: "b" }]);
+	Object.assign(state.stories.a, { running: ["a3", "a4"], cutOff: ["a3"] });
+	assert.match(waitingOnUser(state, false) ?? "", /waiting on your choice for the cut-off/);
+	const dropped = storyCommand(state, cfg, "a", "drop").state;
+	assert.equal(dropped.stories.a.cutOff, undefined);
+	assert.deepEqual(dropped.stories.a.running, ["a4"], "a run still working is stopped by the drop, which then records its exit");
+	assert.equal(waitingOnUser(dropped, false), undefined);
+	assert.doesNotMatch(nextSteps({ state: dropped, config: cfg, auto: false, mergedPrs: new Set(), roleRuns: new Map() }), /waiting on your choice/);
 });
 
 test("a stuck proof retries through the code writer back to proof", () => {

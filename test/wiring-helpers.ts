@@ -32,7 +32,10 @@ export function fakePi() {
 	const messages: string[] = [];
 	const waiting: ((text: string) => void)[] = [];
 	let active = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+	/** What the extension emitted on pi.events, in order. */
+	const emitted: { event: string; data: unknown }[] = [];
 	const api: Record<string, unknown> = {
+		events: { emit: (event: string, data: unknown) => emitted.push({ event, data }), on: () => () => {} },
 		registerTool: (tool: { name: string }) => {
 			tools.set(tool.name, tool);
 			if (!active.includes(tool.name)) active.push(tool.name);
@@ -71,13 +74,14 @@ export function fakePi() {
 				resolve(text);
 			});
 		});
-	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log };
+	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log, emitted };
 }
 
-/** Starts no process: each run waits until the test finishes it. */
+/** Starts no process: each run waits until the test finishes it. Tells the journal as the real manager does. */
 export class FakeManager extends SubagentManager {
 	readonly started: SpawnOptions[] = [];
 	private readonly resolvers = new Map<string, (run: SubagentRun) => void>();
+	private readonly options = new Map<string, SpawnOptions>();
 
 	constructor() {
 		super(() => {});
@@ -90,6 +94,8 @@ export class FakeManager extends SubagentManager {
 			label: options.label,
 			agent: options.agent,
 			cwd: options.worktree?.dir ?? options.cwd,
+			branch: options.worktree?.branch,
+			worktree: options.worktree?.dir,
 			background: options.background,
 			status: "running",
 			startedAt: 0,
@@ -100,29 +106,44 @@ export class FakeManager extends SubagentManager {
 			role: options.role,
 			story: options.story,
 			stage: options.stage,
+			sandboxRunId: options.record?.sandboxRunId,
 			done: new Promise((resolve) => this.resolvers.set(id, resolve)),
 		};
+		// A continue replaces the finished row of its id, as the real manager does.
+		const earlier = this.runs.findIndex((r) => r.id === id);
+		if (earlier >= 0) this.runs.splice(earlier, 1);
 		this.runs.push(run);
+		this.options.set(id, options);
+		this.tell(options, (journal) => journal.started(run, options));
 		return run;
+	}
+
+	private ended(run: SubagentRun): void {
+		run.endedAt = Date.now();
+		const options = this.options.get(run.id);
+		if (options) this.tell(options, (journal) => journal.ended(run));
+		this.resolvers.get(run.id)?.(run);
 	}
 
 	finish(id: string, result: unknown): void {
 		const run = this.runs.find((r) => r.id === id) as SubagentRun;
 		run.status = "done";
+		run.endReason = "done";
 		run.result = result;
 		run.output = "done";
-		this.resolvers.get(id)?.(run);
+		this.ended(run);
 	}
 
-	override stopAll(): void {
-		for (const run of this.running()) this.stop(run.id);
+	override stopAll(reason: "stopped" | "quit" = "stopped"): void {
+		for (const run of this.running()) this.stop(run.id, reason);
 	}
 
-	override stop(id: string): boolean {
+	override stop(id: string, reason: "stopped" | "quit" = "stopped"): boolean {
 		const run = this.runs.find((r) => r.id === id);
 		if (!run || run.status !== "running") return false;
 		run.status = "stopped";
-		this.resolvers.get(id)?.(run);
+		run.endReason = reason;
+		this.ended(run);
 		return true;
 	}
 }

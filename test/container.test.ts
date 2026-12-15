@@ -58,6 +58,15 @@ const running = (reply: (call: Call) => Reply, calls: Call[]): ExecLike =>
 // The value following each occurrence of `flag`.
 const valuesOf = (args: string[], flag: string) => args.flatMap((a, i) => (a === flag ? [args[i + 1]] : []));
 
+test("a container sandbox says which image it runs, and the tag cannot be set", () => {
+	const sandbox = new ContainerSandbox(config({ image: "pstack-agent:0123456789ab" }), running(() => ({ code: 0, stdout: "" }), []));
+	assert.equal(sandbox.image, "pstack-agent:0123456789ab");
+	assert.throws(() => {
+		(sandbox as unknown as { image: string }).image = "pstack-agent:other";
+	}, TypeError);
+	assert.equal(sandbox.image, "pstack-agent:0123456789ab");
+});
+
 test("runArgs carries every required flag and no forbidden one", () => {
 	const args = runArgs(config());
 	const joined = args.join(" ");
@@ -260,6 +269,7 @@ test("status names the engine, and the tools that run outside", () => {
 
 const inspect = ["container", "inspect", "-f", "{{.State.Running}}", "pstack-0123456789ab-42"];
 const setup = ["exec", "pstack-0123456789ab-42", "/opt/pstack/sandbox/agent-dir.sh"];
+const sessionsDir = ["exec", "pstack-0123456789ab-42", "mkdir", "-p", "/work/.pstack/sessions"];
 
 test("ensureStarted leaves a running container alone, replaces a stopped one, and starts a missing one", async () => {
 	const scenario = async (state: Reply) => {
@@ -269,8 +279,8 @@ test("ensureStarted leaves a running container alone, replaces a stopped one, an
 		return calls.map((c) => c.args);
 	};
 	assert.deepEqual(await scenario({ code: 0, stdout: "true\n" }), [inspect]);
-	assert.deepEqual(await scenario({ code: 0, stdout: "false\n" }), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup]);
-	assert.deepEqual(await scenario({ code: 1, stdout: "", stderr: "Error: No such container" }), [inspect, runArgs(config()), setup]);
+	assert.deepEqual(await scenario({ code: 0, stdout: "false\n" }), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup, sessionsDir]);
+	assert.deepEqual(await scenario({ code: 1, stdout: "", stderr: "Error: No such container" }), [inspect, runArgs(config()), setup, sessionsDir]);
 });
 
 test("ensureStarted shares one check between concurrent calls, trusts it for 10 s, then checks again", async () => {
@@ -289,7 +299,7 @@ test("ensureStarted shares one check between concurrent calls, trusts it for 10 
 	clock += 1;
 	state = "false\n";
 	await sandbox.ensureStarted();
-	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup]);
+	assert.deepEqual(calls.slice(1).map((c) => c.args), [inspect, ["rm", "-f", "pstack-0123456789ab-42"], runArgs(config()), setup, sessionsDir]);
 });
 
 test("runCommand and git check the container first; a container that cannot start throws SandboxPaused, and the sandbox stays lost", async () => {
@@ -528,6 +538,15 @@ test("agent-dir.sh makes the agent folder runArgs points Pi at, from the image's
 	assert.match(script, /^dst=\/home\/agent\/pi-agent$/m);
 	assert.ok(runArgs(config()).includes("PI_CODING_AGENT_DIR=/home/agent/pi-agent"));
 	assert.match(readFileSync(join(import.meta.dirname, "..", "sandbox", "Containerfile"), "utf8"), /^ENV PI_CODING_AGENT_DIR=\/opt\/pi-agent$/m);
+});
+
+test("agent-dir.sh links Pi's skill folders to the user-skills mounts, only when they are there", () => {
+	const script = readFileSync(join(import.meta.dirname, "..", "sandbox", "agent-dir.sh"), "utf8");
+	assert.match(script, /user_skills=\/opt\/pstack\/user-skills/);
+	assert.match(script, /\[ -d "\$user_skills\/pi-agent" \]/);
+	assert.match(script, /ln -s "\$user_skills\/pi-agent" "\$dst\/skills"/);
+	assert.match(script, /\[ -d "\$user_skills\/agents" \]/);
+	assert.match(script, /ln -s "\$user_skills\/agents" \/home\/agent\/\.agents\/skills/);
 });
 
 // A temp folder for the briefs and a host home with Pi's settings.json.
@@ -1474,6 +1493,20 @@ test("untracked files over the export limits stop an in-place start, saying whic
 	}
 });
 
+test("two finishes of one in-place run never overlap, and the second brings nothing twice", async () => {
+	const s = inPlace();
+	try {
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		writeFileSync(join(s.tree("a1-1111"), "b.txt"), "bee\n");
+		assert.deepEqual(await Promise.all([s.sandbox.finishInPlace(s.repo, "a1-1111"), s.sandbox.finishInPlace(s.repo, "a1-1111")]), [
+			[`Applied run a1-1111's changes to ${s.repo} (1 file).`],
+			["Run a1-1111 changed no files."],
+		]);
+	} finally {
+		s.done();
+	}
+});
+
 test("a run's tree comes back as a commit on its start, and the host applies the patch it makes from the two trees", async () => {
 	const s = inPlace();
 	try {
@@ -1854,6 +1887,54 @@ test("the host applies a run's lines as they are, whatever apply.whitespace says
 	}
 });
 
+test("a run a new process adopts from its record brings its work back to its checkout; after an applied finish the host's record wins", async () => {
+	const s = inPlace({ linked: true });
+	try {
+		const wt = s.session as string;
+		await s.sandbox.startInPlace(s.repo, wt, "l5-5555");
+		const start = s.sandbox.startOf("l5-5555") as string;
+		assert.equal(s.sandbox.checkoutOf("l5-5555"), wt);
+		writeFileSync(join(s.tree("l5-5555"), "x.txt"), "ex\n");
+
+		// A new process knows nothing of the run until it adopts the record.
+		const next = s.fresh();
+		assert.deepEqual(await next.finishInPlace(s.repo, "l5-5555"), ["Could not bring run l5-5555's changes back: its start is not recorded in this session. Its work is in the volume at /work/runs/l5-5555."]);
+		next.adoptRun("l5-5555", start, wt);
+		assert.deepEqual(await next.finishInPlace(s.repo, "l5-5555"), [`Applied run l5-5555's changes to ${wt} (1 file).`]);
+		assert.equal(readFileSync(join(wt, "x.txt"), "utf8"), "ex\n");
+		assert.ok(!existsSync(join(s.repo, "x.txt")), "into the recorded checkout, not the main one");
+		const first = s.must(wt, "rev-parse", "refs/pstack/runs/l5-5555").trim();
+
+		// Another process adopts the same record, whose start is now behind: the applied result is the base, so only the new edit comes.
+		writeFileSync(join(s.tree("l5-5555"), "y.txt"), "why\n");
+		const later = s.fresh();
+		later.adoptRun("l5-5555", start, wt);
+		assert.deepEqual(await later.finishInPlace(s.repo, "l5-5555"), [`Applied run l5-5555's changes to ${wt} (1 file).`]);
+		assert.equal(readFileSync(join(wt, "y.txt"), "utf8"), "why\n");
+		const second = s.must(wt, "rev-parse", "refs/pstack/runs/l5-5555").trim();
+		assert.equal(s.must(wt, "rev-parse", `${second}^`).trim(), first);
+		// Its memory moved on with the applied finish: the old start is refused now, the current one is taken again.
+		assert.throws(() => later.adoptRun("l5-5555", start, wt), /already known in this session/);
+		later.adoptRun("l5-5555", second, wt);
+	} finally {
+		s.done();
+	}
+});
+
+test("adoptRun refuses a bad run id, start or checkout, and another checkout for a run it knows", () => {
+	const sandbox = new ContainerSandbox(config(), running(() => ({ code: 0, stdout: "" }), []));
+	const sha = "0123456789abcdef0123456789abcdef01234567";
+	assert.throws(() => sandbox.adoptRun("../a1", sha, "/host/repo"), { message: "../a1 is not a valid run id" });
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", sha.toUpperCase(), "/host/repo"), /is not a full commit id/);
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", "main", "/host/repo"), /is not a full commit id/);
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", sha, "repo"), { message: "repo is not an absolute path" });
+	sandbox.adoptRun("a1-0123abcd", sha, "/host/repo");
+	sandbox.adoptRun("a1-0123abcd", sha, "/host/repo");
+	assert.throws(() => sandbox.adoptRun("a1-0123abcd", sha, "/host/other"), /already known in this session/);
+	assert.equal(sandbox.startOf("a1-0123abcd"), sha);
+	assert.equal(sandbox.checkoutOf("a1-0123abcd"), "/host/repo");
+});
+
 test("a run id used again starts afresh: the old run's record is not its base", async () => {
 	const s = inPlace();
 	try {
@@ -2006,4 +2087,86 @@ test("an engine lost while a run's result is made throws SandboxPaused saying wh
 	} finally {
 		s.done();
 	}
+});
+
+// ---- saved sessions and run trees ----
+
+test("ContainerSandbox.sessionFile is /work/.pstack/sessions/<id>.jsonl, and the container makes that folder once when it starts", async () => {
+	let clock = 1_000;
+	const calls: Call[] = [];
+	let up = false;
+	const sandbox = new ContainerSandbox(
+		config(),
+		fakeRun((call) => {
+			if (call.args[1] === "inspect") return up ? { code: 0, stdout: "true\n" } : { code: 1, stdout: "" };
+			if (call.args[0] === "run") up = true;
+			return { code: 0, stdout: "" };
+		}, calls),
+		() => clock,
+	);
+	assert.equal(sandbox.sessionFile("/host/repo", "a7"), "/work/.pstack/sessions/a7.jsonl");
+	assert.equal(calls.length, 0, "a pure path: no engine call");
+	assert.throws(() => sandbox.sessionFile("/host/repo", "../a7"), { message: "../a7 is not a valid run id" });
+	await sandbox.ensureStarted();
+	clock += 60_000;
+	await sandbox.ensureStarted();
+	assert.equal(calls.filter((c) => c.args.join(" ") === sessionsDir.join(" ")).length, 1);
+});
+
+test("a container that cannot make its sessions folder is removed, so the next start makes it again", async () => {
+	const calls: Call[] = [];
+	let tries = 0;
+	const sandbox = new ContainerSandbox(
+		config(),
+		fakeRun((call) => {
+			if (call.args[1] === "inspect") return { code: 1, stdout: "" };
+			if (call.args.includes("/work/.pstack/sessions")) return ++tries === 1 ? { code: 1, stdout: "", stderr: "mkdir: Permission denied\n" } : { code: 0, stdout: "" };
+			return { code: 0, stdout: "id\n" };
+		}, calls),
+	);
+	await assert.rejects(sandbox.ensureStarted(), { message: "Could not make the sessions folder in container pstack-0123456789ab-42: mkdir: Permission denied" });
+	assert.deepEqual(calls.map((c) => c.args), [inspect, runArgs(config()), setup, sessionsDir, ["rm", "-f", "pstack-0123456789ab-42"]]);
+	await sandbox.ensureStarted();
+	assert.equal(tries, 2);
+});
+
+test("a lost container's sessionFile throws SandboxPaused", async () => {
+	const sandbox = new ContainerSandbox(config(), fakeRun((call) => (call.args[1] === "inspect" ? DOWN : { code: 1, stdout: "" }), []));
+	await assert.rejects(sandbox.ensureStarted());
+	await assert.rejects(sandbox.git(["status"], "/work"), SandboxPaused);
+	assert.throws(() => sandbox.sessionFile("/host/repo", "a1"), SandboxPaused);
+});
+
+test("sessionExists tests the file and removeSession removes only it, both in the container", async () => {
+	const calls: Call[] = [];
+	const sandbox = new ContainerSandbox(config(), running((call) => (inContainer(call)[0] === "test" && inContainer(call)[2].endsWith("a1.jsonl") ? { code: 0, stdout: "" } : { code: call.args.includes("test") ? 1 : 0, stdout: "" }), calls));
+	assert.equal(await sandbox.sessionExists("/host/repo", "a1"), true);
+	assert.equal(await sandbox.sessionExists("/host/repo", "a2"), false);
+	await sandbox.removeSession("/host/repo", "a1");
+	assert.deepEqual(calls.map(inContainer), [
+		["test", "-f", "/work/.pstack/sessions/a1.jsonl"],
+		["test", "-f", "/work/.pstack/sessions/a2.jsonl"],
+		["rm", "-f", "/work/.pstack/sessions/a1.jsonl"],
+	]);
+	await assert.rejects(sandbox.removeSession("/host/repo", "a1/../x"), { message: "a1/../x is not a valid run id" });
+});
+
+test("removeRun removes the run's tree from the clone, and its folder when git cannot", async () => {
+	const calls: Call[] = [];
+	let removable = true;
+	const sandbox = new ContainerSandbox(
+		config(),
+		running((call) => (inContainer(call).includes("remove") && !removable ? { code: 128, stdout: "", stderr: "fatal: not a working tree\n" } : { code: 0, stdout: "" }), calls),
+	);
+	await sandbox.removeRun("a1-0123abcd");
+	assert.deepEqual(calls.map(inContainer), [gitIn("-C", "/work/repo.git", "worktree", "remove", "--force", "/work/runs/a1-0123abcd")]);
+	calls.length = 0;
+	removable = false;
+	await sandbox.removeRun("a2-0123abcd");
+	assert.deepEqual(calls.map(inContainer), [
+		gitIn("-C", "/work/repo.git", "worktree", "remove", "--force", "/work/runs/a2-0123abcd"),
+		["rm", "-rf", "/work/runs/a2-0123abcd"],
+		gitIn("-C", "/work/repo.git", "worktree", "prune"),
+	]);
+	await assert.rejects(sandbox.removeRun(".."), { message: ".. is not a valid run id" });
 });
