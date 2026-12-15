@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { after, afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { HISTORY_KEEP, historyDir, listHistory, recordEdit, undoEdit } from "../extensions/pstack/curator-history.ts";
+import { HISTORY_KEEP, historyDir, listHistory, recordEdit, takeBackEdit, undoEdit } from "../extensions/pstack/curator-history.ts";
 import { Effects, type EffectHost, type OrchestratorDeps } from "../extensions/pstack/effects.ts";
 import { Value } from "typebox/value";
 import { CuratorResultSchema } from "../extensions/pstack/results.ts";
@@ -117,6 +117,64 @@ test("undo with no UI and a changed file refuses", async () => {
 	const line = await undoEdit(home, "h1", () => undefined, NOW);
 	assert.equal(line, `Cannot undo h1: ${userFile()} changed since that edit and there is no UI to confirm.`);
 	assert.equal(readFileSync(userFile(), "utf8"), "by hand");
+});
+
+test("an edit that cannot be written is not left in the history, and says why", () => {
+	mkdirSync(join(agentsDir(), ".."), { recursive: true });
+	writeFileSync(agentsDir(), "a file where the folder should be");
+	const line = write(effects(), "new content");
+	assert.ok(line.startsWith(`The curator's edit to code-writer was not applied: could not write ${userFile()} (`), line);
+	assert.match(line, /EEXIST|ENOTDIR/);
+	assert.deepEqual(listHistory(home), []);
+});
+
+test("an edit that fails after the packaged copy was made leaves no user copy behind", () => {
+	const fx = effects();
+	// The write itself fails: its content is not text.
+	const line = write(fx, undefined as never);
+	assert.match(line, /was not applied: could not write /);
+	assert.ok(!existsSync(userFile()), "the packaged role still applies");
+	assert.deepEqual(listHistory(home), []);
+});
+
+test("an undo that cannot write or remove the file says why and records nothing", async () => {
+	mkdirSync(agentsDir(), { recursive: true });
+	writeFileSync(userFile(), "old content");
+	write(effects(), "new content");
+	// Restoring: the agents folder is gone, with a file in its place.
+	rmSync(agentsDir(), { recursive: true });
+	writeFileSync(agentsDir(), "a file where the folder should be");
+	const restored = await undoEdit(home, "h1", async () => true, NOW);
+	assert.ok(restored.startsWith(`Cannot undo h1: could not write ${userFile()} (`) && restored.endsWith(")."), restored);
+	assert.deepEqual(listHistory(home).map((e) => e.id), ["h1"]);
+	// Removing: the user copy became a folder while the user was asked.
+	rmSync(agentsDir());
+	write(effects(), "first edit", { role: "code-reviewer" });
+	writeFileSync(userFile("code-reviewer"), "by hand");
+	const removed = await undoEdit(
+		home,
+		"h2",
+		async () => {
+			rmSync(userFile("code-reviewer"));
+			mkdirSync(userFile("code-reviewer"));
+			return true;
+		},
+		NOW,
+	);
+	assert.ok(removed.startsWith(`Cannot undo h2: could not write ${userFile("code-reviewer")} (`), removed);
+	assert.deepEqual(listHistory(home).map((e) => e.id), ["h2", "h1"]);
+});
+
+test("a history entry is kept when its failed write changed the file: it has the only copy of the earlier text", () => {
+	mkdirSync(agentsDir(), { recursive: true });
+	writeFileSync(userFile(), "old content");
+	const entry = recordEdit(home, { role: "code-writer", target: userFile(), before: "old content", after: "new content" }, NOW);
+	writeFileSync(userFile(), "new con");
+	takeBackEdit(home, entry);
+	assert.deepEqual(listHistory(home).map((e) => e.before), ["old content"]);
+	writeFileSync(userFile(), "old content");
+	takeBackEdit(home, entry);
+	assert.deepEqual(listHistory(home), []);
 });
 
 test("undo of an unknown id", async () => {

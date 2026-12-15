@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { recordEdit } from "./curator-history.ts";
+import { type HistoryEntry, recordEdit, takeBackEdit } from "./curator-history.ts";
 import { lineDiff, proofSummary, resolveTestCommand, reviewSummary } from "./briefs.ts";
 import { recordCheck, recordIssues, recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
 import { appendLessons } from "./lessons.ts";
@@ -601,16 +601,31 @@ export class Effects {
 		return `Curator edit to ${edit.role} changes ${changes}, so pstack did not apply it: model and role settings are the user's choice, in any mode. Ask the user with ask_user, after a rubber duck: the question "Apply the curator's edit to ${edit.role}?" with options exactly Apply, Skip. Apply writes ${target}.${where}`;
 	}
 
-	/** Records the edit in the curator history, then writes it. A history that cannot be written stops the write. */
+	/**
+	 * Records the edit in the curator history, then writes it. A history that cannot be written stops the write; a write that
+	 * fails takes its entry back.
+	 */
 	private writeRole(target: string, packaged: string, content: string, meta: EditMeta): string {
+		let entry: HistoryEntry;
 		try {
-			recordEdit(this.deps.home, { role: meta.role, target, epic: meta.epic, why: meta.why, before: existsSync(target) ? readFileSync(target, "utf8") : null, after: content }, new Date(this.deps.now()));
+			entry = recordEdit(this.deps.home, { role: meta.role, target, epic: meta.epic, why: meta.why, before: existsSync(target) ? readFileSync(target, "utf8") : null, after: content }, new Date(this.deps.now()));
 		} catch (error) {
 			return `The curator's edit to ${meta.role} was not applied: it could not be saved to the history first (${errorText(error)}), so ${target} is unchanged.`;
 		}
-		mkdirSync(this.userAgentsDir(), { recursive: true });
-		if (!existsSync(target) && existsSync(packaged)) copyFileSync(packaged, target);
-		writeFileSync(target, content);
+		try {
+			mkdirSync(this.userAgentsDir(), { recursive: true });
+			if (!existsSync(target) && existsSync(packaged)) copyFileSync(packaged, target);
+			writeFileSync(target, content);
+		} catch (error) {
+			try {
+				// The user had no copy: one this write left behind would hide the packaged role.
+				if (entry.before === null) rmSync(target, { force: true });
+			} catch {
+				// Nothing was written there.
+			}
+			takeBackEdit(this.deps.home, entry);
+			return `The curator's edit to ${meta.role} was not applied: could not write ${target} (${errorText(error)}).`;
+		}
 		return `Applied the curator's edit to ${target}.`;
 	}
 

@@ -71,6 +71,25 @@ export function recordEdit(home: string, entry: Omit<HistoryEntry, "id" | "at">,
 	});
 }
 
+/**
+ * Removes an entry whose write to the role file then failed, so the history lists only edits that were made. Best effort.
+ * It stays when the failed write did change the file: the entry then holds the only copy of the earlier text.
+ */
+export function takeBackEdit(home: string, entry: HistoryEntry): void {
+	let now = entry.before;
+	try {
+		now = existsSync(entry.target) ? readFileSync(entry.target, "utf8") : null;
+	} catch {
+		// A folder in the file's place, say: the write never reached it.
+	}
+	if (now !== entry.before) return;
+	try {
+		unlinkSync(join(historyDir(home), `${entry.id}.json`));
+	} catch {
+		// Best effort.
+	}
+}
+
 /** The kept entries, newest first. A file that cannot be read is skipped. */
 export function listHistory(home: string): HistoryEntry[] {
 	return ids(home)
@@ -115,11 +134,16 @@ export async function undoEdit(home: string, id: string, confirm: (diff: string)
 	} catch (error) {
 		return `Cannot undo ${id}: could not record the undo in the history (${error instanceof Error ? error.message : String(error)}), so nothing was changed.`;
 	}
-	if (entry.before === null) {
-		if (existsSync(target)) unlinkSync(target);
-		return `Undid ${id} (recorded as ${recorded.id}): removed ${target}, so the packaged ${entry.role} applies again.`;
+	try {
+		if (entry.before === null) {
+			if (existsSync(target)) unlinkSync(target);
+			return `Undid ${id} (recorded as ${recorded.id}): removed ${target}, so the packaged ${entry.role} applies again.`;
+		}
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(target, entry.before);
+	} catch (error) {
+		takeBackEdit(home, recorded);
+		return `Cannot undo ${id}: could not write ${target} (${error instanceof Error ? error.message : String(error)}).`;
 	}
-	mkdirSync(dirname(target), { recursive: true });
-	writeFileSync(target, entry.before);
 	return `Undid ${id} (recorded as ${recorded.id}): restored ${target}.`;
 }
