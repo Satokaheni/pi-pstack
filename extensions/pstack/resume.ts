@@ -20,6 +20,7 @@ import {
 	prune,
 	type RecordState,
 	releaseBringBack,
+	releaseClaim,
 	releaseFollowUp,
 	type RunRecord,
 	SANDBOX_SESSIONS_DIR,
@@ -27,6 +28,7 @@ import {
 	unreadableRuns,
 	updateReadableRuns,
 } from "./runs.ts";
+import { loadActiveEpic } from "./store.ts";
 import type { Sandbox } from "./sandbox.ts";
 
 export { canFollowUp };
@@ -484,12 +486,17 @@ export class Resume {
 			ui?.notify(warning, "warning");
 			return undefined;
 		}
-		let cut = cutOff(read.runs, this.alive);
+		const owns = roles.ownsEpic();
+		const epic = roles.epic && roles.epic.phase !== "done" ? roles.epic : undefined;
+		// A role of an epic whose state.json cannot be read, or that this window has not read since it was repaired, is not
+		// known to be stale: it keeps its state, and is offered once the epic is loaded.
+		const onDisk = loadActiveEpic(this.deps.mainRoot);
+		const unread = new Set(onDisk.skipped);
+		if (onDisk.epic && onDisk.epic.slug !== epic?.slug) unread.add(onDisk.epic.slug);
+		let cut = cutOff(read.runs, this.alive).filter((r) => r.kind !== "role" || r.epic === undefined || !unread.has(r.epic));
 		// A duck's question is gone with the process that asked it: it is dismissed, never offered.
 		const notes: string[] = [];
 		const stale = cut.filter((r) => r.kind === "duck").map((r) => r.id);
-		const owns = roles.ownsEpic();
-		const epic = roles.epic && roles.epic.phase !== "done" ? roles.epic : undefined;
 		if (scope.roles && owns && epic) {
 			// Runs the epic kept waiting while the record could not be read, and that the record does not have: none can be
 			// continued, so their steps are freed.
@@ -527,7 +534,8 @@ export class Resume {
 	private async apply(ui: Ui, run: RunRecord, choice: Choice): Promise<void> {
 		if (choice === "later") return;
 		if (choice === "continue") {
-			const claim = () => claimRun(this.deps.mainRoot, this.deps.knownAgents(), run.id, this.deps.owner, this.alive) !== undefined;
+			let claimed = false;
+			const claim = () => (claimed = claimRun(this.deps.mainRoot, this.deps.knownAgents(), run.id, this.deps.owner, this.alive) !== undefined);
 			let refused: string | undefined;
 			try {
 				refused = run.kind === "role" ? await this.deps.roles.continueRole(run, claim) : await this.deps.continueOwn(run, claim);
@@ -537,6 +545,13 @@ export class Resume {
 			if (refused === undefined) {
 				ui.notify(`pstack continued subagent ${run.id} "${run.label}".`, "info");
 				return;
+			}
+			if (claimed) {
+				try {
+					releaseClaim(this.deps.mainRoot, this.deps.knownAgents(), run.id, this.deps.owner);
+				} catch (error) {
+					this.deps.log(`pstack could not put run ${run.id} back to cut off: ${errorText(error)}`);
+				}
 			}
 			const instead = await ui.select(refused, [LABELS.dismiss, LABELS.later]);
 			if (instead !== LABELS.dismiss) return;

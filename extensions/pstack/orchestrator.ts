@@ -497,8 +497,11 @@ export class Orchestrator {
 		try {
 			owns = claimEpic(root, slug, ownership.owner, now, alive);
 		} catch {
-			// The lock did not come free: keep the last answer, and ask again at the next check.
-			return last?.slug === slug ? last.owns : false;
+			// The lock did not come free: keep the last answer, and ask again at the next check. A window that does not drive
+			// the epic then takes it over at its next claim, the cut-off roles included.
+			const kept = last?.slug === slug && last.owns;
+			if (!kept) this.drives = undefined;
+			return kept;
 		}
 		this.ownerCheck = { slug, owns, expires: Math.min(now + HEARTBEAT_MS, grace ?? Infinity) };
 		if (!owns) this.drives = undefined;
@@ -683,8 +686,12 @@ export class Orchestrator {
 			this.changed();
 			return [];
 		}
+		// A lock timeout in bindSession cleared this; the recovery below is still the takeover.
+		this.drives = epic.slug;
 		if (!this.ownsEpic()) {
-			// Another window drives it: this one shows it and leaves its runs and state.json alone.
+			// Another window drives it, or the lock did not come free: this one shows it and leaves its runs and state.json
+			// alone, and a later claim takes it over.
+			this.drives = undefined;
 			this.ui?.notify(drivenElsewhere(epic), "info");
 			this.changed();
 			return [];
@@ -1062,8 +1069,13 @@ export class Orchestrator {
 		// A run that ended while the sandbox worked may have changed the epic.
 		const state = this.epic as EpicState;
 		if (!(story === undefined ? state : storyOf(state, story))?.cutOff?.includes(record.id)) return why("the epic does not wait on it");
+		let brief: ReturnType<Orchestrator["roleBrief"]>;
+		try {
+			brief = this.roleBrief(role, state, settings.config, settings.roles, root, stage, story, sandbox);
+		} catch (error) {
+			return why(errorText(error));
+		}
 		if (!claim()) return why("another Pi window took it");
-		const brief = this.roleBrief(role, state, settings.config, settings.roles, root, stage, story, sandbox);
 		let run: SubagentRun;
 		try {
 			run = this.manager.start(record.id, {
@@ -1099,9 +1111,10 @@ export class Orchestrator {
 			recorded = { notes: [`could not save the epic: ${errorText(error)}`], saved: false };
 		}
 		if (!recorded.saved) {
-			// The epic still waits on it: stopped as a quit, its record stays cut off, to be offered again.
+			// The epic still waits on it: stopped as a quit, its record stays cut off, to be offered again once it has exited.
 			this.roleRuns.delete(record.id);
 			this.manager.stop(record.id, "quit");
+			await run.done;
 			return why(recorded.notes.join(" "));
 		}
 		void run.done.then((finished) => this.followUp(this.onExit(finished), this.report(finished)));

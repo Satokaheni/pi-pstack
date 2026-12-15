@@ -487,3 +487,94 @@ test("markDismissed leaves a record another window has claimed", () => {
 	assert.equal(recordOf("a2")?.state, "dismissed");
 	assert.equal(recordOf("a3")?.state, "dismissed");
 });
+
+// ---- a continue that fails after the claim ----
+
+for (const kind of ["role", "own"] as const) {
+	test(`a continue whose start throws puts the record back to cut off, and dismiss works on it (${kind})`, async () => {
+		const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: kind === "role" ? ["a3"] : [] });
+		writeRuns([kind === "role" ? roleRecord(state.slug, { id: "a3" }) : record({ id: "a3" })]);
+		saveSession("a3");
+		const asked: string[] = [];
+		const answers = ["Continue", "Later", "Continue", "Dismiss"];
+		const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), answers.shift()) } });
+		w.manager.start = () => {
+			throw new Error("no process could be made");
+		};
+		await w.start();
+		await offered(w.manager);
+		assert.equal(asked[1], "Cannot continue a3: no process could be made.");
+		assert.equal(recordOf("a3")?.state, "cut-off");
+		await w.command("resume-agents", "");
+		assert.equal(asked.length, 4, "offered again in the same window");
+		assert.equal(recordOf("a3")?.state, "dismissed");
+		if (kind === "role") assert.deepEqual(readState(state.slug).stories.s1.running, []);
+	});
+}
+
+test("a role whose brief cannot be built is refused before its record is claimed", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	saveSession("a3");
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), asked.length === 1 ? "Continue" : undefined) } });
+	await w.start();
+	const { orchestrator } = [...cores().values()].find((c) => c.manager === w.manager) as unknown as { orchestrator: { roleBrief: () => never } };
+	orchestrator.roleBrief = () => {
+		throw new Error("no prompt file");
+	};
+	await offered(w.manager);
+	assert.equal(asked[1], "Cannot continue a3: no prompt file.");
+	assert.equal(w.manager.started.length, 0);
+	assert.deepEqual(recordOf("a3")?.owner, DEAD, "never claimed");
+});
+
+test("a run whose epic could not be saved has its record cut off before the user is asked again", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	saveSession("a3");
+	const file = join(dirs.repo, ".pi", "pstack", "epics", state.slug, "state.json");
+	const states: (string | undefined)[] = [];
+	const answers = ["Continue", "Later"];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async () => (states.push(recordOf("a3")?.state), answers.shift()) } });
+	const start = w.manager.start.bind(w.manager);
+	const stop = w.manager.stop.bind(w.manager);
+	w.manager.start = (id, options) => {
+		rmSync(file);
+		mkdirSync(file);
+		return start(id, options);
+	};
+	// A real process takes a moment to exit; only then does the journal record its end.
+	w.manager.stop = (id, reason) => (setTimeout(() => stop(id, reason), 30), true);
+	await w.start();
+	await offered(w.manager);
+	assert.deepEqual(states, ["running", "cut-off"]);
+});
+
+// ---- an epic whose state.json cannot be read ----
+
+test("a cut-off role whose epic's state.json cannot be read is neither dismissed nor offered, and is offered once it can be", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	saveSession("a3");
+	const file = join(dirs.repo, ".pi", "pstack", "epics", state.slug, "state.json");
+	const kept = readFileSync(file, "utf8");
+	writeFileSync(file, "{not json");
+	const asked: string[] = [];
+	const ui = { select: async (title: string) => (asked.push(title), undefined) };
+	const w = setup(ALL_MODELS, undefined, { ui });
+	await w.start();
+	await offered(w.manager);
+	assert.deepEqual(asked, []);
+	assert.equal(recordOf("a3")?.state, "running");
+	// Repaired by hand: this window has not read it yet, and dismisses nothing for that.
+	writeFileSync(file, kept);
+	await w.command("resume-agents", "");
+	assert.equal(recordOf("a3")?.state, "running");
+	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+	const next = setup(ALL_MODELS, undefined, { ui });
+	await next.start();
+	await offered(next.manager);
+	assert.equal(asked.length, 1);
+	assert.match(asked[0], /^code-writer · s1 · /);
+});

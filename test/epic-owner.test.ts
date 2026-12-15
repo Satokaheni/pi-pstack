@@ -1,6 +1,6 @@
 // Two Pi windows on one checkout share the epic's state.json: only the window that owns the epic drives it.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, beforeEach, test } from "node:test";
@@ -515,4 +515,29 @@ test("only the window that drives the epic holds the waiting label", async () =>
 	a.clock.now += HEARTBEAT_MS;
 	assert.equal(a.orchestrator.ownsEpic(), false);
 	assert.equal(heldA.at(-1), undefined);
+});
+
+test("a window whose lock timed out at startup takes the epic over at its next claim, keeping the cut-off roles", async (t) => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	const a = window(A, () => false);
+	const offers: unknown[] = [];
+	a.orchestrator.resumeHooks = { cutOffRoles: () => new Set(["a3"]), dismissed: () => {}, offerRoles: (ui) => offers.push(ui) };
+	// Another window holds the lock all through the wait. The clock jumps at each look, so the wait is short.
+	const lock = join(dirs.repo, ".pi", "pstack", "runs.lock");
+	const real = Date.now;
+	let time = real();
+	writeFileSync(lock, "");
+	utimesSync(lock, new Date(time + 3_600_000), new Date(time + 3_600_000));
+	const clock = t.mock.method(Date, "now", () => (time += 2_000));
+	await a.orchestrator.sessionStart(a.ctx);
+	clock.mock.restore();
+	assert.equal(existsSync(join(dirs.repo, ".pi", "pstack", "epics", state.slug, "owner.json")), false, "not claimed");
+	assert.equal(offers.length, 0);
+	rmSync(lock);
+	a.clock.now += HEARTBEAT_MS;
+	a.orchestrator.checkOwner();
+	assert.equal(ownerOf(state.slug), A.instance);
+	assert.deepEqual(a.orchestrator.epic?.stories.s1.cutOff, ["a3"]);
+	assert.deepEqual(a.orchestrator.epic?.stories.s1.running, ["a3"]);
+	assert.equal(offers.length, 1);
 });

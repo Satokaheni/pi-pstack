@@ -241,6 +241,11 @@ export function claimRun(
 	});
 }
 
+/** A run this window claimed did not start after all: its record is cut off again, so it can be offered or dismissed. */
+export function releaseClaim(mainRoot: string, knownAgents: Set<string>, id: string, me: Owner): void {
+	changeOne(mainRoot, knownAgents, (r) => r.id === id && r.state === "running" && sameOwner(r.owner, me), (r) => ({ ...r, state: "cut-off" }));
+}
+
 /**
  * Takes a cut-off own run to dismiss it, under the runs lock, so a run another window has continued meanwhile is left
  * alone (undefined, and nothing is written). A container in-place run's work is then still to be brought back.

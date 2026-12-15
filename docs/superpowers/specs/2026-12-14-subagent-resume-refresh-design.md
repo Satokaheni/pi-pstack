@@ -105,7 +105,7 @@ pstack: 3 subagents were cut off when Pi stopped
 Continue the checked ones?   (Enter: continue · d: dismiss · Esc: later)
 ```
 
-- **Continue** starts the run again through the same runner path, with its saved session, same run id, same model, same environment (`PSTACK_STAGE`, `PSTACK_RESULT` and the credential rule for its step kind), and this prompt: "You were interrupted by a restart at <time>. Your earlier work is in this conversation and in <worktree>. Check `git status` there before you continue, then carry on." The state goes back to `running` under the new owner.
+- **Continue** starts the run again through the same runner path, with its saved session, same run id, same model, same environment (`PSTACK_STAGE`, `PSTACK_RESULT` and the credential rule for its step kind), and this prompt: "You were interrupted by a restart at <time>. Your earlier work is in this conversation and in <worktree>. Check `git status` there before you continue, then carry on." The state goes back to `running` under the new owner. A continue that fails after that puts the record back to `cut-off`, so it can be dismissed or offered again in the same window.
 - **Dismiss** marks it `dismissed`, after checking under the lock that it is still cut off; if another window took it meanwhile, nothing is applied. An own container run's edits are then brought back to the checkout. For an epic role this does what the restart does today: the story's `running` entry is cleared and the orchestrator spawns a fresh role through its normal flow.
 - **Later** leaves it `cut-off`. A `pstack resume` command shows the list again at any time. An epic story with a cut-off role waits: the epic's next-steps text says "waiting on your choice for the cut-off <role> on <story>: run pstack resume", and the orchestrator cannot spawn that step until the user decides. This needs a new waiting condition in `epic.ts`.
 
@@ -118,6 +118,8 @@ Without a UI (headless or print mode), and in auto mode (`/auto on`), pstack nev
 **Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss.
 
 **Unfinished bring-backs.** An own container run's work is brought to the host after the run ends, so Pi can quit in between. `bringBackPending` is set with the end state and cleared only once the work is back. At the next start, in a container session and in the conversation that started the run, pstack takes each such run whose owner is gone, checks its recorded checkout, worktree and branch like any other data, brings the work back, and shows the result like a background report. If that fails, the flag stays, the user is told, and the next start or `/resume-agents` tries again. Work that applied with conflicts, or that was refused and kept in the host's repo, has reached the host and is not tried again.
+
+**What cannot be read is not stale.** While `runs.json`, a role file or an epic's `state.json` cannot be read, the runs it would speak for keep their state: none is dismissed, pruned or offered until it reads again.
 
 **Isolated mode.** Continuing starts the session's container if it is not up. If the repo volume or the worktree in it is gone, the run cannot continue: pstack says so and offers dismiss.
 
@@ -159,7 +161,7 @@ Each window owns its own runs (section 3). A refresh in one window refreshes onl
 
 - Only the owning window runs `resumeAfterRestart`, spawns and continues roles, records results and saves the epic.
 - Other windows show the epic on the dashboard, read-only, and refuse epic commands with "epic <name> is driven by another Pi window".
-- When the owner's heartbeat goes stale, the next window to start claims the epic under the same lock.
+- When the owner's heartbeat goes stale, the next window to start claims the epic under the same lock. A window that could not get the lock at startup does not drive the epic, and takes it over, with its cut-off roles, at its next claim.
 
 (My call. This gap exists today, but this design is where several windows on one repo become routine.)
 

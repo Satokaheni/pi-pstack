@@ -209,7 +209,7 @@ With no UI, or in auto mode, epic roles are dismissed so the epic keeps moving. 
 
 If Pi quits after one of your own container runs ended but before its work reached your repo, pstack finishes that when you next open the conversation in a container session, and the result arrives as a report. If it fails, pstack says why and tries again the next time, or at `/resume-agents`. Until then the work stays in the container's volume, and it is never pruned.
 
-If `runs.json` or a role file can't be read, pstack dismisses nothing and warns you. Repair the file or delete it, then run `/resume-agents`.
+If `runs.json` or a role file can't be read, pstack dismisses nothing and warns you. Repair the file or delete it, then run `/resume-agents`. If an epic's `state.json` can't be read, its cut-off roles keep waiting too, and pstack offers them once it can read the file again.
 
 ### Follow-ups
 
