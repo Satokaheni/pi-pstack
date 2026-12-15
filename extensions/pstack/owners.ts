@@ -26,7 +26,7 @@ function sleepSync(ms: number): void {
 }
 
 /** Runs `fn`, retrying a few times on Windows-style transient file errors (another process has the file open). */
-function withRetry<T>(fn: () => T): T {
+export function withRetry<T>(fn: () => T): T {
 	for (let attempt = 0; ; attempt++) {
 		try {
 			return fn();

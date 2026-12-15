@@ -1,5 +1,5 @@
 // What the orchestrator can spawn now, and the spawn refusals beyond checkSpawn. Pure: reads the epic and the live role runs.
-import { checkSpawn, readyStories, stepForPhase, waitingOnMerge, type EpicState } from "./epic.ts";
+import { checkSpawn, readyStories, stepForPhase, waitingOnCutOff, waitingOnMerge, type EpicState } from "./epic.ts";
 import { agentsOf, findStep, preApprovalSteps, type Step, type Steps } from "./steps.ts";
 import type { WorkflowConfig } from "./workflow.ts";
 
@@ -85,7 +85,8 @@ export function nextSteps(board: Board): string {
 		const s = state.stories[id];
 		if (s.testsPending) items.push(`story ${id}: tests running`);
 		if (s.checkPending) items.push(`story ${id}: ${s.stage} check running`);
-		if (s.running.length > 0) items.push(`story ${id}: ${s.stage} running (${s.running.join(", ")})`);
+		if (s.cutOff?.length) items.push(`story ${id}: ${waitingOnCutOff(state, s.stage, id)}`);
+		else if (s.running.length > 0) items.push(`story ${id}: ${s.stage} running (${s.running.join(", ")})`);
 		if (s.stage === "stuck") items.push(`story ${id} is stuck: ${s.stuckReason ?? "a loop hit its limit"}`);
 	}
 	if (state.phase === "awaiting-approval" && !state.approved && !auto && !planPending(state)) items.push("the plan waits for the user to type /approve");

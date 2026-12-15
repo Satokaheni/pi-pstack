@@ -456,7 +456,7 @@ export class Orchestrator {
 			this.changed();
 			return;
 		}
-		this.epic = recoverAfterRestart(epic);
+		this.epic = recoverAfterRestart(epic, new Set());
 		if (!loaded) {
 			// Paused until workflow.json loads (bindSession said so): the runs Pi lost are cleared, and the recovery waits for the next settings load.
 			saveEpic(root, this.epic);

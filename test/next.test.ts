@@ -71,3 +71,12 @@ test("nextSteps names the epic's project step and its agents", () => {
 	const done = { ...state, phase: "curate" };
 	assert.equal(nextSteps({ ...board(done), config: DEFAULT_WORKFLOW }), "Next: spawn curator (curator).");
 });
+
+test("the next-steps text names the cut-off role, story and /resume-agents", () => {
+	const state = atReview();
+	state.stories.s1.running = ["r7"];
+	state.stories.s1.cutOff = ["r7"];
+	const text = nextSteps(board(state));
+	assert.match(text, /waiting on your choice for the cut-off rev-a, rev-b on s1: run \/resume-agents/);
+	assert.doesNotMatch(text, /story s1: review running/);
+});
