@@ -11,10 +11,11 @@ import { startEpic, type EpicState } from "../extensions/pstack/epic.ts";
 import type { Chosen } from "../extensions/pstack/isolation.ts";
 import type { CommandResult, ToolOutput } from "../extensions/pstack/mechanics.ts";
 import { type PiLaunch, PlainSandbox, type Sandbox, SandboxPaused, type Tree } from "../extensions/pstack/sandbox.ts";
+import { SubagentManager } from "../extensions/pstack/runner.ts";
 import { DEFAULT_STEPS, type Steps } from "../extensions/pstack/steps.ts";
 import { epicDir, saveEpic } from "../extensions/pstack/store.ts";
 import { DEFAULT_WORKFLOW } from "../extensions/pstack/workflow.ts";
-import { ALL_MODELS, dirs, fakeContainer, freshDirs, git, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
+import { ALL_MODELS, dirs, fakeContainer, type FakeManager, freshDirs, git, readState, removeDirs, saveSmall, setup, story } from "./wiring-helpers.ts";
 import { SMALL } from "./workflow-helpers.ts";
 
 beforeEach(freshDirs);
@@ -860,7 +861,7 @@ class FakeContainer implements Sandbox {
 		if (this.finishPaused) throw new SandboxPaused(`the docker engine stopped answering (gone). Run ${id}'s changes were not applied; they are in the volume at /work/runs/${id}.`);
 		return [`Applied run ${id}'s changes to the checkout (1 file).`];
 	}
-	async stopRun(): Promise<void> {}
+	async stopRun(_runId: string, _pid: number | undefined, _exited?: () => boolean): Promise<void> {}
 	sessionFile(_mainRoot: string, runId: string): string {
 		return `/work/.pstack/sessions/${runId}.jsonl`;
 	}
@@ -1674,6 +1675,47 @@ test("an in-place run starts in the container and its changes come back when it 
 	const text = await report;
 	assert.match(text, /the docker engine stopped answering \(gone\)\. Run a3-[0-9a-f]{8}'s changes were not applied; they are in the volume at \/work\/runs\/a3-[0-9a-f]{8}\.$/);
 	assert.doesNotMatch(text, /Applied/);
+});
+
+/** A FakeContainer whose nth launch runs the nth node script, and whose stopRun kills the process. */
+class LaunchingContainer extends FakeContainer {
+	launches = 0;
+	constructor(private readonly scripts: string[]) {
+		super();
+	}
+	override async launchPi(): Promise<PiLaunch> {
+		const source = this.scripts[this.launches++];
+		this.calls.push(`launch ${this.launches}`);
+		return { command: process.execPath, args: ["-e", source], cwd: ".", env: process.env, cleanup: () => {} };
+	}
+	override async stopRun(_runId: string, pid: number | undefined, exited?: () => boolean): Promise<void> {
+		this.calls.push("stop");
+		if (pid !== undefined && !exited?.()) process.kill(pid);
+	}
+}
+
+test("a refresh stop of a container run does not call finishInPlace; its real end calls it once", async () => {
+	const turn = [
+		{ type: "tool_execution_start", toolName: "read", toolCallId: "t1", args: { path: "f.ts" } },
+		{ type: "tool_execution_end", toolCallId: "t1", result: { content: [] } },
+		{ type: "turn_end", message: { role: "assistant" }, toolResults: [{ role: "toolResult", toolCallId: "t1" }] },
+	];
+	const last = { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "edited f.ts" }], stopReason: "stop" } };
+	const print = (events: object[]) => `process.stdout.write(${JSON.stringify(events.map((e) => `${JSON.stringify(e)}\n`).join(""))});`;
+	const container = new LaunchingContainer([`${print(turn)} setInterval(() => {}, 1000);`, print([last])]);
+	const manager = new SubagentManager(() => {});
+	const w = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", manager: manager as FakeManager, deps: { chooseSandbox: async () => DOCKER(container) } });
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	await w.command("orchestrator", "off");
+	assert.match(await w.tool("task", { description: "edit it", prompt: "p" }), /^Started subagent a1 /);
+	const key = manager.get("a1")?.sandboxRunId as string;
+	const report = w.nextMessage();
+	assert.equal(manager.refreshAll("Your skills, agent instructions or project context were updated. Carry on from where you were."), 1);
+	const text = await report;
+	assert.ok(text.endsWith(`Applied run ${key}'s changes to the checkout (1 file).`), text);
+	assert.deepEqual(container.calls, [`start in place ${key}`, "launch 1", "stop", "launch 2", `finish in place ${key}`], "brought back once, at the real end");
+	assert.equal(manager.get("a1")?.status, "done");
 });
 
 test("a read-only helper runs at /src", async () => {

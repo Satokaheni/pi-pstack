@@ -86,6 +86,19 @@ test("a continued run passes the note as its prompt and sends no task.md", async
 	assert.ok(args.includes("--append-system-prompt"));
 });
 
+test("a continue note that starts with - or @ is passed so Pi reads it as a message, not a flag or a file", async () => {
+	const manager = new SubagentManager(() => {});
+	for (const [id, note, sent] of [
+		["a1", "--help me", " --help me"],
+		["a2", "@task.md", " @task.md"],
+		["a3", "Your skills changed.", "Your skills changed."],
+	]) {
+		const launched: Launched[] = [];
+		await manager.start(id, options(scriptSandbox("", launched), { sessionFile: join(root, `${id}.jsonl`), continueNote: note })).done;
+		assert.equal(launched[0].args.at(-1), sent);
+	}
+});
+
 test("a continued run without a session file is refused", () => {
 	const manager = new SubagentManager(() => {});
 	assert.throws(() => manager.start("a1", options(scriptSandbox(""), { continueNote: "go on" })), /session file/);

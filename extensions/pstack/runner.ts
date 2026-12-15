@@ -54,6 +54,8 @@ export interface SubagentRun {
 	sandboxRunId?: string;
 	/** Set when the run ends. */
 	endReason?: EndReason;
+	/** The run restarts at its next safe break to pick up new skills and agent files; cleared once it has. */
+	refreshPending?: boolean;
 	done: Promise<SubagentRun>;
 }
 
@@ -214,6 +216,8 @@ export class RunEvents {
 		private readonly changed: () => void,
 		private readonly onUsage: (usage: AssistantUsage) => void,
 		private readonly label: string,
+		/** At each turn's end. `withTools`: the turn ran tools, so Pi has saved their results and the run goes on. */
+		private readonly onTurnEnd?: (withTools: boolean) => void,
 	) {}
 
 	handle(line: string): void {
@@ -278,16 +282,23 @@ export class RunEvents {
 				this.changed();
 				break;
 			}
+			case "turn_end":
+				this.onTurnEnd?.(Array.isArray(event.toolResults) && event.toolResults.length > 0);
+				break;
 		}
 	}
 }
 
 export class SubagentManager {
 	readonly runs: SubagentRun[] = [];
-	/** Live runs; `child` is unset while the sandbox is still launching. */
-	private readonly processes = new Map<string, { child?: ChildProcess; sandbox: Sandbox }>();
+	/** Live runs, with what launched them so a refresh can launch them again; `child` is unset while the sandbox is still launching. */
+	private readonly processes = new Map<string, { child?: ChildProcess; sandbox: Sandbox; options: SpawnOptions; env: NodeJS.ProcessEnv }>();
 	/** Runs asked to stop, and why: an explicit stop, or Pi quitting. */
 	private readonly stopped = new Map<string, "stopped" | "quit">();
+	/** Runs marked by refreshAll, with the note they continue with, until their next safe break. */
+	private readonly refreshNotes = new Map<string, string>();
+	/** Runs stopped at a safe break to be launched again: the note, and the sandbox's stop, which the relaunch waits for. */
+	private readonly refreshing = new Map<string, { note: string; stopping: Promise<void> }>();
 	/** When the journal last heard of each run's activity. */
 	private readonly lastActivity = new Map<string, number>();
 	private readonly listeners = new Set<() => void>();
@@ -397,17 +408,15 @@ export class SubagentManager {
 	 * this id (an earlier part of the same run) is replaced, so the id has one row.
 	 */
 	start(id: string, options: SpawnOptions): SubagentRun {
-		const { sandbox } = options;
 		if (options.continueNote !== undefined && !options.sessionFile) throw new Error(`run ${id} cannot be continued without its session file`);
 		const earlier = this.runs.findIndex((run) => run.id === id);
 		if (earlier >= 0 && this.runs[earlier].status === "running") throw new Error(`run ${id} is still running`);
 		if (earlier >= 0) this.runs.splice(earlier, 1);
 		this.stopped.delete(id);
+		this.refreshNotes.delete(id);
+		this.refreshing.delete(id);
 		this.lastActivity.delete(id);
 		const cwd = options.worktree?.dir ?? options.cwd;
-		// A continued run's task is in its session already.
-		const files: Record<string, string> = options.continueNote === undefined ? { "task.md": options.prompt } : {};
-		if (options.agentPrompt) files["agent.md"] = options.agentPrompt;
 		const env = childEnv(id, options, process.env, emptyGhConfigDir());
 
 		let resolveDone!: (run: SubagentRun) => void;
@@ -437,34 +446,58 @@ export class SubagentManager {
 			}),
 		};
 		this.runs.push(run);
-		this.processes.set(id, { sandbox });
-		const settle = (status: Exclude<RunStatus, "running">) => {
-			const stop = this.stopped.get(id);
-			run.status = stop ? "stopped" : status;
-			run.endReason = stop ?? status;
-			this.lastActivity.delete(id);
-			this.tell(options, (journal) => journal.ended(run));
-		};
-		const end = (status: Exclude<RunStatus, "running">, error?: unknown) => {
-			if (error !== undefined) run.error = (error as Error).message;
-			this.processes.delete(id);
-			run.endedAt = Date.now();
-			settle(status);
-			// Called from the launch below, where a listener's throw would be an unhandled rejection.
-			try {
-				this.changed();
-			} catch (error) {
-				console.error("pstack: a run listener failed:", error);
-			}
-			resolveDone(run);
-		};
 		this.tell(options, (journal) => journal.started(run, options));
+		this.launch(run, options, env, resolveDone, false);
+		this.changed();
+		return run;
+	}
+
+	/** Calls the listeners from a launch or a process event, where a listener's throw would be an unhandled rejection. */
+	private changedSafely(): void {
+		try {
+			this.changed();
+		} catch (error) {
+			console.error("pstack: a run listener failed:", error);
+		}
+	}
+
+	/** The run's real end: its status and endReason, and the journal. A refresh stop never comes here. */
+	private settle(run: SubagentRun, options: SpawnOptions, status: Exclude<RunStatus, "running">): void {
+		const stop = this.stopped.get(run.id);
+		run.status = stop ? "stopped" : status;
+		run.endReason = stop ?? status;
+		if (run.refreshPending) run.refreshPending = false;
+		this.refreshNotes.delete(run.id);
+		this.refreshing.delete(run.id);
+		this.lastActivity.delete(run.id);
+		this.tell(options, (journal) => journal.ended(run));
+	}
+
+	/** Ends a run that has no process: its launch failed, or it was stopped before one started. */
+	private end(run: SubagentRun, options: SpawnOptions, resolveDone: (run: SubagentRun) => void, status: Exclude<RunStatus, "running">, error?: unknown): void {
+		if (error !== undefined) run.error = (error as Error).message;
+		this.processes.delete(run.id);
+		run.endedAt = Date.now();
+		this.settle(run, options, status);
+		this.changedSafely();
+		resolveDone(run);
+	}
+
+	/** Launches the run's Pi through its sandbox. `restart`: again after a refresh stop, continuing its session. */
+	private launch(run: SubagentRun, options: SpawnOptions, env: NodeJS.ProcessEnv, resolveDone: (run: SubagentRun) => void, restart: boolean): void {
+		const { id } = run;
+		const { sandbox } = options;
+		this.processes.set(id, { sandbox, options, env });
+		// A continued run's task is in its session already.
+		const files: Record<string, string> = options.continueNote === undefined ? { "task.md": options.prompt } : {};
+		if (options.agentPrompt) files["agent.md"] = options.agentPrompt;
+		const failed = (error: unknown) => this.end(run, options, resolveDone, "failed", restart ? restartError(error) : error);
 
 		// A container launch starts the container first, so the process spawns once the launch resolves.
 		void (async () => {
 			let launch: PiLaunch;
 			try {
-				launch = await sandbox.launchPi(id, files, cwd, env, (paths) => {
+				launch = await sandbox.launchPi(id, files, run.cwd, env, (paths) => {
 					const args = ["--mode", "json", "-p"];
 					if (options.sessionFile) args.push("--session", options.sessionFile);
 					else args.push("--no-session");
@@ -472,38 +505,35 @@ export class SubagentManager {
 					if (options.thinking) args.push("--thinking", options.thinking);
 					if (options.readonly) args.push("--tools", "-edit,-write");
 					if (paths["agent.md"]) args.push("--append-system-prompt", paths["agent.md"]);
-					if (options.continueNote !== undefined) args.push(options.continueNote);
+					// Pi reads an argument that starts with - as a flag and one that starts with @ as a file.
+					if (options.continueNote !== undefined) args.push(/^[-@]/.test(options.continueNote) ? ` ${options.continueNote}` : options.continueNote);
 					else args.push(`@${paths["task.md"]}`, "Carry out the task in the attached file. Your final message is your report to the agent that delegated it.");
 					return args;
 				});
 			} catch (error) {
-				return end("failed", error);
+				return failed(error);
 			}
 			// Stopped while launching: nothing was started, so nothing is spawned.
 			if (this.stopped.has(id)) {
 				launch.cleanup();
-				return end("stopped");
+				return this.end(run, options, resolveDone, "stopped");
 			}
 			try {
-				this.spawnRun(id, run, options, launch, settle, resolveDone);
+				this.spawnRun(run, options, env, launch, resolveDone);
 			} catch (error) {
 				launch.cleanup();
-				end("failed", error);
+				return failed(error);
+			}
+			if (restart) {
+				// Marked again while it restarted: it read its files before that, so it restarts once more.
+				if (!this.refreshNotes.has(id)) run.refreshPending = false;
+				this.changedSafely();
 			}
 		})();
-
-		this.changed();
-		return run;
 	}
 
-	private spawnRun(
-		id: string,
-		run: SubagentRun,
-		options: SpawnOptions,
-		launch: PiLaunch,
-		settle: (status: Exclude<RunStatus, "running">) => void,
-		resolveDone: (run: SubagentRun) => void,
-	): void {
+	private spawnRun(run: SubagentRun, options: SpawnOptions, env: NodeJS.ProcessEnv, launch: PiLaunch, resolveDone: (run: SubagentRun) => void): void {
+		const { id } = run;
 		const child = spawn(launch.command, launch.args, {
 			cwd: launch.cwd,
 			shell: false,
@@ -511,7 +541,7 @@ export class SubagentManager {
 			stdio: ["ignore", "pipe", "pipe"],
 			env: launch.env,
 		});
-		this.processes.set(id, { child, sandbox: options.sandbox });
+		this.processes.set(id, { child, sandbox: options.sandbox, options, env });
 
 		let buffer = "";
 		const events = new RunEvents(
@@ -522,6 +552,10 @@ export class SubagentManager {
 			},
 			this.onUsage,
 			options.label,
+			(withTools) => {
+				// A turn that ran tools: Pi has saved their results and will call the model again. A turn without is the last reply.
+				if (withTools) this.stopForRefresh(id, child, options.sandbox);
+			},
 		);
 
 		child.stdout?.on("data", (chunk: Buffer) => {
@@ -534,9 +568,19 @@ export class SubagentManager {
 			run.stderr = (run.stderr + chunk.toString()).slice(-8000);
 		});
 
+		let over = false;
 		const finish = (code: number | null, spawnError?: Error) => {
-			if (run.status !== "running") return;
+			if (over) return;
+			over = true;
 			if (buffer.trim()) events.handle(buffer);
+			const refresh = this.refreshing.get(id);
+			if (refresh && !this.stopped.has(id)) {
+				// Not the run's end: done stays pending, and the old launch is cleaned up before the relaunch writes its briefs.
+				launch.cleanup();
+				this.processes.set(id, { sandbox: options.sandbox, options, env });
+				void this.relaunch(run, options, env, refresh, resolveDone);
+				return;
+			}
 			this.processes.delete(id);
 			run.endedAt = Date.now();
 			let status: Exclude<RunStatus, "running"> = "done";
@@ -544,14 +588,68 @@ export class SubagentManager {
 				status = "failed";
 				if (!this.stopped.has(id)) run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
 			}
-			settle(status);
+			this.settle(run, options, status);
 			if (!run.prUrl && run.endReason === "done") run.prUrl = lastPrUrl(run.output);
 			launch.cleanup();
-			this.changed();
+			this.changedSafely();
 			resolveDone(run);
 		};
 		child.on("error", (error) => finish(null, error));
 		child.on("close", (code) => finish(code));
+	}
+
+	/** At a safe break of a run marked by refreshAll: stops its process, and its exit launches it again. */
+	private stopForRefresh(id: string, child: ChildProcess, sandbox: Sandbox): void {
+		const note = this.refreshNotes.get(id);
+		if (note === undefined || this.stopped.has(id) || !child.pid) return;
+		this.refreshNotes.delete(id);
+		const stopping = Promise.resolve()
+			.then(() => sandbox.stopRun(id, child.pid, () => child.exitCode !== null || child.signalCode !== null))
+			.catch(() => {});
+		this.refreshing.set(id, { note, stopping });
+	}
+
+	/** Launches a run again once its refresh stop is through: the same run and id, its session continued with the note. */
+	private async relaunch(
+		run: SubagentRun,
+		old: SpawnOptions,
+		env: NodeJS.ProcessEnv,
+		refresh: { note: string; stopping: Promise<void> },
+		resolveDone: (run: SubagentRun) => void,
+	): Promise<void> {
+		// The sandbox's stop may still be clearing the run's processes under this id.
+		await refresh.stopping;
+		this.refreshing.delete(run.id);
+		if (this.stopped.has(run.id)) return this.end(run, old, resolveDone, "stopped");
+		let options: SpawnOptions;
+		try {
+			options = { ...old, continueNote: refresh.note, agentPrompt: old.agentSource?.() ?? old.agentPrompt };
+		} catch (error) {
+			return this.end(run, old, resolveDone, "failed", restartError(error));
+		}
+		this.launch(run, options, env, resolveDone, true);
+	}
+
+	/**
+	 * Marks each running run that saves its session to restart at its next safe break, continuing with `note`, so it picks
+	 * up new skills and agent files. Skips a run its sandbox could not launch again: lost or paused, or one `canRelaunch`
+	 * refuses (it returns why). Returns how many are marked.
+	 */
+	refreshAll(note: string, canRelaunch?: (run: SubagentRun) => string | undefined): number {
+		let marked = 0;
+		for (const run of this.running()) {
+			const live = this.processes.get(run.id);
+			if (!live?.options.sessionFile || live.sandbox.lost || this.stopped.has(run.id)) continue;
+			if (canRelaunch?.(run) !== undefined) continue;
+			// Already stopped for a refresh: its relaunch has not read its files yet.
+			const inFlight = this.refreshing.get(run.id);
+			if (inFlight) inFlight.note = note;
+			else this.refreshNotes.set(run.id, note);
+			run.refreshPending = true;
+			marked++;
+		}
+		if (marked > 0) this.changed();
+		return marked;
 	}
 
 	stop(id: string, reason: "stopped" | "quit" = "stopped"): boolean {
@@ -560,7 +658,7 @@ export class SubagentManager {
 		const { child, sandbox } = live;
 		// An explicit stop stays one when Pi quits before the run has exited.
 		const why = this.stopped.get(id) ?? reason;
-		// Still launching: the launch sees the stop and spawns nothing.
+		// Still launching, or between a refresh stop and its relaunch: the launch sees the stop and spawns nothing.
 		if (!child) {
 			this.stopped.set(id, why);
 			return true;
@@ -575,4 +673,9 @@ export class SubagentManager {
 	stopAll(reason: "stopped" | "quit" = "stopped"): void {
 		for (const id of [...this.processes.keys()]) this.stop(id, reason);
 	}
+}
+
+/** Why a refreshed run could not start again. */
+function restartError(error: unknown): Error {
+	return new Error(`Could not restart the run to pick up updated skills and agent files: ${(error as Error)?.message ?? String(error)}`);
 }
