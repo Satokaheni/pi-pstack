@@ -159,6 +159,22 @@ export function withNotes(prompt: string, notes: readonly SubagentRun[]): string
 	return prompt + notes.map((run) => `\n\n<notes from="${run.id}" topic="${topic(run.label)}">\n${closeSafe(run.output)}\n</notes>`).join("");
 }
 
+/**
+ * What the coordinator does with a finished researcher's notes or a writer's report, said where it reads them: a model
+ * may have lost sight of the skill's steps by then, and answer without a saved report. `answer`: the run answered a
+ * follow-up, and a researcher's goes to the user. Undefined for any other run, and for one that cannot be used.
+ */
+export function nextStep(run: SubagentRun, answer: boolean): string | undefined {
+	if (typeof finishedReport([run], run.id, run.origin) === "string") return undefined;
+	if (run.agent === "researcher" && !answer) {
+		return `pstack: these are notes, not the answer. When every researcher has finished and no gap is left, call task with subagent_type "report-writer", the question in prompt, and notesFrom naming every finished researcher, such as ["${run.id}"]. Answer the user only after save_report has saved the report.`;
+	}
+	if (run.agent === "report-writer") {
+		return `pstack: the report is not saved yet. Call save_report with run "${run.id}" and a title, then tell the user the answer and the file's path.`;
+	}
+	return undefined;
+}
+
 /** Windows paths differ in letter case between the same folder's spellings. */
 const samePlace = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
 
