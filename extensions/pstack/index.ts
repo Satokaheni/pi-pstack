@@ -30,6 +30,7 @@ import {
 import { type Core, cores, PiLink, processOwner } from "./core.ts";
 import { HerdrBlocked, isHerdrBlocked } from "./herdr.ts";
 import { workflowBrief } from "./briefs.ts";
+import { historyLine, listHistory, undoEdit } from "./curator-history.ts";
 import { captureUserConfig, emptyGhConfigDir, withoutCredentials } from "./credentials.ts";
 import { curatorQuestionRole, DUCK_ROLE, Ducks, isPlanQuestion } from "./duck.ts";
 import { limitOf } from "./epic.ts";
@@ -1220,6 +1221,33 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const offer = live.resume.offer(ctx.ui, ctx.sessionManager.getSessionId(), { roles: true, own: true });
 				live.resuming = offer;
 				if ((await offer) === 0) ctx.ui.notify("pstack: no cut-off subagents to offer.", "info");
+			},
+		});
+		const historyText = (): string => {
+			const entries = listHistory(deps.home);
+			return entries.length === 0 ? "No curator edits yet." : entries.map(historyLine).join("\n");
+		};
+		pi.registerCommand("curator-history", {
+			description: "List the curator's edits to your role files, newest first: id, time, role, epic and why",
+			handler: async (_args, ctx) => ctx.ui.notify(historyText(), "info"),
+		});
+		pi.registerCommand("curator-undo", {
+			description: "Undo a curator edit to a role file: /curator-undo <id> (see /curator-history). The undo is recorded too, so it can be undone",
+			handler: async (args, ctx) => {
+				const id = args.trim();
+				if (!id) {
+					const recent = listHistory(deps.home).slice(0, 10);
+					ctx.ui.notify(recent.length === 0 ? "No curator edits yet." : `Pick one: /curator-undo <id>\n${recent.map(historyLine).join("\n")}`, "info");
+					return;
+				}
+				const confirm = ctx.hasUI
+					? async (diff: string) => {
+							await ctx.ui.editor("The file changed since that edit (- now, + restored). Close to answer.", diff);
+							return ctx.ui.confirm(`Undo ${id}?`, "It replaces the file with the version from before that edit.");
+						}
+					: () => undefined;
+				const line = await undoEdit(deps.home, id, confirm, new Date(deps.now()));
+				ctx.ui.notify(line, /^(Undid)/.test(line) ? "info" : "warning");
 			},
 		});
 		pi.registerCommand("replan", {

@@ -103,7 +103,11 @@ export function ownerAlive(mainRoot: string, owner: Owner, now: number, pidAlive
  * is taken as left behind by a dead process and removed. The lock is always released.
  */
 export function withLock<T>(mainRoot: string, fn: () => T): T {
-	const file = join(pstackDir(mainRoot), "runs.lock");
+	return withLockFile(join(pstackDir(mainRoot), "runs.lock"), fn);
+}
+
+/** `withLock` on any lock file: the same wait, stale rule and release. */
+export function withLockFile<T>(file: string, fn: () => T): T {
 	mkdirSync(dirname(file), { recursive: true });
 	const deadline = Date.now() + LOCK_WAIT_MS;
 	for (;;) {

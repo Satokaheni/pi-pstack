@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { recordEdit } from "./curator-history.ts";
 import { lineDiff, proofSummary, resolveTestCommand, reviewSummary } from "./briefs.ts";
 import { recordCheck, recordIssues, recordPr, recordTests, storyOf, storyTestCommand, type Effect, type EpicState, type Step, type StoryState } from "./epic.ts";
 import { appendLessons } from "./lessons.ts";
@@ -93,7 +94,14 @@ function checkEdit(role: string, content: string, target: string, current: Role)
 	return { role: proposed, changes };
 }
 
-interface PendingEdit {
+/** What the history records about an edit besides the files. */
+interface EditMeta {
+	role: string;
+	epic?: string;
+	why?: string;
+}
+
+interface PendingEdit extends EditMeta {
 	target: string;
 	packaged: string;
 	content: string;
@@ -574,7 +582,7 @@ export class Effects {
 				lines.push(`The curator's edit to ${edit.role} was not applied${ui ? " (the user said no)" : " (no UI to confirm it)"}.`);
 				continue;
 			}
-			lines.push(this.writeRole(target, packaged, edit.content));
+			lines.push(this.writeRole(target, packaged, edit.content, { role: edit.role, epic: this.host.epic()?.slug, why: edit.why }));
 		}
 		return lines;
 	}
@@ -589,11 +597,17 @@ export class Effects {
 		}
 		const where = saved ? ` The proposed file is ${saved}.` : "";
 		if (!hasUI) return `Curator edit to ${edit.role} changes ${changes}; not applied: no UI to ask the user.${where}`;
-		this.pendingEdits.set(edit.role, { target, packaged, content: edit.content, changes });
+		this.pendingEdits.set(edit.role, { target, packaged, content: edit.content, changes, role: edit.role, epic: state?.slug, why: edit.why });
 		return `Curator edit to ${edit.role} changes ${changes}, so pstack did not apply it: model and role settings are the user's choice, in any mode. Ask the user with ask_user, after a rubber duck: the question "Apply the curator's edit to ${edit.role}?" with options exactly Apply, Skip. Apply writes ${target}.${where}`;
 	}
 
-	private writeRole(target: string, packaged: string, content: string): string {
+	/** Records the edit in the curator history, then writes it. A history that cannot be written stops the write. */
+	private writeRole(target: string, packaged: string, content: string, meta: EditMeta): string {
+		try {
+			recordEdit(this.deps.home, { role: meta.role, target, epic: meta.epic, why: meta.why, before: existsSync(target) ? readFileSync(target, "utf8") : null, after: content }, new Date(this.deps.now()));
+		} catch (error) {
+			return `The curator's edit to ${meta.role} was not applied: it could not be saved to the history first (${errorText(error)}), so ${target} is unchanged.`;
+		}
 		mkdirSync(this.userAgentsDir(), { recursive: true });
 		if (!existsSync(target) && existsSync(packaged)) copyFileSync(packaged, target);
 		writeFileSync(target, content);
@@ -611,7 +625,7 @@ export class Effects {
 		const pending = this.pendingEdits.get(role);
 		if (!pending) return [`pstack holds no curator edit for ${role}, so nothing was applied.`];
 		this.pendingEdits.delete(role);
-		return [this.writeRole(pending.target, pending.packaged, pending.content)];
+		return [this.writeRole(pending.target, pending.packaged, pending.content, pending)];
 	}
 
 	/** A dropped story: closes its PR (keeping the remote branch) and issue, and removes its worktree and local branch. */
