@@ -160,6 +160,15 @@ test("a helper without a type has only the tools it may use", async () => {
 	assert.deepEqual(await requestTools(), ["bash", "find", "grep", "ls", "mcp_search", "read", "report_step", "task", "task_control", "todo"]);
 });
 
+test("only a subagent that can open a pull request is told how to report one", async () => {
+	const told = /When you open a pull request, call report_step with pr_url\./;
+	const researcher = await (await helperProcess(LIMITED("researcher"))).prompt();
+	assert.doesNotMatch(researcher, told);
+	assert.match(researcher, /Your final message is your report to that agent\./);
+	for (const name of Object.keys(LIMITED(""))) delete process.env[name];
+	assert.match(await (await helperProcess({})).prompt(), told);
+});
+
 test("other helpers get no web tools", async () => {
 	const general = await helperProcess({ PSTACK_READONLY_HELPER: "1" });
 	assert.match((await general.blocked("web_search")) ?? "", /^You are a read-only helper/);
@@ -606,7 +615,7 @@ test("save_report refuses what is not a finished report-writer report, and write
 	run("a4").output = "text";
 	run("a4").origin = "another session";
 	const save = (id: string) => w.tool("save_report", { run: id, title: "t" });
-	assert.equal(await save("a1"), "save_report saves only a report-writer's report; a1 is a researcher.");
+	assert.equal(await save("a1"), `save_report saves only a report-writer's report; a1 is a researcher. Nothing is saved yet. Now call task with subagent_type "report-writer", the question in prompt, and notesFrom naming every finished researcher, such as ["a1"]. Then call save_report with the writer's id.`);
 	assert.equal(await save("a2"), "Subagent a2 is still running.");
 	assert.equal(await save("a3"), "The report of a3 was cut off at the model's output limit. Ask it for a shorter one with followUp.");
 	assert.match(await save("a4"), /^No finished subagent a4 of this conversation is in memory/);

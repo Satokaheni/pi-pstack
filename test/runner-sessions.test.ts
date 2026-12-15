@@ -68,6 +68,21 @@ test("text that is not ASCII survives a pipe chunk that ends inside a character"
 	assert.equal(run.stderr, text);
 });
 
+test("a pull request that a researcher read about is not its own, and another subagent's is", async () => {
+	const url = "https://github.com/nodejs/node/pull/67654";
+	const step = JSON.stringify({ type: "tool_execution_start", toolName: "report_step", toolCallId: "t1", args: { step: "read it", pr_url: url } });
+	const report = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `Merged in ${url}.` }], stopReason: "stop" } });
+	for (const lines of [[report], [step, report]]) {
+		const start = (over: Partial<SpawnOptions>) => new SubagentManager(() => {}).start("a1", options(scriptSandbox(prints(...lines)), over)).done;
+		for (const type of ["researcher", "report-writer"]) {
+			const run = await start({ agent: type, env: { PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_TYPE: type } });
+			assert.equal(run.prUrl, undefined, type);
+			assert.equal(run.output, `Merged in ${url}.`);
+		}
+		assert.equal((await start({})).prUrl, url);
+	}
+});
+
 test("the runner passes --session with the run's session file and never --no-session", async () => {
 	const launched: Launched[] = [];
 	const manager = new SubagentManager(() => {});

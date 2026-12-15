@@ -932,7 +932,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				"",
 				`You are pstack subagent "${subagentLabel}" (${subagentId}). The agent that delegated this task watches a dashboard of your progress.`,
 				'Call report_step when you start each step of the playbook or plan you follow. Give the step a short name, its number and the total, and the playbook when there is one, such as step "Plan the fix", index 3, total 6, playbook "bug-fix".',
-				"When you open a pull request, call report_step with pr_url. Your final message is your report to that agent.",
+				`${helperType === undefined ? "When you open a pull request, call report_step with pr_url. " : ""}Your final message is your report to that agent.`,
 			);
 		}
 		if (resultKind) {
@@ -1281,7 +1281,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 				const found = finishedReport(runs().runs, params.run, ctx.sessionManager.getSessionId());
 				if (typeof found === "string") return text(found);
-				if (found.agent !== "report-writer") return text(`save_report saves only a report-writer's report; ${found.id} is a ${found.agent}.`);
+				if (found.agent !== "report-writer") {
+					return text(
+						`save_report saves only a report-writer's report; ${found.id} is a ${found.agent}. Nothing is saved yet. Now call task with subagent_type "report-writer", the question in prompt, and notesFrom naming every finished researcher, such as ["${found.id}"]. Then call save_report with the writer's id.`,
+					);
+				}
 				const root = mainCheckoutRoot(ctx.cwd) ?? path.resolve(ctx.cwd);
 				try {
 					const file = saveReport(root, params.title, found.output, deps.now());

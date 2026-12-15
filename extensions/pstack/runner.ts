@@ -235,6 +235,8 @@ export class RunEvents {
 		private readonly label: string,
 		/** At each turn's end. `withTools`: the turn ran tools, so Pi has saved their results and the run goes on. */
 		private readonly onTurnEnd?: (withTools: boolean) => void,
+		/** False for a run that cannot open a pull request: a link it names is one it read about. */
+		private readonly opensPrs = true,
 	) {}
 
 	handle(line: string): void {
@@ -258,7 +260,7 @@ export class RunEvents {
 							playbook: typeof args.playbook === "string" ? args.playbook : this.run.step?.playbook,
 						};
 					}
-					if (typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) this.run.prUrl = lastPrUrl(args.pr_url);
+					if (this.opensPrs && typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) this.run.prUrl = lastPrUrl(args.pr_url);
 				} else if (event.toolName === "submit_result") {
 					this.pendingResults.set(event.toolCallId, args);
 					this.run.activity = "submitting its result";
@@ -576,6 +578,8 @@ export class SubagentManager {
 		// This process's refresh stop was sent; it gave its final reply (a turn without tools that was not cut off).
 		let refreshStopSent = false;
 		let finalReply = false;
+		// An agent with its own tool list (a researcher) has no shell to open one with.
+		const opensPrs = options.env?.PSTACK_HELPER_TYPE === undefined;
 		const events = new RunEvents(
 			run,
 			() => {
@@ -596,6 +600,7 @@ export class SubagentManager {
 					this.refreshing.delete(id);
 				}
 			},
+			opensPrs,
 		);
 
 		// setEncoding keeps a character that a chunk ends inside for the next one.
@@ -632,7 +637,7 @@ export class SubagentManager {
 				if (!this.stopped.has(id)) run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
 			}
 			this.settle(run, options, status);
-			if (!run.prUrl && run.endReason === "done") run.prUrl = lastPrUrl(run.output);
+			if (opensPrs && !run.prUrl && run.endReason === "done") run.prUrl = lastPrUrl(run.output);
 			launch.cleanup();
 			this.changedSafely();
 			resolveDone(run);
