@@ -64,8 +64,8 @@ export function runCommand(command: string, cwd: string, timeoutMs: number): Pro
 			if (timer) clearTimeout(timer);
 			resolve({ code, output: output.slice(-MAX_OUTPUT), timedOut });
 		};
-		const append = (chunk: Buffer) => {
-			output += chunk.toString();
+		const append = (chunk: string) => {
+			output += chunk;
 			if (output.length > MAX_OUTPUT * 2) output = output.slice(-MAX_OUTPUT);
 		};
 		try {
@@ -73,8 +73,8 @@ export function runCommand(command: string, cwd: string, timeoutMs: number): Pro
 			const env = withoutCredentials(USER_ENV, emptyGhConfigDir());
 			const base = { cwd, env, detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
 			const child = bash ? spawn(bash, ["-c", command], base) : spawn(command, { ...base, shell: true });
-			child.stdout?.on("data", append);
-			child.stderr?.on("data", append);
+			child.stdout?.setEncoding("utf8").on("data", append);
+			child.stderr?.setEncoding("utf8").on("data", append);
 			child.on("error", (error) => {
 				output += error.message;
 				finish(null);

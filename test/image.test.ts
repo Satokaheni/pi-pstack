@@ -227,6 +227,23 @@ test("a failed build's stderr, where BuildKit writes its errors, is in the messa
 	await assert.rejects(ensureImage("docker", "docker", { dir: "/ctx", tag: "pstack-agent:abc" }, undefined, run), /failed to solve: apt-get exited 100/);
 });
 
+test("a failed build's message keeps a character that two chunks of output share", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pstack-image-"));
+	// Node stands in for the engine: this file runs before the arguments mean anything to it, and ends the process.
+	const engine = join(dir, "engine.cjs").replaceAll("\\", "/");
+	writeFileSync(engine, `const b = Buffer.from("café"); const { writeSync } = require("node:fs");
+writeSync(2, b.subarray(0, 4)); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); writeSync(2, b.subarray(4)); process.exit(1);`);
+	const before = process.env.NODE_OPTIONS;
+	process.env.NODE_OPTIONS = `--require "${engine}"`;
+	try {
+		await assert.rejects(ensureImage("docker", process.execPath, { dir: "/ctx", tag: "pstack-agent:abc" }, undefined), /exited 1:\ncafé$/);
+	} finally {
+		if (before === undefined) delete process.env.NODE_OPTIONS;
+		else process.env.NODE_OPTIONS = before;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 function exportFiles(root: string, ...paths: string[]): { files: { path: string; base64: string }[]; skipped: { path: string; why: string }[] } {
 	const out = execFileSync(process.execPath, [join(REPO, "sandbox", "export-files.mjs"), root, ...paths], { encoding: "utf8", maxBuffer: 64 << 20 });
 	return JSON.parse(out);

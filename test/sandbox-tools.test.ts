@@ -294,6 +294,18 @@ test("grep runs rg in the container with -e and --, and formats and limits its m
 	await assert.rejects(run(grep, { pattern: "x", path: "missing" }, root), /Path not found/);
 });
 
+test("grep's error from the container keeps a character that two chunks share", async () => {
+	const root = checkout();
+	const { sandbox } = fakeContainer({ mainRoot: root });
+	const error = Buffer.from("rg: café");
+	const stream: ToolContainer["stream"] = async (_command, _dir, o) => {
+		for (const part of [error.subarray(0, 8), error.subarray(8)]) (o.onStderr ?? o.onData)(part);
+		return { code: 2, aborted: false, timedOut: false };
+	};
+	const grep = { execute: containerGrep(Object.assign(sandbox, { stream })) as never };
+	await assert.rejects(run(grep, { pattern: "x" }, root), { message: "rg: café" });
+});
+
 test("grep stops rg in the container once the limit is proven, and an abort stops it too", async () => {
 	const root = checkout();
 	let reply: "hang" | { stdout: string; code: null } = "hang";
