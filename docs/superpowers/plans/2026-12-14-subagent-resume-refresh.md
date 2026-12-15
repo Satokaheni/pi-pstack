@@ -28,6 +28,11 @@
   - waiting text: `waiting on your choice for the cut-off <role> on <story>: run /resume-agents`
   - read-only epic refusal: `epic <name> is driven by another Pi window`
 - herdr: pstack only emits `herdr:blocked` on `pi.events`; tests use a fake emit and never run herdr.
+- **Container runs that bring work back as a patch** (isolation Task 13, final names as of commit 81fe9f5): a run the task tool starts in a container session has `SubagentRun.sandboxRunId` (`<task id>-<8 hex>`), works in `/work/runs/<sandboxRunId>`, and is brought back by the task tool's `bringBack` closure (in `index.ts`), which `reportOf` runs when the run ends and which calls `ContainerSandbox.finishInPlace(mainRoot, runId, start?)`. Your machine keeps the applied point in `refs/pstack/runs/<runId>` and a fetched result in `refs/pstack/unapplied/<runId>`; with no `start`, `finishInPlace` uses that ref, and a refused or failed apply leaves it where it was. `startInPlace` deletes both refs. So:
+  - the run record stores `sandboxRunId`; resume never stores or passes the start commit (the ref on your machine already holds it);
+  - continuing such a run (Tasks 4, 7, 12) reuses its `sandboxRunId` and worktree and never calls `startInPlace`;
+  - only the run's real end brings work back: a refresh stop (Task 4) does not run `bringBack`, and a restart cut-off never ran it;
+  - dismissing a cut-off own container run first runs `finishInPlace` for it, so its work comes back instead of waiting in the container to be pruned.
 - Commands: `/resume-agents` shows the cut-off list; `/refresh` calls `ctx.reload()`. (Pi's own `/resume` and `/reload` are taken; neither name is.)
 
 ## Review Focus
@@ -106,7 +111,7 @@
 ### Task 3: Saved sessions, lasting ids, the journal and continuing a run
 
 **Files:**
-- Modify: `extensions/pstack/runner.ts` (`SpawnOptions`, `SubagentManager.start`, `reserveId`, the `launchPi` argument builder), `extensions/pstack/sandbox.ts` (`Sandbox`, `PlainSandbox`), `extensions/pstack/container.ts` (`ContainerSandbox`)
+- Modify: `extensions/pstack/runner.ts` (`SpawnOptions`, `SubagentManager.start`, `reserveId`, the `launchPi` argument builder), `extensions/pstack/sandbox.ts` (`Sandbox`, `PlainSandbox`), `extensions/pstack/container.ts` (`ContainerSandbox`), `extensions/pstack/runs.ts` (`RunRecord` gains `sandboxRunId?: string`, kept only when it matches `^<id>-[0-9a-f]{8}$` for the record's own id)
 - Test: `test/runner-sessions.test.ts`, `test/sandbox.test.ts`, `test/container.test.ts`
 
 **Interfaces:**
@@ -116,12 +121,14 @@
   - `SpawnOptions` gains `sessionFile?: string` (unset only for helpers a subagent starts, which keep `--no-session`), `continueNote?: string` and `agentSource?: () => string | undefined` (re-reads the agent or role prompt from disk; used by Task 4)
   - `interface RunJournal { started(run: SubagentRun, options: SpawnOptions): void; activity(run: SubagentRun): void; ended(run: SubagentRun): void }`
   - `new SubagentManager(onUsage, journal?: RunJournal)`; `SubagentManager.seedIds(ids: string[]): void` — sets the counter past the largest `a<n>` in `ids`
+  - `SpawnOptions` gains `sandboxRunId?: string`: a continued container run passes its recorded value, and the task tool uses it instead of making a new one or calling `startInPlace`
   - `SubagentManager.start` with `continueNote` set: the same id, `--session <sessionFile>`, no `task.md` file, and `continueNote` as the only prompt argument
 
 - [ ] **Step 1: Write the failing tests:**
   - `the runner passes --session with the run's session file and never --no-session` (fake sandbox records the args: includes `"--session", "<file>"`, excludes `"--no-session"`)
   - `a continued run passes the note as its prompt and sends no task.md` (args end with the note; `files` has no `task.md`)
   - `seedIds(["a3", "a12", "x"]) makes the next id a13`
+  - `loadRuns keeps sandboxRunId a3-0123abcd on record a3 and drops a3-xyz or a4-0123abcd` (the field is dropped, not the record)
   - `the journal sees started, then activity at most every 15 s, then ended` (fake clock; two tool events 5 s apart → one activity call)
   - `PlainSandbox.sessionFile is <root>/.pi/pstack/sessions/<id>.jsonl and the folder exists`
   - `ContainerSandbox.sessionFile is /work/.pstack/sessions/<id>.jsonl` (fake exec sees `mkdir -p /work/.pstack/sessions` once)
@@ -159,7 +166,7 @@ Behaviour:
   - `refreshAll counts only running runs with a session file`
   - `a run still launching when refresh is called is stopped at its first turn_end with tool results`
 - [ ] **Step 2:** Run `npm test`; they fail.
-- [ ] **Step 3:** Implement. Keep the run's `SpawnOptions` in the `processes` map so the restart can rebuild its launch; mark the stop with a `refreshing` set beside `stopped` so `finish` restarts instead of ending.
+- [ ] **Step 3:** Implement. Keep the run's `SpawnOptions` in the `processes` map so the restart can rebuild its launch; mark the stop with a `refreshing` set beside `stopped` so `finish` restarts instead of ending. A refresh stop is not the run's end: the task tool's `bringBack` does not run for it, so a container run's work comes back once, when it really ends. Test: `a refresh stop of a container run does not call finishInPlace; its real end calls it once`.
 - [ ] **Step 4:** Run `npm test`; all pass.
 - [ ] **Step 5:** Commit: "Runner: refresh a run at its next safe break".
 
@@ -231,7 +238,9 @@ Behaviour:
   - The index's `RunJournal` (Task 3) writes the record through `updateRuns`: `started` adds it (`kind`, `origin: ctx.sessionManager.getSessionId()` for own runs, `epic` for roles and ducks), `activity` sets `lastActivity` and `lastTool` (the run's `activity` text), `ended` sets `finished` or, for a stopped run, `dismissed`.
   - At `session_start` with reason `startup` or `resume` in the main session: `seedIds` from the record; `prune` and delete the removed session files (host files directly, container files through the sandbox); `recoverAfterRestart` with the cut-off role ids; then `offerable`. With a UI and auto mode off, `askResume`. With no UI, or in auto mode: epic roles and ducks are dismissed (`dismissAllCutOff` and records set `dismissed`), and own runs stay cut off.
   - **Continue:** `claimRun`; check the session file exists (`fs.existsSync`, or a sandbox `test -f`) and the worktree too; then start it with `continueNote: restartNote(...)`, the same id, model, readonly flags and environment rebuilt as at spawn (roles through `continueRole`, which also sets `roleRuns` and the `done` follow-up; own runs through the same background report path as `task`). A missing file or worktree gives `Cannot continue <id>: <reason>.` and offers dismiss instead.
-  - **Dismiss** sets the record `dismissed` and, for a role or duck, `resolveCutOff(..., "dismiss")`. **Later** changes nothing.
+  - **Dismiss** sets the record `dismissed` and, for a role or duck, `resolveCutOff(..., "dismiss")`. For an own container run with a `sandboxRunId`, it first calls `finishInPlace(mainRoot, sandboxRunId)` and shows its result lines; a refused apply still dismisses, and says the work stays in `/work/runs/<runId>` until it is pruned. **Later** changes nothing.
+  - Continuing an own container run passes its `sandboxRunId` (Task 3), so it works in the same folder from the same applied point.
+  - Prune also removes a pruned container run's `/work/runs/<runId>` through the sandbox (nothing else ever removes it). Tests: `dismissing a cut-off own container run brings its work back first`; `pruning a container run removes its /work/runs folder`.
   - `/resume-agents` runs the same offer at any time.
 
 - [ ] **Step 0: Confirm how Pi continues a session whose last tool call has no result** (a role cut off inside its `task` helper call). Read the same `dist` code for how a loaded session's context is built when an assistant tool call has no matching `toolResult`. Report the finding. If Pi fails or drops the call silently, `restartNote` adds: `Your last tool call did not finish; run it again if you still need it.` Do not run `pi`.
@@ -353,7 +362,7 @@ The facts this rests on (herdr 0.9.5, Pi integration version 9, read 2026-12-14)
   - `two follow-ups to one run at once: the second is refused` (`claimRun` already held)
   - `followUp with role or agent set is refused`
 - [ ] **Step 2:** Run `npm test`; they fail.
-- [ ] **Step 3:** Implement. The record goes `finished` → `running` → `finished`; `lastActivity` updates as for any run.
+- [ ] **Step 3:** Implement. The record goes `finished` → `running` → `finished`; `lastActivity` updates as for any run. A container run's follow-up reuses its `sandboxRunId`, never calls `startInPlace`, and its end brings back only what changed since the last apply. Test: `a follow-up to a container run brings back only its new edits`.
 - [ ] **Step 4:** Run `npm test`; all pass.
 - [ ] **Step 5:** Commit: "Task: follow-up messages to a finished subagent".
 
