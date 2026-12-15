@@ -126,6 +126,10 @@ test("the Containerfile pins Pi's version and installs each npm package", () => 
 		'RUN ["pi", "install", "npm:@henryqw/pi-codegraph@0.10.0"]',
 	]);
 	assert.equal(text.match(/pi-coding-agent@/g)?.length, 1);
+	// After every install: Pi makes its agent folder 0700 and auth.json 0600 as root, and agents run as uid 1000.
+	const lines = text.split("\n");
+	const opened = lines.indexOf("RUN chmod -R a+rX /opt/pi-agent && rm -f /opt/pi-agent/auth.json");
+	assert.ok(opened > lines.findLastIndex((line) => line.startsWith('RUN ["pi", "install"')), "the agent folder is opened after the last install");
 	assert.ok(!text.includes("{{"), "no template placeholder is left");
 	assert.ok(existsSync(join(ctx.dir, "pstack", "sandbox", "Containerfile")), "sandbox/ travels with pi-pstack");
 });

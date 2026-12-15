@@ -125,6 +125,22 @@ test("a real container engine: image, probe, commands, branch export and in-plac
 		assert.equal((await sh("find /home/agent/pi-agent -maxdepth 1 -xtype l")).trim(), "");
 	});
 
+	await t.test("the image's Pi agent folder is readable by the agent and holds no auth.json", async () => {
+		assert.equal((await sh("find /opt/pi-agent ! -type l ! -perm -o=r -print; find /opt/pi-agent -type d ! -perm -o=x -print")).trim(), "");
+		await sh("test ! -e /opt/pi-agent/auth.json");
+	});
+
+	// No model is called: --version and list only start Pi and read its agent folder, as launchPi's runs do (run-agent.sh,
+	// PI_CODING_AGENT_DIR=/home/agent/pi-agent, after agent-dir.sh made it).
+	await t.test("Pi starts from the agent folder agent-dir.sh made, with pi-pstack configured", async () => {
+		const version = await sandbox.exec(["pi", "--version"], "/work");
+		assert.equal(version.code, 0, version.stderr);
+		assert.ok(version.stdout.split(/\r?\n/).includes(piVersion()), version.stdout);
+		const listed = await sandbox.exec(["pi", "list"], "/work");
+		assert.equal(listed.code, 0, listed.stderr);
+		assert.match(listed.stdout, /\/opt\/pstack/);
+	});
+
 	await t.test("/tmp is noexec, and fd and rg still run", async () => {
 		await sh("grep -E ' /tmp [^ ]*noexec' /proc/self/mountinfo");
 		const ran = await sandbox.runCommand("cp /bin/true /tmp/t && chmod +x /tmp/t && /tmp/t", "/work", 60_000);

@@ -41,6 +41,10 @@ RUN chmod -R a+rX /opt/pstack && chmod 0755 /opt/pstack/sandbox/*.sh
 RUN ["pi", "install", "/opt/pstack"]
 {{PI_PACKAGES}}
 
+# Pi made its agent folder as root, the folder 0700 and auth.json 0600 among it. Agents run as uid 1000 and read it all
+# through agent-dir.sh's links; no key is ever baked in.
+RUN chmod -R a+rX /opt/pi-agent && rm -f /opt/pi-agent/auth.json
+
 # A fresh named volume copies its mount point's owner, so uid 1000 can write /work and /cache.
 RUN mkdir -p /work /cache && chown 1000:1000 /work /cache
 
