@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { assertTrustedRepo, emptyGhConfigDir, trustedEnv, trustedGitArgs, withHooksDir, withoutCredentials } from "./credentials.ts";
+import { type Estimate, estimateFrom } from "./estimate.ts";
 import { DEFAULT_LIMITS, limitReached, limitsEnv, type SubagentLimits } from "./guards.ts";
 import { withLock, writeJsonAtomic } from "./owners.ts";
 import type { RunKind } from "./runs.ts";
@@ -37,6 +38,10 @@ export interface SubagentRun {
 	startedAt: number;
 	endedAt?: number;
 	step?: StepReport;
+	/** What the agent said is left of its whole task, oldest first. */
+	estimates?: Estimate[];
+	/** When its last turn's message ended. */
+	turnAt?: number;
 	activity?: string;
 	prUrl?: string;
 	prState?: PrState;
@@ -263,6 +268,8 @@ export class RunEvents {
 							playbook: typeof args.playbook === "string" ? args.playbook : this.run.step?.playbook,
 						};
 					}
+					const estimate = estimateFrom(args, this.run.turns, this.run.estimates?.at(-1));
+					if (estimate) this.run.estimates = [...(this.run.estimates ?? []), estimate];
 					if (this.opensPrs && typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) this.run.prUrl = lastPrUrl(args.pr_url);
 				} else if (event.toolName === "submit_result") {
 					this.pendingResults.set(event.toolCallId, args);
@@ -293,6 +300,7 @@ export class RunEvents {
 				const message = event.message;
 				if (message?.role !== "assistant") break;
 				this.run.turns++;
+				this.run.turnAt = Date.now();
 				this.run.cost += message.usage?.cost?.total ?? 0;
 				this.stopReason = message.stopReason;
 				this.run.cutShort = message.stopReason === "length";

@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Ducks } from "./duck.ts";
 import type { HerdrBlocked } from "./herdr.ts";
+import type { Timings } from "./estimate.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 import { newInstanceId, type Owner } from "./owners.ts";
 import type { Resume } from "./resume.ts";
@@ -87,6 +88,8 @@ export interface Core {
 	stopOwner: () => void;
 	/** The runs a restart cut off, from the run record in the main checkout. None outside git or in a subagent's Pi. */
 	resume?: Resume;
+	/** How long earlier runs took, for the time left. A core of an older pstack has none. */
+	timings?: Timings;
 	/** What herdr is told is blocked on the user. Made by the main session with a TUI, so a core of an older pstack has none. */
 	herdr?: HerdrBlocked;
 	/** The conversation open now, or the last one while none is; `ui` undefined without one. Set at every session start. */
