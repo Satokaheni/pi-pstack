@@ -47,7 +47,7 @@ import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
-import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
+import { cloneLinksAsFiles, finishedReport, limitedTools, localPaths, nextStep, type ReadPlaces, readRefusal, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -230,13 +230,19 @@ export async function inPlaceRun(
 	return { runCwd, sandboxRunId: runId, bringBack };
 }
 
-/** A run's report, with what came back to the host once it ended (done, failed or stopped); its record then says so. */
-async function reportWith(core: Core | undefined, finished: SubagentRun, bringBack?: () => Promise<BroughtBack>): Promise<string> {
-	if (!bringBack) return report(finished);
+/**
+ * A run's report, with what came back to the host once it ended (done, failed or stopped); its record then says so.
+ * `answer`: the run answered a follow-up.
+ */
+async function reportWith(core: Core | undefined, finished: SubagentRun, bringBack?: () => Promise<BroughtBack>, answer = false): Promise<string> {
+	// Only the main session, which has a core, has save_report.
+	const next = core ? nextStep(finished, answer) : undefined;
+	const ending = next ? ["", next] : [];
+	if (!bringBack) return [report(finished), ...ending].join("\n");
 	const { lines, back } = await bringBack();
 	// A core made by an older pstack (before a /reload) records no work that is still coming back.
 	if (back) core?.resume?.broughtBack?.(finished.id);
-	return [report(finished), "", ...lines].join("\n");
+	return [report(finished), "", ...lines, ...ending].join("\n");
 }
 
 /** Shows a subagent's report in whichever session is live now. */
@@ -247,8 +253,8 @@ function sendReport(link: PiLink | undefined, id: string, content: string): void
 }
 
 /** A background run's report goes to whichever session is live when it ends. */
-function reportWhenDone(core: Core | undefined, run: SubagentRun, bringBack?: () => Promise<BroughtBack>): void {
-	void run.done.then((finished) => reportWith(core, finished, bringBack)).then((content) => sendReport(core?.link, run.id, content));
+function reportWhenDone(core: Core | undefined, run: SubagentRun, bringBack?: () => Promise<BroughtBack>, answer = false): void {
+	void run.done.then((finished) => reportWith(core, finished, bringBack, answer)).then((content) => sendReport(core?.link, run.id, content));
 }
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
@@ -527,7 +533,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		} catch (error) {
 			return why(errorText(error));
 		}
-		reportWhenDone(made, run, bringBack);
+		reportWhenDone(made, run, bringBack, followUp !== undefined);
 		return undefined;
 	};
 

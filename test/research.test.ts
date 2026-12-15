@@ -434,6 +434,54 @@ async function finished(reports: [string, string][], agent = "researcher") {
 	return w;
 }
 
+const TO_WRITER =
+	'pstack: these are notes, not the answer. When every researcher has finished and no gap is left, call task with subagent_type "report-writer", the question in prompt, and notesFrom naming every finished researcher, such as ["a1"]. Answer the user only after save_report has saved the report.';
+const TO_SAVE = 'pstack: the report is not saved yet. Call save_report with run "a1" and a title, then tell the user the answer and the file\'s path.';
+
+for (const [agent, next] of [["researcher", TO_WRITER], ["report-writer", TO_SAVE]] as const) {
+	test(`the message with a finished ${agent}'s report ends with the next step`, async () => {
+		const w = setup();
+		await w.start();
+		await w.tool("task", { description: "topic", prompt: "p", subagent_type: agent });
+		const message = w.nextMessage();
+		w.manager.finish("a1", undefined);
+		const text = await message;
+		assert.ok(text.endsWith(`Report:\ndone\n\n${next}`), text);
+	});
+}
+
+for (const [what, agent, change] of [
+	["a failed researcher", "researcher", { status: "failed" }],
+	["a researcher whose notes were cut off", "researcher", { cutShort: true }],
+	["another subagent", "poteto-agent", {}],
+] as const) {
+	test(`no next step follows ${what}`, async () => {
+		const w = setup();
+		await w.start();
+		await w.command("orchestrator", "off");
+		await w.tool("task", { description: "topic", prompt: "p", subagent_type: agent });
+		const message = w.nextMessage();
+		const run = w.manager.runs[0];
+		w.manager.finish("a1", undefined);
+		Object.assign(run, change);
+		assert.doesNotMatch(await message, /pstack: /);
+	});
+}
+
+for (const [agent, what] of [["researcher", "goes to the user"], ["report-writer", "is saved again"]] as const) {
+	test(`a ${agent}'s answer to a follow-up ${what}`, async () => {
+		const w = await finished([["a1", "first"]], agent);
+		mkdirSync(join(dirs.repo, ".pi", "pstack", "sessions"), { recursive: true });
+		writeFileSync(join(dirs.repo, ".pi", "pstack", "sessions", "a1.jsonl"), "{}\n");
+		assert.match(await w.tool("task", { followUp: "a1", description: "", prompt: "More." }), /^Sent the follow-up/);
+		const message = w.nextMessage();
+		w.manager.finish("a1", undefined);
+		const text = await message;
+		if (agent === "report-writer") assert.ok(text.endsWith(TO_SAVE), text);
+		else assert.doesNotMatch(text, /pstack: /);
+	});
+}
+
 test("notesFrom adds each whole report to the prompt", async () => {
 	const w = await finished([["a1", "x".repeat(60_000)], ["a2", "second"]]);
 	await w.tool("task", { description: "write report", prompt: "Write it.", subagent_type: "report-writer", notesFrom: ["a1", "a2"] });
