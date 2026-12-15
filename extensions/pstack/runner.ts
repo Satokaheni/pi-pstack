@@ -77,7 +77,7 @@ export interface SpawnRecord {
 /** Told about each run that saves its session, so its record can follow it. A throw is logged and the run goes on. */
 export interface RunJournal {
 	started(run: SubagentRun, options: SpawnOptions): void;
-	/** At most once per ACTIVITY_EVERY_MS for each run. */
+	/** At most once per ACTIVITY_EVERY_MS for each run, from its first tool on. */
 	activity(run: SubagentRun): void;
 	ended(run: SubagentRun): void;
 }
@@ -407,13 +407,14 @@ export class SubagentManager {
 		}
 	}
 
-	/** Tells the journal of the run's activity, at most once per ACTIVITY_EVERY_MS. */
+	/** Tells the journal of the run's activity, at most once per ACTIVITY_EVERY_MS from its first tool on. */
 	private noteActivity(run: SubagentRun, options: SpawnOptions): void {
 		if (!this.journal || !options.sessionFile) return;
 		const at = this.now();
 		const last = this.lastActivity.get(run.id);
 		if (last !== undefined && at - last < ACTIVITY_EVERY_MS) return;
-		this.lastActivity.set(run.id, at);
+		// A message before the first tool has nothing to show in a resume offer, so it does not hold the first tool back.
+		if (run.activity) this.lastActivity.set(run.id, at);
 		this.tell(options, (journal) => journal.activity(run));
 	}
 

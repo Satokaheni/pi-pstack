@@ -199,6 +199,17 @@ test("the journal sees started, then activity at most every 15 s, then ended", a
 	assert.deepEqual(calls, ["started a1 own", "activity a1 read f1.ts", "activity a1 read f3.ts", "ended a1 done done"]);
 });
 
+test("a run's first message does not hold back its first tool from the journal", async () => {
+	const calls: string[] = [];
+	const journal: RunJournal = { started: () => {}, activity: (run) => calls.push(run.activity ?? "-"), ended: () => {} };
+	// The message, then a tool 2 s later, then another 5 s after that (inside the 15 s).
+	const times = [1_000, 3_000, 8_000];
+	const manager = new SubagentManager(() => {}, journal, { now: () => times.shift() ?? 8_000 });
+	const message = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "On it." }], stopReason: "toolUse" } });
+	await manager.start("a1", options(scriptSandbox(prints(message, toolLine(1), toolLine(2))), { sessionFile: join(root, "a1.jsonl") })).done;
+	assert.deepEqual(calls, ["-", "read f1.ts"]);
+});
+
 test("a run without a session file is not journaled", async () => {
 	const { calls, journal } = recordingJournal();
 	await new SubagentManager(() => {}, journal).start("a1", options(scriptSandbox(prints(toolLine(1))))).done;
