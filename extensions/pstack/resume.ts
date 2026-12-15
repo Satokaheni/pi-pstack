@@ -284,6 +284,8 @@ export interface OfferScope {
 export class Resume {
 	private readonly alive: (o: Owner) => boolean;
 	private readonly now: () => number;
+	/** Pi is quitting: see close. */
+	private closed = false;
 	/** The startup offer has yet to look at which conversation is open: it covers one opened meanwhile too. */
 	startupWaiting = false;
 	/** The offer under way: a second one waits for it, so no run is asked about twice at once. */
@@ -292,6 +294,14 @@ export class Resume {
 	constructor(private readonly deps: ResumeDeps) {
 		this.now = deps.now ?? Date.now;
 		this.alive = deps.alive ?? ((o) => ownerAlive(deps.mainRoot, o, this.now(), pidAlive));
+	}
+
+	/**
+	 * Pi is quitting. The runs it cuts off are the next start's to offer: an offer still under way asks nothing more, and
+	 * dismisses, continues and prunes nothing.
+	 */
+	close(): void {
+		this.closed = true;
 	}
 
 	/**
@@ -416,6 +426,7 @@ export class Resume {
 		if (typeof sandbox === "string" || sandbox.mode !== "container") return;
 		const { mainRoot, owner } = this.deps;
 		for (const run of waiting) {
+			if (this.closed) return;
 			const taken = claimBringBack(mainRoot, this.deps.knownAgents(), run.id, sessionId, owner, this.alive);
 			if (!taken) continue;
 			const { lines, back } = await this.bringBack(taken, run.owner);
@@ -477,6 +488,7 @@ export class Resume {
 	 */
 	private async prune(sandbox: Sandbox | undefined): Promise<void> {
 		const { mainRoot } = this.deps;
+		if (this.closed) return;
 		const read = this.read();
 		// An unreadable record prunes nothing; the offer says why.
 		if ("problem" in read) return;
@@ -504,7 +516,8 @@ export class Resume {
 
 	private async offerNow(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number | undefined> {
 		const { roles } = this.deps;
-		if (scope.own) await this.finishBringBacks(ui, sessionId);
+		if (scope.own && !this.closed) await this.finishBringBacks(ui, sessionId);
+		if (this.closed) return undefined;
 		const read = this.read();
 		if ("problem" in read) {
 			// Fail closed: nothing is dismissed or pruned, and the epic keeps waiting on the runs it lists.
@@ -552,17 +565,18 @@ export class Resume {
 		if (dismissed.length > 0 && roles.dismissRoles(dismissed).saved) this.markDismissed(dismissed);
 		if (!ui || asked.length === 0) return 0;
 		ui.notify(`pstack: ${asked.length} subagent${asked.length === 1 ? " was" : "s were"} cut off when Pi stopped.`, "info");
-		const answers = await askResume(ui, asked, (r) => choicesFor(r, roles.epic), this.now());
+		const open: Pick<Ui, "select"> = { select: async (...question) => (this.closed ? undefined : ui.select(...question)) };
+		const answers = await askResume(open, asked, (r) => choicesFor(r, roles.epic), this.now());
 		for (const run of asked) await this.apply(ui, run, answers.get(run.id) ?? "later");
 		return asked.length;
 	}
 
 	/** Carries out one choice. A continue that cannot start says why and offers dismiss instead. */
 	private async apply(ui: Ui, run: RunRecord, choice: Choice): Promise<void> {
-		if (choice === "later") return;
+		if (choice === "later" || this.closed) return;
 		if (choice === "continue") {
 			let claimed = false;
-			const claim = () => (claimed = claimRun(this.deps.mainRoot, this.deps.knownAgents(), run.id, this.deps.owner, this.alive) !== undefined);
+			const claim = () => (claimed = !this.closed && claimRun(this.deps.mainRoot, this.deps.knownAgents(), run.id, this.deps.owner, this.alive) !== undefined);
 			let refused: string | undefined;
 			try {
 				refused = run.kind === "role" ? await this.deps.roles.continueRole(run, claim) : await this.deps.continueOwn(run, claim);
@@ -580,8 +594,9 @@ export class Resume {
 					this.deps.log(`pstack could not put run ${run.id} back to cut off: ${errorText(error)}`);
 				}
 			}
+			if (this.closed) return;
 			const instead = await ui.select(refused, [LABELS.dismiss, LABELS.later]);
-			if (instead !== LABELS.dismiss) return;
+			if (instead !== LABELS.dismiss || this.closed) return;
 		}
 		await this.dismiss(ui, run);
 	}

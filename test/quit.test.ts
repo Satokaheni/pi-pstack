@@ -163,6 +163,28 @@ for (const place of ["plain", "container"] as const) {
 	});
 }
 
+test("an offer still under way when Pi quits dismisses and asks nothing more", async () => {
+	const state = saveSmall({ stage: "code", base: "main", started: true, worktree: dirs.wt, branch: "pstack/s1" });
+	const first = await session();
+	await first.command("orchestrator", "off");
+	await first.tool("task", { description: "look around", prompt: "p" });
+	await quit(first);
+	// The next Pi: its question about a1 is open, and /resume-agents waits behind it, when the user spawns a role and quits.
+	const asked: string[] = [];
+	let answer!: (choice: string | undefined) => void;
+	const w = setup(ALL_MODELS, OK, { ui: { select: (title: string) => (asked.push(title), new Promise((resolve) => (answer = resolve))) } });
+	await w.start();
+	await tick();
+	const again = w.command("resume-agents", "");
+	assert.match(await w.tool("task", { role: "code-writer", story: "s1", description: "code it", prompt: "p" }), /Started subagent a2 /);
+	await quit(w);
+	answer("Dismiss");
+	await again;
+	assert.equal(asked.length, 1);
+	assert.deepEqual(records().map((r) => [r.id, r.state]), [["a1", "cut-off"], ["a2", "cut-off"]]);
+	assert.deepEqual(readState(state.slug).stories.s1.running, ["a2"]);
+});
+
 // ---- an own container run whose work was still coming back ----
 
 const DAY = 24 * 60 * 60 * 1000;

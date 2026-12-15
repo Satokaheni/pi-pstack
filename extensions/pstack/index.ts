@@ -837,6 +837,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const all = [...cores().values()];
 				cores().clear();
 				for (const each of all) {
+					// First: an offer under way would take the runs this cuts off for stale ones. An older pstack's core cannot say so.
+					each.resume?.close?.();
 					each.manager.stopAll("quit");
 					each.stopWatch();
 					// A core made by an older pstack (before a /reload) has no owner.
