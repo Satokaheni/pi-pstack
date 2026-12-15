@@ -6,7 +6,7 @@ import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { limitedTools, WEB_TOOLS } from "../extensions/pstack/research.ts";
 import { childEnv, type SpawnOptions } from "../extensions/pstack/runner.ts";
-import { dirs, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
+import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
 
 beforeEach(freshDirs);
 after(removeDirs);
@@ -17,12 +17,15 @@ const LIMITED = (type: string) => ({ PSTACK_READONLY_HELPER: "1", PSTACK_HELPER_
 const toolCall = (toolName: string, input: Record<string, unknown> = {}) => ({ type: "tool_call", toolName, toolCallId: "t", input });
 
 /** A subagent's own process, started with this environment; its Pi also has the web tools and an MCP tool. */
-async function helperProcess(env: Record<string, string>) {
+async function helperProcess(env: Record<string, string>, other: { before?: (pi: FakePi["pi"]) => void; after?: (pi: FakePi["pi"]) => void } = {}) {
 	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
 	writeFileSync(join(dirs.repo, ".pi", "pstack", "workflow.json"), '{"orchestratorAllowTools":["mcp_search"]}');
 	Object.assign(process.env, { PSTACK_SUBAGENT_ID: "a1", PSTACK_DEPTH: "1" }, env);
-	const w = setup();
+	const w = setup(ALL_MODELS, undefined, { before: other.before });
 	for (const name of [...WEB_TOOLS, "mcp_search"]) (w.pi as { registerTool(t: { name: string }): void }).registerTool({ name });
+	other.after?.(w.pi);
+	// Pi registers grep, find and ls, and starts without them.
+	(w.pi as Switch).setActiveTools(w.active().filter((name) => !["grep", "find", "ls"].includes(name)));
 	await w.start();
 	/** Why a call of this tool is blocked; undefined when it runs. */
 	const blocked = async (name: string, input?: Record<string, unknown>): Promise<string | undefined> =>
@@ -32,7 +35,28 @@ async function helperProcess(env: Record<string, string>) {
 		await w.emit("before_agent_start", event, w.ctx);
 		return event.systemPromptOptions.sections.pstack;
 	};
-	return { ...w, blocked, prompt };
+	/** The tools a run's request declares, as Pi picks them: a handler's edit of selectedTools, else the active set. */
+	const requestTools = async (): Promise<string[]> => {
+		const start = w.active();
+		const event = { systemPromptOptions: { sections: {}, selectedTools: [...start] } };
+		await w.emit("before_agent_start", event, w.ctx);
+		const { selectedTools } = event.systemPromptOptions;
+		return (selectedTools.join() === start.join() ? w.active() : selectedTools).sort();
+	};
+	return { ...w, blocked, prompt, requestTools };
+}
+
+type Switch = { getActiveTools(): string[]; setActiveTools(names: string[]): void; on(event: string, handler: () => void): void };
+
+/** What pi-web-access does on a model that takes new tools mid-conversation: its tools off, only its loader on. */
+function webLoaderOnly(fake: FakePi["pi"]): void {
+	const pi = fake as Switch;
+	const loader = () => pi.setActiveTools([...new Set([...pi.getActiveTools(), "web_enable"])]);
+	pi.on("session_start", () => {
+		pi.setActiveTools(pi.getActiveTools().filter((name) => !(WEB_TOOLS as readonly string[]).includes(name)));
+		loader();
+	});
+	pi.on("before_agent_start", loader);
 }
 
 // ---- the tool list of an agent file ----
@@ -132,6 +156,24 @@ test("a researcher process keeps its own tools only", async () => {
 	const text = await prompt();
 	assert.ok(text.includes(reason));
 	assert.ok(!text.includes("You are a read-only helper"));
+});
+
+test("a persona's first request has its whole tool list, whatever is active and whichever extension loads first", async () => {
+	const lists: Record<string, string[]> = {
+		researcher: ["fetch_content", "find", "get_search_content", "grep", "ls", "read", "report_step", "web_search"],
+		"report-writer": ["find", "grep", "ls", "read", "report_step"],
+	};
+	for (const [type, tools] of Object.entries(lists)) {
+		for (const order of [{}, { before: webLoaderOnly }, { after: webLoaderOnly }]) {
+			const { requestTools } = await helperProcess(LIMITED(type), order);
+			assert.deepEqual(await requestTools(), tools, `${type}, web package ${Object.keys(order)[0] ?? "eager"}`);
+		}
+	}
+});
+
+test("a helper without a type is given no tools it did not have", async () => {
+	const { requestTools } = await helperProcess({ PSTACK_READONLY_HELPER: "1" }, { before: webLoaderOnly });
+	assert.deepEqual(await requestTools(), ["bash", "mcp_search", "read", "report_step", "task", "task_control", "todo", "web_enable"]);
 });
 
 test("other helpers get no web tools", async () => {

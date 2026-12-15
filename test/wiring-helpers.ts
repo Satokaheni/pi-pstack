@@ -81,6 +81,8 @@ export function fakePi() {
 	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, log, emitted, extraTools };
 }
 
+export type FakePi = ReturnType<typeof fakePi>;
+
 /** Starts no process: each run waits until the test finishes it. Tells the journal as the real manager does. */
 export class FakeManager extends SubagentManager {
 	readonly started: SpawnOptions[] = [];
@@ -196,6 +198,8 @@ export interface SetupOptions {
 	manager?: FakeManager;
 	/** The session's model as provider/id. */
 	model?: string;
+	/** Another extension that Pi loads before pstack. */
+	before?: (pi: FakePi["pi"]) => void;
 	/** Replaces methods of the fake UI. */
 	ui?: Record<string, unknown>;
 }
@@ -227,6 +231,7 @@ export function setup(models = ALL_MODELS, testResult: CommandResult = { code: 0
 		chooseSandbox: async (o) => ({ sandbox: new PlainSandbox(o.deps), status: "not isolated: no container engine answered" }),
 		...options.deps,
 	};
+	options.before?.(fake.pi);
 	pstack(fake.pi, deps);
 	const ctx = {
 		cwd: dirs.repo,

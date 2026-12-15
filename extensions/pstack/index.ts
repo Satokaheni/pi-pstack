@@ -719,16 +719,17 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			return;
 		}
 		if (helperTools) {
-			if (helperType === undefined) {
+			if (helperType !== undefined) pi.setActiveTools([...helperTools]);
+			else {
 				try {
 					const allow = loadWorkflow(configDirs(mainCheckoutRoot(ctx.cwd), deps.home, PKG_DIR)).orchestratorAllowTools;
 					helperTools = new Set([...helperTools, ...allow]);
 				} catch {
 					// A bad workflow.json keeps the read-only set.
 				}
+				const allowed = helperTools;
+				pi.setActiveTools(pi.getActiveTools().filter((name) => allowed.has(name)));
 			}
-			const allowed = helperTools;
-			pi.setActiveTools(pi.getActiveTools().filter((name) => allowed.has(name)));
 		}
 		dashboard?.refresh();
 	});
@@ -881,6 +882,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		if (helperType !== undefined && helperTools) {
+			// Again, since a session_start handler after ours may have changed them: on some models pi-web-access leaves only a
+			// loader for its tools on. Pi puts an edit of selectedTools above what later handlers activate.
+			pi.setActiveTools([...helperTools]);
+			event.systemPromptOptions.selectedTools = pi.getActiveTools();
+		}
 		const rules = modelRules();
 		const lines = [
 			`pstack is installed at ${PKG_DIR}. Its skills use Cursor tool names. Before you follow any pstack skill, read ${ADAPTER} once per session. It maps those names to Pi.`,
