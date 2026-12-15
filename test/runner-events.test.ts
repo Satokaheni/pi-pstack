@@ -77,5 +77,6 @@ test("report_step keeps what the agent says is left, counted from its turns so f
 	turn();
 	report({});
 	report({ turns_left_min: 30, turns_left_max: 40, estimate_note: "two modules" });
-	assert.deepEqual(run.estimates, [{ turn: 1, min: 10, max: 20 }, { turn: 2, min: 30, max: 40, trend: "up", note: "two modules" }]);
+	assert.deepEqual(run.estimates?.map(({ at, ...rest }) => (assert.ok(at >= before), rest)), [{ turn: 1, min: 10, max: 20 }, { turn: 2, min: 30, max: 40, trend: "up", note: "two modules" }]);
+	assert.equal(run.turnMs?.length, 2);
 });

@@ -23,11 +23,11 @@ const epic = (stories: StoryState[], over: Partial<EpicState> = {}, steps: Steps
 const history = (steps: Record<string, number>, gap?: number): Timings => {
 	const timings = new Timings(undefined);
 	for (const [id, minutes] of Object.entries(steps)) timings.add({ kind: `step:${id}`, turns: 5, ms: minutes * MIN });
-	if (gap !== undefined) timings.add({ kind: "gap", turns: 0, ms: gap * MIN });
+	if (gap !== undefined) for (let i = 0; i < 3; i++) timings.add({ kind: "gap", turns: 0, ms: gap * MIN });
 	return timings;
 };
 const live = (over: Partial<SubagentRun>): SubagentRun =>
-	({ id: "a1", role: "r", model: "m", status: "running", startedAt: NOW, turns: 5, turnAt: NOW, ...over }) as SubagentRun;
+	({ id: "a1", role: "r", model: "m", status: "running", startedAt: NOW, turns: 5, turnAt: NOW, turnMs: [MIN, MIN, MIN, MIN, MIN], ...over }) as SubagentRun;
 const TIMES = history({ plan: 5, code: 10, review: 4, proof: 6 });
 const minutes = (left: { low: number; high: number } | undefined) => left && [left.low / MIN, left.high / MIN];
 
@@ -55,7 +55,7 @@ test("a story past its plan whose proof is skipped, or that is not risky, has no
 
 test("the running step uses its run's own time", () => {
 	const state = epic([story("s", "review", { running: ["a1"] })]);
-	const estimate = live({ story: "s", stage: "review", startedAt: NOW - 5 * MIN, estimates: [{ turn: 5, min: 1, max: 3 }] });
+	const estimate = live({ story: "s", stage: "review", startedAt: NOW - 5 * MIN, estimates: [{ turn: 5, at: NOW, min: 1, max: 3 }] });
 	assert.deepEqual(minutes(storyLeft(state, "s", [estimate], TIMES, NOW)), [1 + 6, 3 + 6 + 14 + 16]);
 	const silent = live({ story: "s", stage: "review", startedAt: NOW - 3 * MIN, turns: 1 });
 	assert.deepEqual(minutes(storyLeft(state, "s", [silent], TIMES, NOW))?.[0], 1 + 6);
@@ -83,6 +83,7 @@ test("an epic runs its stories side by side, after those they need", () => {
 	assert.equal(at([story("a", "done")]), undefined);
 	assert.equal(at([story("a", "proof")], 3, { phase: "done" }), undefined);
 	assert.equal(at([]), undefined);
+	assert.equal(at([story("a", "proof")], 3, { order: ["gone", "a"] })?.[0], 6, "an id with no story is passed over");
 });
 
 test("an epic's later project steps count, and the curator after the stories", () => {

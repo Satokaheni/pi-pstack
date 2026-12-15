@@ -100,7 +100,7 @@ export function epicLeft(state: EpicState, parallel: number, runs: readonly Suba
 		if (active && !add(current(active, undefined, runs, timings, now))) return undefined;
 		for (const step of project.slice(at + 1)) if (step.kind !== "curate" && !add(whole(step))) return undefined;
 	}
-	const open = state.order.filter((id) => !INACTIVE.has(state.stories[id].stage));
+	const open = state.order.filter((id) => state.stories[id] && !INACTIVE.has(state.stories[id].stage));
 	const left = new Map(open.map((id) => [id, storyLeft(state, id, runs, timings, now)]));
 	if ([...left.values()].includes(undefined)) return undefined;
 	const ends = (end: "low" | "high") => lastEnd(state, new Map([...left].map(([id, range]) => [id, (range as Range)[end]])), parallel);

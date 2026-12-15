@@ -25,9 +25,10 @@ The Agents tab says how long a whole task still takes, not only its current step
 ## One run
 
 - `report_step` takes `turns_left_min`, `turns_left_max` and `estimate_note`. The range is for the whole task, up to the final report.
-- Pace: the run's time so far divided by its turns. The pace of earlier runs of the same kind and model counts as 5 turns. Without earlier runs it needs 3 turns.
-- Correction: the median of actual divided by estimated turns over the last 20 runs, once there are 3, kept between 1/4 and 4.
-- Between reports the time counts down. Past its end it reads "taking longer than expected".
+- Pace: the run's middle turn, so one long wait for a helper or a test run does not change it. The pace of earlier runs of the same kind and model counts as 5 turns. Without earlier runs it needs 3 turns.
+- Correction: the median of actual divided by estimated time, long waits included, over the last 20 runs, once there are 3, kept between 1/4 and 4.
+- Between reports the time counts down, by one usual turn at most while a turn lasts. More than a turn past its end, or 5 minutes into a last turn, it reads "taking longer than expected". The range never exceeds the run's turn limit.
+- A continued or follow-up run is not kept: it is only part of a run.
 - An agent that gives no range gets the middle half of earlier runs of the same kind, once there are 3. With neither, "estimating…" for 10 turns, then nothing.
 - `↑ reason` or `↓ reason` shows when the expected total moved by more than a quarter.
 
@@ -35,9 +36,9 @@ The Agents tab says how long a whole task still takes, not only its current step
 
 - A step takes the median time of earlier runs of that step, or of any step while that step has none. With no earlier run at all nothing is shown.
 - Low end: each remaining step passes the first time. High end: each remaining review, check or proof fails once and its fix runs.
-- The running step uses its run's own estimate. The median pause between two runs of a story (tests, the orchestrator) is added for each step.
+- The running step uses its run's own estimate. The median pause between two runs of a story (tests, the orchestrator) is added for each step, once there are 3. A pause over 15 minutes was the user's and is not kept.
 - The epic total puts the stories in their order, by their dependencies and `maxParallelStories`, then adds the curator. While the plan awaits approval it reads "after approval".
 
 ## The history
 
-`~/.pi/agent/pstack/timings.jsonl`, one line per finished run: the playbook, step or agent name, the model, turns, milliseconds and the estimate's error. No task text, paths or repository names. Only runs that finished count. It keeps the last 500 lines.
+`~/.pi/agent/pstack/timings.jsonl`, one line per finished run or pause: the step, agent or pstack playbook name, the model, turns, milliseconds and the estimate's error. No task text, paths or repository names. Only runs that finished count. A start that finds more than 1,000 lines trims it to the last 500.

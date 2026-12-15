@@ -14,12 +14,13 @@ let files = 0;
 const newFile = () => join(dir, `${files++}`, "timings.jsonl");
 
 /** A run that started at 0 and has made `turns` turns, one a minute. */
+const minutesEach = (turns: number) => Array.from({ length: turns }, () => MIN);
 const run = (turns: number, over: Partial<SubagentRun> = {}): SubagentRun =>
-	({ id: "a1", label: "l", agent: "general", cwd: ".", background: true, status: "running", startedAt: 0, turnAt: turns * MIN, cost: 0, turns, output: "", stderr: "", model: "m", done: Promise.resolve(undefined as never), ...over }) as SubagentRun;
-const says = (turn: number, min: number, max: number) => ({ turn, min, max });
+	({ id: "a1", label: "l", agent: "general", cwd: ".", background: true, status: "running", startedAt: 0, turnAt: turns * MIN, turnMs: minutesEach(turns), cost: 0, turns, output: "", stderr: "", model: "m", done: Promise.resolve(undefined as never), ...over }) as SubagentRun;
+const says = (turn: number, min: number, max: number) => ({ turn, at: turn * MIN, min, max });
 const past = (rows: Partial<Timing>[]): Timings => {
 	const timings = new Timings(undefined);
-	for (const row of rows) timings.add({ kind: "own:bug-fix", model: "m", turns: 10, ms: 10 * MIN, ...row });
+	for (const row of rows) timings.add({ kind: "own:bug-fix", model: "m", turns: 10, ms: 10 * MIN, turn: MIN, ...row });
 	return timings;
 };
 const none = past([]);
@@ -27,19 +28,36 @@ const none = past([]);
 test("the turns an agent says are left become time by the run's own pace, and count down", () => {
 	const r = run(4, { estimates: [says(4, 10, 20)] });
 	assert.deepEqual(runLeft(r, none, 4 * MIN), { low: 10 * MIN, high: 20 * MIN });
-	assert.deepEqual(runLeft(r, none, 6 * MIN), { low: 8 * MIN, high: 18 * MIN }, "during a long turn");
+	assert.deepEqual(runLeft(r, none, 4.5 * MIN), { low: 9.5 * MIN, high: 19.5 * MIN }, "during a turn");
 	assert.deepEqual(runLeft(run(7, { estimates: [says(4, 10, 20)] }), none, 7 * MIN), { low: 7 * MIN, high: 17 * MIN }, "three turns later");
 	assert.deepEqual(runLeft(run(5, { estimates: [says(4, 10, 20), says(5, 30, 40)] }), none, 5 * MIN), { low: 30 * MIN, high: 40 * MIN }, "the newest counts");
 });
 
-test("a run past its estimate takes longer than expected, after a minute of grace", () => {
-	const r = run(4, { estimates: [says(4, 1, 2)] });
-	assert.deepEqual(runLeft(r, none, 6.5 * MIN), { low: 0, high: 0 });
-	assert.equal(runLeft(r, none, 7.5 * MIN), "overdue");
+test("a run past its estimate takes longer than expected, after a turn or five minutes of grace", () => {
+	const estimates = [says(4, 1, 2)];
+	assert.deepEqual(runLeft(run(6, { estimates }), none, 6 * MIN), { low: 0, high: 0 });
+	assert.equal(runLeft(run(8, { estimates }), none, 8 * MIN), "overdue");
+	const last = run(5, { estimates: [says(5, 0, 0)] });
+	assert.deepEqual(runLeft(last, none, 9 * MIN), { low: 0, high: 0 }, "a long final report");
+	assert.equal(runLeft(last, none, 12 * MIN), "overdue");
+});
+
+test("one long turn, such as waiting for a helper, neither ends the estimate nor stretches the turns after it", () => {
+	const half = Array.from({ length: 10 }, () => MIN / 2);
+	const waiting = run(10, { turnAt: 5 * MIN, turnMs: half, estimates: [{ turn: 10, at: 5 * MIN, min: 5, max: 10 }] });
+	assert.deepEqual(runLeft(waiting, none, 30 * MIN), { low: 2 * MIN, high: 4.5 * MIN });
+	const after = run(11, { turnAt: 35 * MIN, turnMs: [...half, 30 * MIN], estimates: [{ turn: 11, at: 35 * MIN, min: 5, max: 10 }] });
+	const left = runLeft(after, none, 35 * MIN) as { low: number; high: number };
+	assert.ok(left.low < 4 * MIN && left.high < 7 * MIN, JSON.stringify(left));
+});
+
+test("a run cannot have more turns left than its limit allows", () => {
+	assert.deepEqual(runLeft(run(290, { turnLimit: 300, estimates: [says(290, 5, 50)] }), none, 290 * MIN), { low: 5 * MIN, high: 10 * MIN });
+	assert.deepEqual(runLeft(run(290, { turnLimit: 0, estimates: [says(290, 5, 50)] }), none, 290 * MIN), { low: 5 * MIN, high: 50 * MIN }, "0 is no limit");
 });
 
 test("without a pace or an estimate it is still estimating, and after ten turns nothing is said", () => {
-	assert.equal(runLeft(run(0, { turnAt: undefined }), none, MIN), "estimating");
+	assert.equal(runLeft(run(0, { turnAt: undefined, turnMs: undefined }), none, MIN), "estimating");
 	assert.equal(runLeft(run(2, { estimates: [says(1, 5, 9)] }), none, 2 * MIN), "estimating");
 	assert.equal(runLeft(run(9), none, 9 * MIN), "estimating");
 	assert.equal(runLeft(run(10), none, 10 * MIN), undefined);
@@ -48,7 +66,7 @@ test("without a pace or an estimate it is still estimating, and after ten turns 
 
 test("the pace of earlier runs of the kind and model counts as five turns", () => {
 	const step = { text: "s", playbook: "bug-fix" };
-	const slow = past([{ ms: 30 * MIN }, { ms: 30 * MIN }, { ms: 30 * MIN }]);
+	const slow = past([{ turn: 3 * MIN }, { turn: 3 * MIN }, { turn: 3 * MIN }]);
 	// (1 turn of 1 min + 5 turns of 3 min) / 6
 	const left = runLeft(run(1, { step, estimates: [says(1, 6, 12)] }), slow, MIN) as { low: number; high: number };
 	assert.equal(Math.round(left.low / MIN), 16);
@@ -73,16 +91,16 @@ test("a run whose agent gives no range gets the middle half of earlier runs of i
 });
 
 test("what an agent says is read strictly, and a big change keeps its reason", () => {
-	assert.deepEqual(estimateFrom({ turns_left_min: 5, turns_left_max: 9 }, 3), { turn: 3, min: 5, max: 9 });
-	assert.deepEqual(estimateFrom({ turns_left_min: 9, turns_left_max: 5 }, 3), { turn: 3, min: 5, max: 9 });
-	assert.deepEqual(estimateFrom({ turns_left_max: 5 }, 3), { turn: 3, min: 5, max: 5 });
-	for (const bad of [{}, { turns_left_min: -1 }, { turns_left_max: "9" }, { turns_left_min: Number.NaN }]) assert.equal(estimateFrom(bad, 3), undefined);
-	assert.equal(estimateFrom({ turns_left_max: 1e9 }, 3)?.max, 1000);
-	const first = { turn: 3, min: 10, max: 10 };
-	const up = estimateFrom({ turns_left_min: 20, turns_left_max: 20, estimate_note: "cause is in\n two modules" }, 5, first);
+	assert.deepEqual(estimateFrom({ turns_left_min: 5, turns_left_max: 9 }, 3, 7), { turn: 3, at: 7, min: 5, max: 9 });
+	assert.deepEqual(estimateFrom({ turns_left_min: 9, turns_left_max: 5 }, 3, 7), { turn: 3, at: 7, min: 5, max: 9 });
+	assert.deepEqual(estimateFrom({ turns_left_max: 5 }, 3, 7), { turn: 3, at: 7, min: 5, max: 5 });
+	for (const bad of [{}, { turns_left_min: -1 }, { turns_left_max: "9" }, { turns_left_min: Number.NaN }]) assert.equal(estimateFrom(bad, 3, 7), undefined);
+	assert.equal(estimateFrom({ turns_left_max: 1e9 }, 3, 7)?.max, 1000);
+	const first = { turn: 3, at: 7, min: 10, max: 10 };
+	const up = estimateFrom({ turns_left_min: 20, turns_left_max: 20, estimate_note: "cause is in\n two modules" }, 5, 9, first);
 	assert.deepEqual([up?.trend, up?.note], ["up", "cause is in two modules"]);
-	assert.equal(estimateFrom({ turns_left_min: 1, turns_left_max: 1, estimate_note: "simple" }, 5, first)?.trend, "down");
-	assert.deepEqual(estimateFrom({ turns_left_min: 8, turns_left_max: 8, estimate_note: "as planned" }, 5, first), { turn: 5, min: 8, max: 8 });
+	assert.equal(estimateFrom({ turns_left_min: 1, turns_left_max: 1, estimate_note: "simple" }, 5, 9, first)?.trend, "down");
+	assert.deepEqual(estimateFrom({ turns_left_min: 8, turns_left_max: 8, estimate_note: "as planned" }, 5, 9, first), { turn: 5, at: 9, min: 8, max: 8 });
 });
 
 test("the time reads as a short range", () => {
@@ -107,31 +125,48 @@ test("a finished run is kept with its error, and no text of its task", async () 
 	const listeners: (() => void)[] = [];
 	const runs: SubagentRun[] = [];
 	const ended = (over: Partial<SubagentRun>) => {
-		const r = run(20, { status: "done", endedAt: 21 * MIN, label: "secret label", cwd: "C:/secret", ...over });
+		const r = run(20, { status: "done", endedAt: 20 * MIN, label: "secret label", cwd: "C:/secret", ...over });
 		r.done = Promise.resolve(r);
 		runs.push(r);
 	};
 	timings.watch({ runs, subscribe: (l) => (listeners.push(l), () => {}) });
-	// 16 turns left of 8 said, then 10 left of 5 said.
+	// 16 minutes left of 8 said, then 10 left of 5 said.
 	ended({ step: { text: "secret step", playbook: "Bug fix" }, estimates: [says(4, 6, 10), says(10, 5, 5)] });
 	ended({ status: "failed" });
 	ended({ status: "stopped" });
+	ended({ continued: true }); // Only the rest of a run: it says nothing about a whole one.
 	for (const notify of [...listeners, ...listeners]) notify();
 	await new Promise((resolve) => setImmediate(resolve));
 	const lines = readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-	assert.deepEqual(lines, [{ kind: "own:bug-fix", model: "m", turns: 20, ms: 21 * MIN, ratio: 2 }]);
+	assert.deepEqual(lines, [{ kind: "own:bug-fix", model: "m", turns: 20, ms: 20 * MIN, turn: MIN, ratio: 2 }]);
 	assert.doesNotMatch(readFileSync(file, "utf8"), /secret/);
 });
 
-test("the pause between two runs of a story is kept, not one between two reviewers side by side", () => {
+/** The pauses kept when each of `next` starts after a run of story s1 in epic e that ended at minute 5. */
+function pauses(next: Partial<SubagentRun>[]): Timings {
 	const timings = new Timings(undefined);
-	const runs = [run(1, { story: "s", stage: "impl", status: "done", endedAt: 5 * MIN })];
+	const runs = [run(1, { epic: "e", story: "s1", stage: "impl", status: "done", endedAt: 5 * MIN })];
 	let notify = () => {};
 	timings.watch({ runs, subscribe: (l) => ((notify = l), () => {}) });
-	for (const id of ["r1", "r2"]) runs.push(run(1, { id, story: "s", stage: "impl-review", startedAt: 7 * MIN }));
+	for (const [i, over] of next.entries()) runs.push(run(1, { id: `r${i}`, epic: "e", story: "s1", stage: "impl-review", startedAt: 7 * MIN, ...over }));
 	notify();
-	assert.equal(timings.gap(), 2 * MIN);
-	assert.equal(timings.count, 1);
+	return timings;
+}
+
+test("the pause between two runs of a story is kept, not one between two reviewers side by side", () => {
+	assert.equal(pauses([{}, {}]).count, 1);
+});
+
+test("a pause that is the user's, or that lies between two epics, is not kept", () => {
+	assert.equal(pauses([{ startedAt: 95 * MIN }]).count, 0, "an approval an hour and a half later");
+	assert.equal(pauses([{ epic: "e2" }]).count, 0, "every small epic's story is s1");
+	assert.equal(pauses([{ continued: true }]).count, 0);
+});
+
+test("the usual pause needs three of them", () => {
+	const gaps = (...minutes: number[]) => past(minutes.map((m) => ({ kind: "gap", turns: 0, ms: m * MIN }))).gap();
+	assert.equal(gaps(2, 2), 0);
+	assert.equal(gaps(2, 2, 14), 2 * MIN);
 });
 
 test("the history is read again by the next Pi, skips broken lines and stays short", () => {
@@ -162,4 +197,5 @@ test("a run's kind is its step in an epic, else its playbook, else its agent", (
 	assert.equal(kindOf(run(1, { role: "rubber-duck-openai", stage: "duck" })), "own:rubber-duck-openai");
 	assert.equal(kindOf(run(1, { step: { text: "s", playbook: "Bug fix" } })), "own:bug-fix");
 	assert.equal(kindOf(run(1, { agent: "researcher" })), "own:researcher");
+	assert.equal(kindOf(run(1, { step: { text: "s", playbook: "Fix Acme Corp payroll export" } })), "own:general", "a name the agent made up may be task text");
 });

@@ -42,6 +42,14 @@ export interface SubagentRun {
 	estimates?: Estimate[];
 	/** When its last turn's message ended. */
 	turnAt?: number;
+	/** Milliseconds of each turn so far. */
+	turnMs?: number[];
+	/** The turns it is stopped at; 0 for no limit. */
+	turnLimit?: number;
+	/** The epic it works for. */
+	epic?: string;
+	/** It carries on an earlier run, so its time is not that of a whole one. */
+	continued?: boolean;
 	activity?: string;
 	prUrl?: string;
 	prState?: PrState;
@@ -268,7 +276,7 @@ export class RunEvents {
 							playbook: typeof args.playbook === "string" ? args.playbook : this.run.step?.playbook,
 						};
 					}
-					const estimate = estimateFrom(args, this.run.turns, this.run.estimates?.at(-1));
+					const estimate = estimateFrom(args, this.run.turns, Date.now(), this.run.estimates?.at(-1));
 					if (estimate) this.run.estimates = [...(this.run.estimates ?? []), estimate];
 					if (this.opensPrs && typeof args.pr_url === "string" && lastPrUrl(args.pr_url)) this.run.prUrl = lastPrUrl(args.pr_url);
 				} else if (event.toolName === "submit_result") {
@@ -300,7 +308,9 @@ export class RunEvents {
 				const message = event.message;
 				if (message?.role !== "assistant") break;
 				this.run.turns++;
-				this.run.turnAt = Date.now();
+				const ended = Date.now();
+				this.run.turnMs = [...(this.run.turnMs ?? []), ended - (this.run.turnAt ?? this.run.startedAt)];
+				this.run.turnAt = ended;
 				this.run.cost += message.usage?.cost?.total ?? 0;
 				this.stopReason = message.stopReason;
 				this.run.cutShort = message.stopReason === "length";
@@ -483,6 +493,9 @@ export class SubagentManager {
 			role: options.role,
 			story: options.story,
 			stage: options.stage,
+			epic: options.record?.epic,
+			turnLimit: limits.turns,
+			...(options.continueNote === undefined ? {} : { continued: true }),
 			sandboxRunId: options.record?.sandboxRunId,
 			origin: options.record?.origin,
 			done: new Promise((resolve) => {

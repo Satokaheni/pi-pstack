@@ -333,9 +333,9 @@ test("the dashboard shows refresh pending on a marked run", () => {
 });
 
 test("every layout shows a running subagent's time left, and why it changed", () => {
-	const estimates = [{ turn: 4, min: 10, max: 20, trend: "up" as const, note: "cause is in two modules" }];
+	const estimates = [{ turn: 4, at: 0, min: 10, max: 20, trend: "up" as const, note: "cause is in two modules" }];
 	const now = Date.now();
-	const r = run("r1", undefined, { status: "running", startedAt: now - 4 * 60_000, endedAt: undefined, turnAt: now, turns: 4, estimates, step: { text: "Find the cause", index: 2, total: 6, playbook: "bug-fix" } });
+	const r = run("r1", undefined, { status: "running", startedAt: now - 4 * 60_000, endedAt: undefined, turnAt: now, turnMs: [60_000, 60_000, 60_000, 60_000], turns: 4, estimates, step: { text: "Find the cause", index: 2, total: 6, playbook: "bug-fix" } });
 	const manager = fakeManager([r, run("r2", undefined, { estimates })]);
 	const layouts = {
 		rows: new Dashboard(theme, manager, () => []).render(200),
@@ -356,6 +356,17 @@ test("a narrow Agents tab drops the model before the time left", () => {
 	assert.match(at(60), /label r1 .*taking longer than expected · \$1\.00/);
 	assert.doesNotMatch(at(60), /model-name/);
 	assert.match(at(30), /label r1 .*\$1\.00/);
+});
+
+test("the rows and the side panel make room for the step and the time left", () => {
+	const r = run("r1", undefined, { status: "running", startedAt: Date.now(), endedAt: undefined, turns: 1, model: "anthropic/claude-a-long-model-name", cost: 1, step: { text: "Find the cause", index: 2, total: 6, playbook: "bug-fix" } });
+	const rows = new Dashboard(theme, fakeManager([r]), () => [], () => "overdue").render(80);
+	for (const line of rows) assert.ok(visibleWidth(line) <= 80);
+	assert.match(strip(rows[1]), /bug-fix ▰▰▱▱▱▱ 2\/6 .*\$1\.00$/);
+	const wide = strip(new Dashboard(theme, fakeManager([r]), () => [], () => "overdue").render(160)[1]);
+	assert.match(wide, /long-model-name.*taking longer than expected {2}\$1\.00$/);
+	const side = new SidePanel(theme, fakeManager([r]), () => [], () => "overdue").render(44).map(strip).join("\n");
+	assert.match(side, /taking longer than expected · \$1\.00/);
 });
 
 test("a time left that comes from outside is the one shown, and a note takes one line", () => {
@@ -380,7 +391,14 @@ test("epicView puts the time left on each story and on the epic, and says when i
 	const view = epicView(board, true, false, "", false, left);
 	assert.equal(view.line, "checkout-flow · wave 1/1 · ~1–2 h left");
 	assert.deepEqual(view.stories.map((s) => s.detail), ["wave 1 · done", "wave 1 · code 1/3 · ~30–60 min left"]);
-	const waiting = epicView({ ...board, state: { ...state, phase: "awaiting-approval" } }, true, false, "", false, left);
+	const waiting = epicView({ ...board, state: { ...state, phase: "awaiting-approval", approved: false } }, true, false, "", false, left);
 	assert.equal(waiting.line, "checkout-flow · awaiting approval · ~1–2 h after approval");
 	assert.equal(epicView(board, true).line, "checkout-flow · wave 1/1");
+	const resting = epicView(board, true, false, "", false, { epic: { low: 0, high: 0 }, stories: { b: { low: 0, high: 0 } } });
+	assert.deepEqual([resting.line, resting.stories[1].detail], ["checkout-flow · wave 1/1", "wave 1 · code 1/3"], "a story that only waits for its PR");
+	const at = (over: Partial<EpicState>, auto = false) => epicView({ ...board, state: { ...state, phase: "awaiting-approval", approved: false, ...over } }, true, auto, "", false, left).line;
+	assert.match(at({}) ?? "", /after approval$/);
+	assert.match(at({ approved: true }) ?? "", /h left$/, "a tiny epic needs no approval");
+	assert.match(at({}, true) ?? "", /h left$/, "auto mode skips it");
+	assert.match(at({ size: "small", stories: { a: story("a", 1, { stage: "done" }), b: story("b", 1, { stage: "impl" }) } }) ?? "", /h left$/, "its plan comes before the approval");
 });

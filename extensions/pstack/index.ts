@@ -43,7 +43,7 @@ import type { OrchestratorDeps } from "./effects.ts";
 import { chooseSandbox } from "./isolation.ts";
 import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
-import type { Board } from "./next.ts";
+import { type Board, planPending } from "./next.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { epicLeft, storyLeft } from "./epic-estimate.ts";
@@ -368,7 +368,10 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 	const wave = open.length > 0 ? Math.min(...open.map((s) => s.wave)) : waves;
 	const line = `${state.slug.replace(/^\d{4}-\d{2}-\d{2}-/, "")} · ${state.phase === "running" && waves > 0 ? `wave ${wave}/${waves}` : state.phase.replace(/-/g, " ")}`;
 	const waiting = waitingOnMerge(state, mergedPrs);
-	const epicTime = leftText(left.epic, state.phase === "awaiting-approval" ? "after approval" : "left");
+	// Nothing to wait for but a PR or a check is no time to show.
+	const time = (range: Range | undefined, then?: string) => (range?.high ? leftText(range, then) : undefined);
+	const asksUser = state.phase === "awaiting-approval" && !state.approved && !auto && !planPending(state);
+	const epicTime = time(left.epic, asksUser ? "after approval" : "left");
 	return {
 		line: [line, epicTime].filter(Boolean).join(" · "),
 		auto,
@@ -385,7 +388,7 @@ export function epicView(board: Omit<Board, "roleRuns"> | undefined, orchestrato
 			const stage = (stuck ? s.stuckAt?.stage : s.stage) ?? s.stage;
 			const rounds = loop === undefined ? "" : ` ${Math.min(limitOf(state, s, loop), (s.rounds[loop] ?? 0) + (stuck ? 0 : 1))}/${limitOf(state, s, loop)}`;
 			const label = stuck ? `stuck at ${stage.replace(/-/g, " ")}` : s.stage.replace(/-/g, " ");
-			return { id, title: s.spec.title, detail: [`wave ${s.wave}`, `${label}${rounds}`, leftText(left.stories[id])].filter(Boolean).join(" · "), stuck };
+			return { id, title: s.spec.title, detail: [`wave ${s.wave}`, `${label}${rounds}`, time(left.stories[id])].filter(Boolean).join(" · "), stuck };
 		}),
 	};
 }
@@ -481,6 +484,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	let ui: ExtensionContext["ui"] | undefined;
 	let layout: DashboardLayout = defaultLayout();
 	let dashboard: ReturnType<typeof mountDashboard> | undefined;
+	const makeTimings = (m: SubagentManager, link: Core["link"]): Timings => {
+		const made = new Timings(path.join(deps.home, ".pi", "agent", "pstack", "timings.jsonl"), (line) => link.log?.(line));
+		made.watch(m);
+		return made;
+	};
 	const noHistory = new Timings(undefined);
 	const timings = (): Timings => core?.timings ?? noHistory;
 	const timeLeft = ({ state, config }: Omit<Board, "roleRuns">, runs: readonly SubagentRun[]) => {
@@ -636,8 +644,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			{ owner },
 		);
 		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {}, owner, stopOwner: () => {} };
-		made.timings = new Timings(path.join(deps.home, ".pi", "agent", "pstack", "timings.jsonl"), (line) => link.log(line));
-		made.timings.watch(m);
+		made.timings = makeTimings(m, link);
 		// The main session's runs keep a record in the main checkout, so a restart can offer the ones it cut off.
 		if (root && savesRuns()) {
 			const knownAgents = () => new Set([...loadRoles(configDirs(root, deps.home, PKG_DIR)).keys(), ...agents.keys(), "general"]);
@@ -746,8 +753,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			if (root) ensureExcluded(root);
 			const key = root ?? path.resolve(ctx.cwd);
 			const found = cores().get(key);
-			// A core made by an older pstack (before a /reload) has no rubber ducks yet.
-			if (found) found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
+			// A core made by an older pstack (before a /reload) has no rubber ducks or run times yet.
+			if (found) {
+				found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
+				found.timings ??= makeTimings(found.manager, found.link);
+			}
 			core = found ?? newCore(key, root);
 			core.link.bind(pi);
 			// Every new runtime loads herdr's extension again, with its count at zero, and herdr ignores our events until its own

@@ -118,11 +118,13 @@ export class Dashboard implements Component {
 	private renderRow(run: SubagentRun, width: number, labelWidth: number): string {
 		const t = this.theme;
 		const icon = statusIcon(run, t);
-		const right = runFacts(run, this.left).join("  ");
 		const label = run.status === "running" ? t.bold(run.label) : run.label;
 		const left = `${icon} ${fit(label, labelWidth)} `;
+		const progress = this.progress(run);
+		// Room for the playbook and its bar.
+		const right = fitFacts(runFacts(run, this.left), "  ", width - visibleWidth(left) - 2 - Math.min(24, visibleWidth(progress)));
 		const middleWidth = width - visibleWidth(left) - visibleWidth(right) - 2;
-		const middle = fit(this.progress(run), middleWidth);
+		const middle = fit(progress, middleWidth);
 		return truncateToWidth(`${left}${middle}  ${t.fg("dim", right)}`, width);
 	}
 
@@ -162,6 +164,13 @@ function runFacts(run: SubagentRun, left: LeftOf): string[] {
 		leftText(left(run)) ?? "",
 		run.cost ? formatCost(run.cost) : "",
 	].filter(Boolean);
+}
+
+/** The facts that fit in `room`: the model goes first, then the times; the cost stays longest. */
+function fitFacts(facts: string[], separator: string, room: number): string {
+	const shown = [...facts];
+	while (shown.length > 1 && visibleWidth(shown.join(separator)) > room) shown.shift();
+	return shown.join(separator);
 }
 
 /** Why the time left changed a lot, as the agent put it. */
@@ -335,7 +344,7 @@ export class SidePanel implements Component {
 		}
 		// A PR opened before the run finished gets its label and link on lines of their own.
 		if (run.status !== "done" && run.prUrl) lines.push(indent(prLabel(run, t)), indent(prLink(run.prUrl, t)));
-		lines.push(indent(t.fg("dim", runFacts(run, this.left).join(" · "))));
+		lines.push(indent(t.fg("dim", fitFacts(runFacts(run, this.left), " · ", inner - 2))));
 		return lines;
 	}
 }
@@ -474,11 +483,7 @@ export class AgentsView implements Component {
 		const marker = selected ? t.fg("accent", "›") : " ";
 		const label = selected ? t.fg("accent", t.bold(run.label)) : run.status === "running" ? t.bold(run.label) : run.label;
 		const head = `${marker} ${statusIcon(run, t)} ${label}`;
-		const shown = runFacts(run, this.left);
-		const room = width - visibleWidth(head) - 3;
-		// The model goes first, then the times; the cost stays longest.
-		while (shown.length > 1 && visibleWidth(shown.join(" · ")) > room) shown.shift();
-		const facts = t.fg("dim", shown.join(" · "));
+		const facts = t.fg("dim", fitFacts(runFacts(run, this.left), " · ", width - visibleWidth(head) - 3));
 		const gap = width - visibleWidth(head) - visibleWidth(facts) - 1;
 		const lines = [gap >= 2 ? `${head}${" ".repeat(gap)}${facts}` : head];
 		const indent = (text: string) => `    ${text}`;

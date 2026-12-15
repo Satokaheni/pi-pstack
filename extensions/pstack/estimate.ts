@@ -1,14 +1,19 @@
 // The time a run still takes: the turns its agent says are left, made into time by the run's own pace and corrected by how
 // far off earlier estimates were. Earlier runs are kept in a small file, with no text of any task.
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, parse } from "node:path";
+import { fileURLToPath } from "node:url";
 import { withRetry } from "./owners.ts";
 import { slugify, type SubagentRun } from "./runner.ts";
 
 const MINUTE = 60_000;
+/** How long one turn may last past the estimate, such as writing a long report. */
+const GRACE = 5 * MINUTE;
+/** A longer pause between two runs of a story was the user's: an approval, a retry, a night. */
+const LONGEST_GAP = 15 * MINUTE;
 /** More turns than any run takes, so one wild number cannot fill the row. */
 const MAX_TURNS = 1000;
-/** Earlier runs a correction, a pace or a kind's usual time needs. */
+/** Earlier runs a correction, a pace, a pause or a kind's usual time needs. */
 const ENOUGH = 3;
 const RECENT = 20;
 /** What the pace of earlier runs weighs against the run's own turns. */
@@ -19,6 +24,8 @@ const KEEP = 500;
 export interface Estimate {
 	/** The turns the run had made when it said so. */
 	turn: number;
+	/** When it said so. */
+	at: number;
 	min: number;
 	max: number;
 	/** Set when the expected total moved by more than a quarter. */
@@ -42,7 +49,9 @@ export interface Timing {
 	model?: string;
 	turns: number;
 	ms: number;
-	/** The turns that were really left, divided by those the agent said. */
+	/** Milliseconds of the run's middle turn. */
+	turn?: number;
+	/** The time that was really left, divided by that of the turns the agent said. */
 	ratio?: number;
 }
 
@@ -51,13 +60,13 @@ const STEP = "step:";
 
 const middle = (estimate: Estimate): number => (estimate.min + estimate.max) / 2;
 
-/** The estimate in a report_step call made after `turn` turns; undefined when it gives none. */
-export function estimateFrom(args: Record<string, unknown>, turn: number, earlier?: Estimate): Estimate | undefined {
+/** The estimate in a report_step call made at `at`, after `turn` turns; undefined when it gives none. */
+export function estimateFrom(args: Record<string, unknown>, turn: number, at: number, earlier?: Estimate): Estimate | undefined {
 	const read = (value: unknown) => (typeof value === "number" && value >= 0 ? Math.min(value, MAX_TURNS) : undefined);
 	const one = read(args.turns_left_min) ?? read(args.turns_left_max);
 	if (one === undefined) return undefined;
 	const other = read(args.turns_left_max) ?? one;
-	const estimate: Estimate = { turn, min: Math.min(one, other), max: Math.max(one, other) };
+	const estimate: Estimate = { turn, at, min: Math.min(one, other), max: Math.max(one, other) };
 	if (!earlier) return estimate;
 	const change = (turn + middle(estimate)) / Math.max(1, earlier.turn + middle(earlier));
 	const trend = change > 1.25 ? "up" : change < 0.75 ? "down" : undefined;
@@ -66,10 +75,24 @@ export function estimateFrom(args: Record<string, unknown>, turn: number, earlie
 	return { ...estimate, trend, ...(note ? { note } : {}) };
 }
 
+let playbooks: Set<string> | undefined;
+/** Whether pstack has this playbook. Any other name is the agent's own words, which may be about the task. */
+function isPlaybook(name: string): boolean {
+	if (!playbooks) {
+		try {
+			playbooks = new Set(readdirSync(fileURLToPath(new URL("../../skills/poteto-mode/playbooks", import.meta.url))).map((file) => parse(file).name));
+		} catch {
+			playbooks = new Set();
+		}
+	}
+	return playbooks.has(name);
+}
+
 /** What a run is timed with: its step in an epic, else its playbook, else its role or agent. */
 export function kindOf(run: SubagentRun): string {
 	if (run.role && run.stage && run.stage !== "duck") return `${STEP}${run.stage}`;
-	return `own:${slugify(run.step?.playbook ?? run.role ?? run.agent)}`;
+	const playbook = slugify(run.step?.playbook ?? "");
+	return `own:${isPlaybook(playbook) ? playbook : slugify(run.role ?? run.agent)}`;
 }
 
 /** The value at `share` (0 to 1) of the sorted values. */
@@ -80,16 +103,21 @@ function quantile(values: number[], share: number): number {
 	return below + (sorted[Math.ceil(at)] - below) * (at % 1);
 }
 
-/** How far off the run's estimates were: the geometric mean over those that still had turns to count. */
-function ratioOf(run: SubagentRun): number | undefined {
-	const logs = (run.estimates ?? []).filter((e) => middle(e) >= 1 && run.turns > e.turn).map((e) => Math.log((run.turns - e.turn) / middle(e)));
+/** What a usual turn of the run took. The middle one: a turn that waits for a helper or a long test says nothing about the next. */
+const usualTurn = (run: SubagentRun): number | undefined => (run.turnMs?.length ? quantile(run.turnMs, 0.5) : undefined);
+
+/** How far off the run's estimates were, in time, so the long turns count here: the geometric mean over those with turns after them. */
+function ratioOf(run: SubagentRun, turn: number | undefined): number | undefined {
+	const end = run.endedAt;
+	if (!turn || end === undefined) return undefined;
+	const logs = (run.estimates ?? []).filter((e) => middle(e) >= 1 && run.turns > e.turn && end > e.at).map((e) => Math.log((end - e.at) / (middle(e) * turn)));
 	return logs.length > 0 ? Math.round(Math.exp(logs.reduce((sum, each) => sum + each, 0) / logs.length) * 100) / 100 : undefined;
 }
 
 function isTiming(row: unknown): row is Timing {
 	const r = row as Timing | null;
 	const size = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0;
-	return typeof r?.kind === "string" && size(r.turns) && size(r.ms) && (r.model === undefined || typeof r.model === "string") && (r.ratio === undefined || (size(r.ratio) && r.ratio > 0));
+	return typeof r?.kind === "string" && size(r.turns) && size(r.ms) && (r.turn === undefined || size(r.turn)) && (r.model === undefined || typeof r.model === "string") && (r.ratio === undefined || (size(r.ratio) && r.ratio > 0));
 }
 
 /** How long earlier runs on this computer took. Without a file it remembers only this process's runs. */
@@ -161,18 +189,21 @@ export class Timings {
 	}
 
 	private paused(run: SubagentRun, runs: readonly SubagentRun[]): void {
-		if (run.story === undefined) return;
-		const others = runs.slice(0, runs.indexOf(run)).filter((other) => other.story === run.story);
+		if (run.story === undefined || run.continued) return;
+		// The only story of every small epic is s1.
+		const others = runs.slice(0, runs.indexOf(run)).filter((other) => other.story === run.story && other.epic === run.epic);
 		// A panel's reviewers run side by side: only the first of them ends the pause.
 		if (others.some((other) => other.endedAt === undefined)) return;
 		const last = Math.max(...others.map((other) => other.endedAt as number));
-		if (Number.isFinite(last) && run.startedAt >= last) this.add({ kind: GAP, turns: 0, ms: run.startedAt - last });
+		const ms = run.startedAt - last;
+		if (ms >= 0 && ms <= LONGEST_GAP) this.add({ kind: GAP, turns: 0, ms });
 	}
 
 	private finished(run: SubagentRun): void {
-		if (run.status !== "done" || run.turns === 0 || run.endedAt === undefined) return;
-		const ratio = ratioOf(run);
-		this.add({ kind: kindOf(run), ...(run.model ? { model: run.model } : {}), turns: run.turns, ms: run.endedAt - run.startedAt, ...(ratio === undefined ? {} : { ratio }) });
+		if (run.status !== "done" || run.continued || run.turns === 0 || run.endedAt === undefined) return;
+		const turn = usualTurn(run);
+		const ratio = ratioOf(run, turn);
+		this.add({ kind: kindOf(run), ...(run.model ? { model: run.model } : {}), turns: run.turns, ms: run.endedAt - run.startedAt, ...(turn === undefined ? {} : { turn }), ...(ratio === undefined ? {} : { ratio }) });
 	}
 
 	/** `value` at `share` of the newest rows of the first group that has at least `least` of them. */
@@ -195,10 +226,10 @@ export class Timings {
 		return { key: `${kind} ${model}`, groups: [(row) => row.kind === kind && row.model === model, (row) => row.kind !== GAP && row.model === model] };
 	}
 
-	/** Milliseconds a turn took in earlier runs like this one. */
+	/** Milliseconds a usual turn took in earlier runs like this one. */
 	pace(run: SubagentRun): number | undefined {
 		const { key, groups } = this.alike(run);
-		return this.ask(`pace ${key}`, groups, (row) => (row.turns > 0 ? row.ms / row.turns : undefined), ENOUGH);
+		return this.ask(`pace ${key}`, groups, (row) => row.turn, ENOUGH);
 	}
 
 	/** What to multiply an agent's estimate by. */
@@ -210,7 +241,7 @@ export class Timings {
 	/** The middle half of what earlier runs of this run's kind took. General runs have nothing in common. */
 	usual(run: SubagentRun): Range | undefined {
 		const kind = kindOf(run);
-		if (kind === "own:general") return undefined;
+		if (kind === "own:general" || run.continued) return undefined;
 		const at = (share: number) => this.ask(`usual ${share} ${kind}`, [(row) => row.kind === kind], (row) => row.ms, ENOUGH, share);
 		const [low, high] = [at(0.25), at(0.75)];
 		return low === undefined || high === undefined ? undefined : { low, high };
@@ -223,28 +254,33 @@ export class Timings {
 
 	/** The usual pause between two runs of a story: its tests, and the orchestrator's own turns. */
 	gap(): number {
-		return this.ask("gap", [(row) => row.kind === GAP], (row) => row.ms, 1) ?? 0;
+		return this.ask("gap", [(row) => row.kind === GAP], (row) => row.ms, ENOUGH) ?? 0;
 	}
 }
 
 /** How long a running run still takes; undefined when there is nothing to say. */
 export function runLeft(run: SubagentRun, timings: Timings, now: number): TimeLeft | undefined {
 	if (run.status !== "running") return undefined;
-	const until = (low: number, high: number): TimeLeft => (high < -MINUTE ? "overdue" : { low: Math.max(0, low), high: Math.max(0, high) });
 	const estimate = run.estimates?.at(-1);
 	if (!estimate) {
 		const usual = timings.usual(run);
 		const spent = now - run.startedAt;
-		if (usual) return until(usual.low - spent, usual.high - spent);
+		if (usual) return usual.high - spent < -MINUTE ? "overdue" : { low: Math.max(0, usual.low - spent), high: Math.max(0, usual.high - spent) };
 		return run.turns < 10 ? "estimating" : undefined;
 	}
 	const prior = timings.pace(run);
-	if (run.turnAt === undefined || (prior === undefined && run.turns < ENOUGH)) return "estimating";
-	const spent = run.turnAt - run.startedAt;
-	const pace = prior === undefined ? spent / run.turns : (spent + PRIOR_TURNS * prior) / (run.turns + PRIOR_TURNS);
+	const own = usualTurn(run);
+	if (run.turnAt === undefined || own === undefined || (prior === undefined && run.turns < ENOUGH)) return "estimating";
+	const pace = prior === undefined ? own : (run.turns * own + PRIOR_TURNS * prior) / (run.turns + PRIOR_TURNS);
 	const factor = timings.factor(run);
-	const left = (turns: number) => (turns * factor - (run.turns - estimate.turn)) * pace - (now - (run.turnAt as number));
-	return until(left(estimate.min), left(estimate.max));
+	const allowed = run.turnLimit ? Math.max(0, run.turnLimit - run.turns) : Number.POSITIVE_INFINITY;
+	const turnsLeft = (said: number) => Math.min(said * factor - (run.turns - estimate.turn), allowed);
+	const [low, high] = [turnsLeft(estimate.min), turnsLeft(estimate.max)];
+	const inTurn = now - run.turnAt;
+	if (high < -1 || (high <= 0 && inTurn > GRACE)) return "overdue";
+	// The turn in progress counts down by one usual turn at most: a long one says nothing about the turns after it.
+	const time = (turns: number) => Math.max(0, turns * pace - Math.min(inTurn, pace));
+	return { low: time(low), high: time(high) };
 }
 
 /** `~15–25 min`, `~40 min–2 h`. */

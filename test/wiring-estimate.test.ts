@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
+import { SubagentManager } from "../extensions/pstack/runner.ts";
+import { PlainSandbox } from "../extensions/pstack/sandbox.ts";
 import { cores } from "../extensions/pstack/core.ts";
-import { dirs, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
+import { dirs, freshDirs, removeDirs, saveSmall, setup } from "./wiring-helpers.ts";
 
 beforeEach(freshDirs);
 after(removeDirs);
@@ -56,4 +58,60 @@ test("a new Pi starts from the kept history", async () => {
 	const w = setup();
 	await w.start();
 	assert.equal([...cores().values()].at(-1)?.timings?.step("code"), 60_000);
+});
+
+/** What the side panel and the tab bar draw, 200 columns wide. */
+async function drawn(prepare: (w: ReturnType<typeof setup>) => Promise<unknown>) {
+	const parts: { render(width: number): string[] }[] = [];
+	const tui = { showOverlay: (part: never) => (parts.push(part), { hide: () => {} }), requestRender: () => {}, terminal: { columns: 200, rows: 40 } };
+	const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text, inverse: (text: string) => text };
+	const w = setup(undefined, undefined, { ui: { setWidget: (_: string, factory?: (tui: unknown, theme: unknown) => unknown) => void factory?.(tui, theme) } });
+	await w.start();
+	await prepare(w);
+	w.manager.clearFinished();
+	const text = () => parts.slice(0, 2).map((part) => part.render(200).join("\n")).join("\n");
+	const shown = text();
+	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+	return shown;
+}
+
+test("the dashboard is given the time left of a task and of the epic, by the kept history", async () => {
+	mkdirSync(join(file(), ".."), { recursive: true });
+	const rows = [...Array(3)].flatMap(() => [{ kind: "step:code", turns: 3, ms: 600_000 }, { kind: "own:explore", turns: 3, ms: 1_500_000 }]);
+	writeFileSync(file(), rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+	const task = await drawn(async (w) => {
+		await w.tool("task", { description: "t", prompt: "p" });
+		Object.assign(w.manager.runs[0], { agent: "explore", startedAt: Date.now() });
+	});
+	assert.match(task, /~25 min left/);
+	freshDirs();
+	mkdirSync(join(file(), ".."), { recursive: true });
+	writeFileSync(file(), rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+	saveSmall({ stage: "code" });
+	assert.match(await drawn(async () => {}), /version-endpoint · wave 1\/1 · ~[\d.]+–[\d.]+ h left/);
+});
+
+test("a core kept from a pstack without the history gets one at the next session start", async () => {
+	const first = setup();
+	await first.start();
+	const core = [...cores().values()].at(-1);
+	assert.ok(core?.timings);
+	delete core.timings;
+	await setup(undefined, undefined, { manager: first.manager }).start();
+	assert.ok(core.timings);
+});
+
+test("a continued run is marked, with its epic and turn limit", async () => {
+	const seen = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 7, cost: 0 }) });
+	const sandbox = new PlainSandbox({} as never);
+	sandbox.launchPi = async () => {
+		throw new Error("not started");
+	};
+	const options = { label: "l", agent: "general", prompt: "p", cwd: ".", readonly: true, background: true, depth: 0, sandbox, sessionFile: "s.jsonl", record: { kind: "role" as const, epic: "e" } };
+	const whole = seen.start("a1", options);
+	assert.deepEqual([whole.continued, whole.epic, whole.turnLimit], [undefined, "e", 7]);
+	await whole.done;
+	const rest = seen.start("a1", { ...options, continueNote: "go on" });
+	assert.equal(rest.continued, true);
+	await rest.done;
 });
