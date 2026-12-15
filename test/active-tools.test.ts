@@ -64,6 +64,8 @@ for (const web of ["before", "after"] as const) {
 		const back = await requestTools(w, w.ctx);
 		for (const name of ["edit", "write", "web_enable"]) assert.ok(back.includes(name), name);
 		for (const name of SEARCH) assert.ok(!back.includes(name), name);
+		await w.command("orchestrator", "on");
+		assert.deepEqual(await turns(w), [MAIN, MAIN, MAIN], "from the first turn after it is on again");
 	});
 
 	test(`a helper without a persona has the search tools and no blocked web tool, with pi-web-access loaded ${web} pstack`, async () => {

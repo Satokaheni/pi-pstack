@@ -911,10 +911,12 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		const orchestrating = core?.orchestrator.mode && typeof core.orchestrator.restrictTools === "function" ? core.orchestrator : undefined;
 		if (helperTools || orchestrating) {
 			// Again, since a session_start handler after ours may have changed them: on some models pi-web-access leaves only a
-			// loader for its tools on. Pi puts an edit of selectedTools above what later handlers activate.
+			// loader for its tools on. Pi puts an edit of selectedTools above what later handlers activate, but sees one only
+			// when the list differs from the one it gave. Naming a tool twice always differs, and Pi drops the second.
 			if (helperTools) restrictHelper(helperTools);
 			else orchestrating?.restrictTools(pi);
-			event.systemPromptOptions.selectedTools = pi.getActiveTools();
+			const tools = pi.getActiveTools();
+			event.systemPromptOptions.selectedTools = [...tools, ...tools.slice(0, 1)];
 		}
 		const rules = modelRules();
 		const lines = [
