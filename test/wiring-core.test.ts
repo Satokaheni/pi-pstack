@@ -106,7 +106,8 @@ test("quit stops the runs and ends the core; the next start recovers from disk",
 	assert.equal(first.manager.runs[0].status, "stopped");
 	const second = setup();
 	await second.start();
-	assert.deepEqual(readState(state.slug).stories.s1.running, [], "a real start clears runs that died with the process");
+	const { running, cutOff, noResults } = readState(state.slug).stories.s1;
+	assert.deepEqual({ running, cutOff, noResults }, { running: ["a1"], cutOff: ["a1"], noResults: undefined }, "the recorded run waits on the user's choice");
 });
 
 // ---- orchestrator mode: the allowlist ----

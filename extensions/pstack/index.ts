@@ -137,8 +137,9 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 
 /**
  * For a worktree run in a container: when it ends, its branch is fetched into the host repo as pstack/<name>, through the
- * bundle flow. Returns what that adds to the run's report, and whether the branch got there. `fromHead` false: a run continued after a restart, whose start
- * was in the process that stopped; its bundle brings the whole branch, whose base the host has.
+ * bundle flow. Returns what that adds to the run's report, and whether the branch got there. `fromHead` false: a run
+ * continued after a restart, whose start was in the process that stopped; its bundle brings the whole branch, whose base
+ * the host has.
  */
 async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree, fromHead = true): Promise<() => Promise<BroughtBack>> {
 	// From the commit the tree started at, which the host has: the bundle holds only the run's own commits.
