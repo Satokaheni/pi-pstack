@@ -195,7 +195,7 @@ pstack saves each subagent's conversation, so a restart or a reload doesn't lose
 
 ### After Pi quits
 
-When Pi quits, a running subagent is cut off. It isn't dismissed. On the next start, pstack offers each cut-off subagent with three choices: continue, dismiss or later. A role whose story has moved past its step is offered only dismiss or later.
+When Pi quits, a running subagent is cut off. It isn't dismissed, and for an epic role the quit never counts as a failed run. On the next start, pstack offers each cut-off subagent with three choices: continue, dismiss or later. A role whose story has moved past its step is offered only dismiss or later.
 
 - Continue starts it again from its saved conversation, with the same id, model and environment.
 - Dismiss gives it up. For an epic role, the orchestrator is told, and it can start a fresh one.

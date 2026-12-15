@@ -112,6 +112,8 @@ Without a UI (headless or print mode), and in auto mode (`/auto on`), pstack nev
 
 **Rubber ducks are dismiss-only after a restart.** pstack keeps in memory which duck backs which question, and that link is gone after a restart, so a continued duck could not finish its job. Dismissing it lets the orchestrator ask the question again through its normal flow. (My call. A refresh, unlike a restart, keeps the link, so ducks are refreshed like other runs.)
 
+**A quit is not a result.** When Pi quits, the role runs it stops have no result: the epic keeps them in `running`, and neither a round nor a "no result" is counted for them.
+
 **Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss.
 
 **Isolated mode.** Continuing starts the session's container if it is not up. If the repo volume or the worktree in it is gone, the run cannot continue: pstack says so and offers dismiss.

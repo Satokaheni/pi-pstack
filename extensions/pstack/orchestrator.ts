@@ -1122,8 +1122,15 @@ export class Orchestrator {
 
 	// ---- results and effects ----
 
-	/** Records a role run's result and applies the effects. Undefined when nothing needs reporting (a dropped story's run). */
+	/**
+	 * Records a role run's result and applies the effects. Undefined when nothing needs reporting: a dropped story's run, or
+	 * one Pi's quit cut off, which has no result. The epic keeps listing that one, and the next start offers it.
+	 */
 	private async onExit(run: SubagentRun): Promise<string[] | undefined> {
+		if (run.endReason === "quit") {
+			this.roleRuns.delete(run.id);
+			return undefined;
+		}
 		const meta = this.roleRuns.get(run.id);
 		if (!meta || !this.epic) {
 			this.roleRuns.delete(run.id);
