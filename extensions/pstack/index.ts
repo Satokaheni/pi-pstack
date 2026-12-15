@@ -44,12 +44,12 @@ import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
-import { checkoutProblem, type FollowUp, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
+import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
 import { type RunRecord, savesRuns } from "./runs.ts";
-import { isSandboxPaused, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
+import { isSandboxPaused, notBroughtBack, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
 import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
 import { ensureExcluded, mainCheckoutRoot } from "./store.ts";
@@ -137,10 +137,10 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 
 /**
  * For a worktree run in a container: when it ends, its branch is fetched into the host repo as pstack/<name>, through the
- * bundle flow. Returns what that adds to the run's report. `fromHead` false: a run continued after a restart, whose start
+ * bundle flow. Returns what that adds to the run's report, and whether the branch got there. `fromHead` false: a run continued after a restart, whose start
  * was in the process that stopped; its bundle brings the whole branch, whose base the host has.
  */
-async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree, fromHead = true): Promise<() => Promise<string[]>> {
+async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree, fromHead = true): Promise<() => Promise<BroughtBack>> {
 	// From the commit the tree started at, which the host has: the bundle holds only the run's own commits.
 	const head = fromHead ? await sandbox.git(["rev-parse", "HEAD"], tree.dir).catch(() => undefined) : undefined;
 	const since = head && !head.error && SHA.test(head.stdout.trim()) ? head.stdout.trim() : undefined;
@@ -151,14 +151,14 @@ async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree, fromH
 			if (count && !count.error && count.stdout.trim() === "0") {
 				const status = await sandbox.git(["status", "--porcelain"], tree.dir);
 				const dirty = !status.error && status.stdout.trim() !== "";
-				return [`Branch ${tree.branch} made no commits, so there is nothing to bring to the host repo.${dirty ? ` Its uncommitted edits stay in the container's volume at ${tree.dir}.` : ""}`];
+				return { back: true, lines: [`Branch ${tree.branch} made no commits, so there is nothing to bring to the host repo.${dirty ? ` Its uncommitted edits stay in the container's volume at ${tree.dir}.` : ""}`] };
 			}
 			await sandbox.exportBranch(mainRoot, tree, since);
-			return [`Branch ${tree.branch} is in the host repo.`];
+			return { back: true, lines: [`Branch ${tree.branch} is in the host repo.`] };
 		} catch (error) {
 			const where = `it is in the container's volume at ${tree.dir}`;
-			if (isSandboxPaused(error)) return [`${error.message}. Branch ${tree.branch} was not brought to the host repo; ${where}.`];
-			return [`Could not bring branch ${tree.branch} to the host repo: ${errorText(error)}. ${where[0].toUpperCase()}${where.slice(1)}.`];
+			if (isSandboxPaused(error)) return { back: false, lines: [`${error.message}. Branch ${tree.branch} was not brought to the host repo; ${where}.`] };
+			return { back: false, lines: [`Could not bring branch ${tree.branch} to the host repo: ${errorText(error)}. ${where[0].toUpperCase()}${where.slice(1)}.`] };
 		}
 	};
 }
@@ -183,7 +183,7 @@ export async function inPlaceRun(
 	cwd: string,
 	id: string,
 	continued?: InPlaceRecord,
-): Promise<{ runCwd: string; sandboxRunId: string; bringBack: () => Promise<string[]> }> {
+): Promise<{ runCwd: string; sandboxRunId: string; bringBack: () => Promise<BroughtBack> }> {
 	const start = sandbox.startInPlace?.bind(sandbox);
 	const finish = sandbox.finishInPlace?.bind(sandbox);
 	if (!start || !finish) throw new Error(OLD_SANDBOX_REASON);
@@ -204,34 +204,35 @@ export async function inPlaceRun(
 	}
 	const bringBack = async () => {
 		try {
-			return await finish(root, runId);
+			const lines = await finish(root, runId);
+			return { back: !lines.some((line) => line.startsWith(notBroughtBack(runId))), lines };
 		} catch (error) {
-			if (isSandboxPaused(error)) return [error.message];
-			return [`Could not bring run ${runId}'s changes back: ${errorText(error)}. Its work is in the volume at /work/runs/${runId}.`];
+			if (isSandboxPaused(error)) return { back: false, lines: [error.message] };
+			return { back: false, lines: [`${notBroughtBack(runId)}: ${errorText(error)}. Its work is in the volume at /work/runs/${runId}.`] };
 		}
 	};
 	return { runCwd, sandboxRunId: runId, bringBack };
 }
 
-/** A run's report, with what came back to the host once it ended (done, failed or stopped). */
-async function reportWith(finished: SubagentRun, bringBack?: () => Promise<string[]>): Promise<string> {
-	return [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");
+/** A run's report, with what came back to the host once it ended (done, failed or stopped); its record then says so. */
+async function reportWith(core: Core | undefined, finished: SubagentRun, bringBack?: () => Promise<BroughtBack>): Promise<string> {
+	if (!bringBack) return report(finished);
+	const { lines, back } = await bringBack();
+	// A core made by an older pstack (before a /reload) records no work that is still coming back.
+	if (back) core?.resume?.broughtBack?.(finished.id);
+	return [report(finished), "", ...lines].join("\n");
 }
 
-/** Background runs whose report is not made yet: until it is, a container run's work may still be coming back. */
-const reporting = new WeakSet<SubagentRun>();
+/** Shows a subagent's report in whichever session is live now. */
+function sendReport(link: PiLink | undefined, id: string, content: string): void {
+	link?.call("a subagent report", (live) =>
+		live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id } }, { triggerTurn: true, deliverAs: "followUp" }),
+	);
+}
 
 /** A background run's report goes to whichever session is live when it ends. */
-function reportWhenDone(link: PiLink | undefined, run: SubagentRun, bringBack?: () => Promise<string[]>): void {
-	reporting.add(run);
-	void run.done
-		.then((finished) => reportWith(finished, bringBack))
-		.finally(() => reporting.delete(run))
-		.then((content) => {
-			link?.call("a subagent report", (live) =>
-				live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id: run.id } }, { triggerTurn: true, deliverAs: "followUp" }),
-			);
-		});
+function reportWhenDone(core: Core | undefined, run: SubagentRun, bringBack?: () => Promise<BroughtBack>): void {
+	void run.done.then((finished) => reportWith(core, finished, bringBack)).then((content) => sendReport(core?.link, run.id, content));
 }
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
@@ -435,7 +436,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		if (keyless) return why(keyless);
 		const worktree = record.worktree && record.branch ? { branch: record.branch, dir: record.worktree } : undefined;
 		let runCwd = record.cwd;
-		let bringBack: (() => Promise<string[]>) | undefined;
+		let bringBack: (() => Promise<BroughtBack>) | undefined;
 		if (record.sandboxRunId) {
 			const { sandboxRunId, sandboxStart, checkout } = record;
 			if (!sandboxStart || !checkout) return why("its start or checkout in the container is not recorded");
@@ -479,29 +480,37 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		} catch (error) {
 			return why(errorText(error));
 		}
-		reportWhenDone(made.link, run, bringBack);
+		reportWhenDone(made, run, bringBack);
 		return undefined;
 	};
 
 	/**
-	 * Before an own container in-place run is dismissed, brings its work back to the checkout it applies to, once that
-	 * recorded checkout is checked. Report lines; one that did not apply says the work stays in the volume until pruned.
+	 * Brings an own container run's work back from its record alone (its Pi has stopped, or the user dismisses it): an
+	 * in-place run's changes to the checkout they apply to, once that recorded checkout is checked, or a worktree run's
+	 * branch, once the record names the tree and branch pstack made for that run. Work that is not back stays in the volume.
 	 */
-	const bringBackOwn = async (made: Core, root: string, record: RunRecord): Promise<string[]> => {
-		const runId = record.sandboxRunId as string;
-		const stays = `Its work stays in /work/runs/${runId} until it is pruned.`;
-		const notBack = (why: string) => [`Run ${record.id}'s work was not brought back: ${why.replace(/\.$/, "")}. ${stays}`];
-		const sandbox = await ownSandbox(made.orchestrator);
-		if (typeof sandbox === "string") return notBack(sandbox);
-		if (sandbox.mode !== "container") return notBack("this session runs agents on the host");
-		const { sandboxStart, checkout } = record;
-		if (!sandboxStart || !checkout) return notBack("its start or checkout in the container is not recorded");
-		const bad = await checkoutProblem(root, checkout, deps.exec);
-		if (bad) return notBack(bad);
+	const bringBackOwn = async (made: Core, root: string, record: RunRecord): Promise<BroughtBack> => {
+		const { sandboxRunId, sandboxStart, checkout, worktree, branch } = record;
+		const stays = `Its work stays in the container's volume${sandboxRunId ? ` at /work/runs/${sandboxRunId}` : ""}, and pstack tries again when this conversation is next opened, or at /resume-agents.`;
+		const notBack = (why: string) => ({ back: false, lines: [`Run ${record.id}'s work was not brought back: ${why.replace(/\.$/, "")}. ${stays}`] });
 		try {
-			const { bringBack } = await inPlaceRun(sandbox, sandbox.mainRoot ?? root, record.cwd, record.id, { sandboxRunId: runId, sandboxStart, checkout });
-			const lines = await bringBack();
-			return lines.some((line) => line.startsWith("Applied ") || line.endsWith(" changed no files.")) ? lines : [...lines, stays];
+			const sandbox = await ownSandbox(made.orchestrator);
+			if (typeof sandbox === "string") return notBack(sandbox);
+			if (sandbox.mode !== "container") return notBack("this session runs agents on the host");
+			const mainRoot = sandbox.mainRoot ?? root;
+			let bringBack: () => Promise<BroughtBack>;
+			if (sandboxRunId) {
+				if (!sandboxStart || !checkout) return notBack("its start or checkout in the container is not recorded");
+				const bad = await checkoutProblem(root, checkout, deps.exec);
+				if (bad) return notBack(bad);
+				({ bringBack } = await inPlaceRun(sandbox, mainRoot, record.cwd, record.id, { sandboxRunId, sandboxStart, checkout }));
+			} else {
+				const name = /^\/work\/trees\/([a-z0-9-]+)$/.exec(worktree ?? "")?.[1];
+				if (!worktree || !branch || !name?.endsWith(`-${record.id}`) || branch !== `pstack/${name}` || !inContainer(record)) return notBack("its recorded worktree and branch are not the ones pstack makes for it");
+				bringBack = await exportOnEnd(sandbox, mainRoot, { branch, dir: worktree }, false);
+			}
+			const { lines, back } = await bringBack();
+			return { back, lines: back ? lines : [...lines, stays] };
 		} catch (error) {
 			return notBack(errorText(error));
 		}
@@ -545,6 +554,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				roles: orchestrator,
 				continueOwn: (record, claim, followUp) => continueOwn(made, root, record, claim, followUp),
 				bringBackOwn: (record) => bringBackOwn(made, root, record),
+				report: (id, content) => sendReport(link, id, content),
 				exec: deps.exec,
 				log: (line) => link.log(line),
 			});
@@ -878,9 +888,6 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			if (FOLLOW_UP_UNSET.some((key) => params[key] !== undefined)) return why("a follow-up keeps the run's agent, model and folder; give only followUp, description and prompt");
 			const resume = core?.resume;
 			if (!resume) return why(`no run ${id}`);
-			// Its record says finished as soon as it ends; its report, and a container run's work, may still be on the way.
-			const earlier = core?.manager.get(id);
-			if (earlier && reporting.has(earlier)) return why(`${id} is still running`);
 			const sent = await resume.followUp(id, ctx.sessionManager.getSessionId(), params.prompt, params.description);
 			if ("refused" in sent) return sent.refused;
 			return `Sent the follow-up to subagent ${id} "${sent.label}". Its answer arrives as a message when it finishes.`;
@@ -976,7 +983,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				let worktree: { branch: string; dir: string } | undefined;
 				// Where the run works, and in a container what brings its work to the host when it ends: report lines.
 				let runCwd = cwd;
-				let bringBack: (() => Promise<string[]>) | undefined;
+				let bringBack: (() => Promise<BroughtBack>) | undefined;
 				let sandboxRunId: string | undefined;
 				if (params.worktree) {
 					try {
@@ -1029,7 +1036,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 
 				if (background) {
 					// Background runs exist only in the main session: the report goes to whichever session is live then.
-					reportWhenDone(core?.link, run, bringBack);
+					reportWhenDone(core, run, bringBack);
 					const where = worktree
 						? ` in worktree ${worktree.dir} on branch ${worktree.branch}`
 						: bringBack
@@ -1043,9 +1050,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 
 				const onAbort = () => manager.stop(id);
 				signal?.addEventListener("abort", onAbort, { once: true });
+				// The session may be gone by the time the run ends, and `core` with it.
+				const startedIn = core;
 				const finished = await run.done;
 				signal?.removeEventListener("abort", onAbort);
-				return text(await reportWith(finished, bringBack));
+				return text(await reportWith(startedIn, finished, bringBack));
 			},
 		});
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import type { Owner } from "../extensions/pstack/owners.ts";
 import {
+	claimBringBack,
 	claimRun,
 	cutOff,
 	hostSessionFile,
@@ -248,6 +249,34 @@ test("loadRuns keeps sandboxRunId a3-0123abcd on record a3 and drops a3-xyz or a
 		],
 	);
 	assert.ok(!("sandboxRunId" in runs[1]));
+});
+
+test("loadRuns keeps bringBackPending only when it is true; any other value drops the field, not the record", () => {
+	writeRuns([record("a1", { state: "finished", bringBackPending: true }), ...[false, "yes", 1, null].map((v, i) => ({ ...record(`b${i}`), bringBackPending: v }))]);
+	const { runs, dropped } = loadRuns(root, agents);
+	assert.deepEqual(dropped, []);
+	assert.deepEqual(runs.map((r) => ["bringBackPending" in r, r.bringBackPending]), [[true, true], ...Array(4).fill([false, undefined])]);
+});
+
+test("prune never removes a record whose work has not come back", () => {
+	const old = { endedAt: now - 30 * DAY };
+	const runs = [record("a1", { state: "finished", ...old, bringBackPending: true }), record("a2", { state: "dismissed", ...old, bringBackPending: true }), record("a3", { state: "finished", ...old })];
+	assert.deepEqual(prune(runs, now, () => true).remove.map((r) => r.id), ["a3"]);
+});
+
+test("claimBringBack takes only this conversation's ended run under a window that is gone, and only once", () => {
+	const waiting = { state: "finished", origin: "conv-1", bringBackPending: true } as const;
+	writeRuns([
+		record("a1", waiting),
+		record("a2", { ...waiting, owner: live }),
+		record("a3", { ...waiting, origin: "conv-2" }),
+		record("a4", { ...waiting, bringBackPending: undefined }),
+		record("a5", { ...waiting, state: "cut-off" }),
+	]);
+	const alive = (o: Owner): boolean => o.instance !== dead.instance;
+	const claim = (id: string) => claimBringBack(root, agents, id, "conv-1", me, alive);
+	assert.deepEqual(claim("a1")?.owner, me);
+	for (const id of ["a1", "a2", "a3", "a4", "a5", "a9"]) assert.equal(claim(id), undefined, id);
 });
 
 test("loadRuns keeps a 40-hex sandboxStart and drops any other", () => {

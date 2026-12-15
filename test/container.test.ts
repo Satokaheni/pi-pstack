@@ -1493,6 +1493,20 @@ test("untracked files over the export limits stop an in-place start, saying whic
 	}
 });
 
+test("two finishes of one in-place run never overlap, and the second brings nothing twice", async () => {
+	const s = inPlace();
+	try {
+		await s.sandbox.startInPlace(s.repo, s.repo, "a1-1111");
+		writeFileSync(join(s.tree("a1-1111"), "b.txt"), "bee\n");
+		assert.deepEqual(await Promise.all([s.sandbox.finishInPlace(s.repo, "a1-1111"), s.sandbox.finishInPlace(s.repo, "a1-1111")]), [
+			[`Applied run a1-1111's changes to ${s.repo} (1 file).`],
+			["Run a1-1111 changed no files."],
+		]);
+	} finally {
+		s.done();
+	}
+});
+
 test("a run's tree comes back as a commit on its start, and the host applies the patch it makes from the two trees", async () => {
 	const s = inPlace();
 	try {

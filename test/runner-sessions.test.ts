@@ -308,7 +308,7 @@ test("a new in-place run gets a fresh sandbox run id and starts its tree", async
 	assert.match(place.sandboxRunId, /^a1-[0-9a-f]{8}$/);
 	assert.equal(place.runCwd, `/work/runs/${place.sandboxRunId}/sub`);
 	assert.deepEqual(calls, [`start ${place.sandboxRunId}`]);
-	assert.deepEqual(await place.bringBack(), [`Applied run ${place.sandboxRunId}'s changes.`]);
+	assert.deepEqual(await place.bringBack(), { back: true, lines: [`Applied run ${place.sandboxRunId}'s changes.`] });
 });
 
 test("a fake container with no start for a run refuses its finish, as a new process does", async () => {
@@ -322,7 +322,7 @@ test("a continued in-place run in a new process adopts its record, reuses its tr
 	assert.equal(place.sandboxRunId, "a1-0123abcd");
 	assert.equal(place.runCwd, "/work/runs/a1-0123abcd/sub");
 	assert.deepEqual(calls, ["adopt a1-0123abcd"], "startInPlace would delete the run's refs");
-	assert.deepEqual(await place.bringBack(), ["Applied run a1-0123abcd's changes."]);
+	assert.deepEqual(await place.bringBack(), { back: true, lines: ["Applied run a1-0123abcd's changes."] });
 	assert.deepEqual(calls, ["adopt a1-0123abcd", `finish a1-0123abcd from ${START} into /host/wt`], "from the recorded start, into the recorded checkout");
 	// The recorded cwd must be in that run's own tree.
 	await assert.rejects(inPlaceRun(inPlaceContainer(calls).sandbox, "/host/repo", "/work/runs/a2-0123abcd", "a1", RECORD), /not in run a1-0123abcd's tree/);

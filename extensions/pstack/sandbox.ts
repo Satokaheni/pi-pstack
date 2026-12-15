@@ -26,6 +26,12 @@ export interface Tree {
 	dir: string;
 }
 
+/**
+ * How finishInPlace's report starts when the run's work did not reach the host: it is still only in the volume. Anything
+ * else it reports is final: applied, merged with conflict markers, nothing changed, or refused and kept in the host's repo.
+ */
+export const notBroughtBack = (runId: string): string => `Could not bring run ${runId}'s changes back`;
+
 export interface PiLaunch {
 	command: string;
 	args: string[];
@@ -64,7 +70,8 @@ export interface Sandbox {
 	startInPlace?(mainRoot: string, cwd: string, id: string): Promise<string>;
 	/**
 	 * A container's own: that run's changes since `start` (default: its start, or its last applied finish) applied to the
-	 * checkout as a patch the host makes from git trees. Returns report lines.
+	 * checkout as a patch the host makes from git trees. Returns report lines (see notBroughtBack). Two finishes of one run
+	 * go one after the other.
 	 */
 	finishInPlace?(mainRoot: string, runId: string, start?: string): Promise<string[]>;
 	/** A container's own: the commit that run's next finish diffs against. */

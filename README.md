@@ -198,7 +198,7 @@ pstack saves each subagent's conversation, so a restart or a reload doesn't lose
 When Pi quits, a running subagent is cut off. It isn't dismissed, and for an epic role the quit never counts as a failed run. On the next start, pstack offers each cut-off subagent with three choices: continue, dismiss or later. A role whose story has moved past its step is offered only dismiss or later.
 
 - Continue starts it again from its saved conversation, with the same id, model and environment.
-- Dismiss gives it up. For an epic role, the orchestrator is told, and it can start a fresh one.
+- Dismiss gives it up. For an epic role, the orchestrator is told, and it can start a fresh one. An own container run's edits come back to your checkout first.
 - Later leaves it cut off. Esc means later.
 
 Nothing is continued automatically. Only the window that drives the epic is offered its roles. Your own runs (not epic roles) are offered only in the conversation that started them.
@@ -207,11 +207,13 @@ A story waits on its cut-off role. Its next steps say `waiting on your choice fo
 
 With no UI, or in auto mode, epic roles are dismissed so the epic keeps moving. Own runs stay cut off. Cut-off rubber ducks are always dismissed at startup, because their question is gone.
 
+If Pi quits after one of your own container runs ended but before its work reached your repo, pstack finishes that when you next open the conversation in a container session, and the result arrives as a report. If it fails, pstack says why and tries again the next time, or at `/resume-agents`. Until then the work stays in the container's volume, and it is never pruned.
+
 If `runs.json` or a role file can't be read, pstack dismisses nothing and warns you. Repair the file or delete it, then run `/resume-agents`.
 
 ### Follow-ups
 
-The main session can send a message to a subagent it started once that subagent has finished. It calls `task` with `followUp` set to the run's id and the message as `prompt`. The subagent continues its saved conversation under the same id, with the same agent, model, folder and place (host or container), and its answer arrives as a new report. A container run brings back only what changed since its last report. Only the conversation that started a run can follow it up. A running subagent can't take a follow-up, and neither can an epic role, a rubber duck, or a run that was cut off (use `/resume-agents`) or dismissed. Subagents can't send follow-ups.
+The main session can send a message to a subagent it started once that subagent has finished. It calls `task` with `followUp` set to the run's id and the message as `prompt`. The subagent continues its saved conversation under the same id, with the same agent, model, folder and place (host or container), and its answer arrives as a new report. A container run brings back only what changed since its last report. Only the conversation that started a run can follow it up. A running subagent can't take a follow-up, and one whose work is still coming back to your repo counts as running. Neither can an epic role, a rubber duck, or a run that was cut off (use `/resume-agents`) or dismissed. Subagents can't send follow-ups.
 
 ### Commands
 

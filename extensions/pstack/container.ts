@@ -10,7 +10,7 @@ import { type CommandResult, MAX_OUTPUT, runTool, type ToolOutput } from "./mech
 import { probeStatus } from "./probe.ts";
 import { slugify } from "./runner.ts";
 import { SANDBOX_SESSIONS_DIR } from "./runs.ts";
-import { isSandboxPaused, killLocal, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
+import { isSandboxPaused, killLocal, notBroughtBack, type PiLaunch, pathUnder, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
 import { epicDir } from "./store.ts";
 
 export interface ContainerConfig {
@@ -377,6 +377,8 @@ export class ContainerSandbox implements Sandbox {
 	private readonly starts = new Map<string, string>();
 	/** Each in-place run's host checkout, by run id: the main checkout, or the session's linked worktree. Its result applies there. */
 	private readonly checkouts = new Map<string, string>();
+	/** The finish under way for each in-place run, by run id. It is here, and not in the module, so that a /reload keeps it. */
+	private readonly finishing = new Map<string, Promise<string[]>>();
 
 	constructor(
 		private readonly c: ContainerConfig,
@@ -936,14 +938,30 @@ export class ContainerSandbox implements Sandbox {
 	 * it must equal the host's record: storage the agent can write never picks the diff base after the first finish.
 	 * When the host cannot write the record, memory stays at the old start too, and the line says so. startInPlace
 	 * deletes an old record for its id, so a reused run id starts afresh.
+	 *
+	 * Two finishes of one run go one after the other, so the second diffs from where the first left off.
 	 */
 	async finishInPlace(mainRoot: string, runId: string, start?: string): Promise<string[]> {
 		checkRunId(runId);
+		const earlier = this.finishing.get(runId);
+		const turn = (async () => {
+			await earlier?.catch(() => undefined);
+			return this.finishOnce(mainRoot, runId, start);
+		})();
+		this.finishing.set(runId, turn);
+		try {
+			return await turn;
+		} finally {
+			if (this.finishing.get(runId) === turn) this.finishing.delete(runId);
+		}
+	}
+
+	private async finishOnce(mainRoot: string, runId: string, start?: string): Promise<string[]> {
 		// The checkout the run started from: a linked worktree's result applies there. Its refs are the main repo's.
 		const checkout = this.checkouts.get(runId) ?? mainRoot;
 		const dir = `${RUNS}/${runId}`;
 		const where = `Its work is in the volume at ${dir}.`;
-		const notBack = (why: string) => [`Could not bring run ${runId}'s changes back: ${why}. ${where}`];
+		const notBack = (why: string) => [`${notBroughtBack(runId)}: ${why}. ${where}`];
 		const resultRef = `refs/pstack/result/${runId}`;
 		const hostRef = `refs/pstack/unapplied/${runId}`;
 		const appliedRef = `refs/pstack/runs/${runId}`;

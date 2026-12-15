@@ -1765,7 +1765,7 @@ test("in a container session the duck and own tasks on a provider with no API ke
 const GONE = { instance: "gone", pid: 2_000_000_000 };
 const RUN_KEY = "a3-0123abcd";
 const runsFile = (): string => join(dirs.repo, ".pi", "pstack", "runs.json");
-const records = (): { id: string; state: string }[] => (existsSync(runsFile()) ? JSON.parse(readFileSync(runsFile(), "utf8")) : []);
+const records = (): { id: string; state: string; bringBackPending?: true }[] => (existsSync(runsFile()) ? JSON.parse(readFileSync(runsFile(), "utf8")) : []);
 
 /** An own in-place run in the container, cut off when its Pi stopped. */
 function cutOffContainerRun(over: Record<string, unknown> = {}): void {
@@ -1817,14 +1817,15 @@ test("dismissing a cut-off own container run brings its work back first", async 
 	assert.equal(w.manager.started.length, 0);
 });
 
-test("a refused bring-back still dismisses the run, and says its work stays in the volume until it is pruned", async () => {
+test("a failed bring-back still dismisses the run, says its work stays in the volume, and keeps it to be tried again", async () => {
 	cutOffContainerRun();
 	const container = new FakeContainer();
 	container.finishPaused = true;
 	const w = await containerSession(container, ["Dismiss"]);
 	assert.deepEqual(container.calls, [`finish in place ${RUN_KEY}`]);
-	assert.ok(w.calls.notes.some((n) => n.includes(`Its work stays in /work/runs/${RUN_KEY} until it is pruned.`)), w.calls.notes.join("\n"));
+	assert.ok(w.calls.notes.some((n) => n.includes(`Its work stays in the container's volume at /work/runs/${RUN_KEY}, and pstack tries again`)), w.calls.notes.join("\n"));
 	assert.equal(records()[0].state, "dismissed");
+	assert.equal(records()[0].bringBackPending, true);
 });
 
 test("continuing an own container run works in its own tree from its recorded start, and brings its work back when it ends", async () => {

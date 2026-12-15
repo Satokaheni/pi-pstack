@@ -9,16 +9,21 @@ import type { ToolOutput } from "./mechanics.ts";
 import { type Owner, ownerAlive, pidAlive } from "./owners.ts";
 import type { RunJournal, SpawnOptions, SubagentRun } from "./runner.ts";
 import {
+	awaitsBringBack,
 	canFollowUp,
+	claimBringBack,
+	claimDismissal,
 	claimFollowUp,
 	claimRun,
 	cutOff,
 	loadRuns,
 	prune,
 	type RecordState,
+	releaseBringBack,
 	releaseFollowUp,
 	type RunRecord,
 	SANDBOX_SESSIONS_DIR,
+	settleBringBack,
 	unreadableRuns,
 	updateReadableRuns,
 } from "./runs.ts";
@@ -92,14 +97,17 @@ export function inContainer(run: RunRecord): boolean {
 	return run.sandboxRunId !== undefined || path.posix.dirname(run.sessionFile) === SANDBOX_SESSIONS_DIR;
 }
 
+/** A run whose work pstack brings from the container's volume to the host when it ends: an own run that edits in place, or in a worktree. */
+const bringsWorkBack = (run: RunRecord): boolean => run.kind === "own" && (run.sandboxRunId !== undefined || (run.worktree !== undefined && inContainer(run)));
+
 /** What the record's state becomes when the run ends: Pi quitting cuts it off; only an explicit stop dismisses it. */
 const endState = (run: SubagentRun): RecordState => (run.endReason === "quit" ? "cut-off" : run.endReason === "stopped" ? "dismissed" : "finished");
 
 /**
  * Keeps each saved run's record in `<mainRoot>/.pi/pstack/runs.json`: added when it starts, its last tool as it works,
- * and its state when it ends. `knownAgents` is read at each write: a record of an agent it does not name is dropped. A
- * runs.json that is there and cannot be read is never written over (the write throws, and the runner logs it), so the
- * cut-off records it holds are not lost.
+ * and its state when it ends, with bringBackPending when its work has yet to reach the host. `knownAgents` is read at each
+ * write: a record of an agent it does not name is dropped. A runs.json that is there and cannot be read is never written
+ * over (the write throws, and the runner logs it), so the cut-off records it holds are not lost.
  */
 export function recordJournal(mainRoot: string, owner: Owner, knownAgents: () => Set<string>, now: () => number = Date.now): RunJournal {
 	const change = (id: string, edit: (r: RunRecord) => RunRecord) => updateReadableRuns(mainRoot, knownAgents(), (runs) => runs.map((r) => (r.id === id ? edit(r) : r)));
@@ -135,9 +143,9 @@ export function recordJournal(mainRoot: string, owner: Owner, knownAgents: () =>
 			};
 			for (const key of Object.keys(fresh) as (keyof RunRecord)[]) if (fresh[key] === undefined) delete fresh[key];
 			updateReadableRuns(mainRoot, knownAgents(), (runs) => {
-				// A continued run keeps its first start and what its new start does not say.
+				// A continued run keeps its first start and what its new start does not say. Its next end brings back what its last one did not.
 				const earlier = runs.find((r) => r.id === run.id);
-				const { endedAt: _ended, ...kept } = earlier ?? ({} as Partial<RunRecord>);
+				const { endedAt: _ended, bringBackPending: _pending, ...kept } = earlier ?? ({} as Partial<RunRecord>);
 				const next: RunRecord = { ...kept, ...fresh, startedAt: earlier?.startedAt ?? fresh.startedAt };
 				return earlier ? runs.map((r) => (r === earlier ? next : r)) : [...runs, next];
 			});
@@ -146,7 +154,8 @@ export function recordJournal(mainRoot: string, owner: Owner, knownAgents: () =>
 			change(run.id, (r) => ({ ...r, lastActivity: now(), ...(run.activity ? { lastTool: run.activity } : {}) }));
 		},
 		ended(run: SubagentRun): void {
-			change(run.id, (r) => ({ ...r, state: endState(run), endedAt: run.endedAt ?? now() }));
+			const state = endState(run);
+			change(run.id, (r) => ({ ...r, state, endedAt: run.endedAt ?? now(), ...(state !== "cut-off" && bringsWorkBack(r) ? { bringBackPending: true } : {}) }));
 		},
 	};
 }
@@ -215,6 +224,12 @@ export interface RoleSide {
 	dismissRoles(ids: string[]): { notes: string[]; saved: boolean };
 }
 
+/** What bringing a container run's work to the host reported. `back` false: the work is still only in the volume. */
+export interface BroughtBack {
+	lines: string[];
+	back: boolean;
+}
+
 export interface ResumeDeps {
 	mainRoot: string;
 	owner: Owner;
@@ -229,8 +244,10 @@ export interface ResumeDeps {
 	 * it cannot. With `followUp`, its note is the run's only prompt and its label names the run.
 	 */
 	continueOwn(record: RunRecord, claim: () => boolean | string, followUp?: FollowUp): Promise<string | undefined>;
-	/** Brings an own container run's work back to the checkout before it is dismissed: report lines. */
-	bringBackOwn(record: RunRecord): Promise<string[]>;
+	/** Brings an own container run's work back to the host, once its record is checked. Never rejects. */
+	bringBackOwn(record: RunRecord): Promise<BroughtBack>;
+	/** Shows a message in the conversation, as a background run's report. */
+	report(id: string, content: string): void;
 	exec: (file: string, args: string[], cwd: string) => Promise<ToolOutput>;
 	log: (line: string) => void;
 	alive?: (o: Owner) => boolean;
@@ -348,6 +365,56 @@ export class Resume {
 		return { refused: failed };
 	}
 
+	/** The run's work has reached the host. Never throws: a record that cannot say so only has the work brought back again. */
+	broughtBack(id: string): void {
+		try {
+			settleBringBack(this.deps.mainRoot, this.deps.knownAgents(), id);
+		} catch (error) {
+			this.deps.log(`pstack could not record that run ${id}'s work came back: ${errorText(error)}`);
+		}
+	}
+
+	/** Brings back the work of a run this window took for that. One that fails goes back to its `earlier` owner, to be tried again. */
+	private async bringBack(taken: RunRecord, earlier: Owner): Promise<BroughtBack> {
+		const result = await this.deps.bringBackOwn(taken);
+		if (result.back) this.broughtBack(taken.id);
+		else {
+			try {
+				releaseBringBack(this.deps.mainRoot, this.deps.knownAgents(), taken.id, this.deps.owner, earlier);
+			} catch (error) {
+				// Still pending under this window, so the next start tries again.
+				this.deps.log(`pstack could not hand back run ${taken.id}'s record: ${errorText(error)}`);
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * Brings back the work of this conversation's runs that ended just before their Pi stopped, in a container session (the
+	 * work is in the container's volume). Each reports as a background run does. One that fails waits for the next try.
+	 */
+	private async finishBringBacks(ui: Ui | undefined, sessionId: string): Promise<void> {
+		const read = this.read();
+		if ("problem" in read) return;
+		const waiting = read.runs.filter((r) => awaitsBringBack(r, sessionId, this.alive));
+		if (waiting.length === 0) return;
+		const sandbox = await this.deps.ownSandbox();
+		if (typeof sandbox === "string" || sandbox.mode !== "container") return;
+		const { mainRoot, owner } = this.deps;
+		for (const run of waiting) {
+			const taken = claimBringBack(mainRoot, this.deps.knownAgents(), run.id, sessionId, owner, this.alive);
+			if (!taken) continue;
+			const { lines, back } = await this.bringBack(taken, run.owner);
+			if (back) {
+				const ask = run.state === "finished" ? " Its report was not shown; to ask it for one, call task with followUp." : "";
+				this.deps.report(run.id, [`Subagent ${run.id} "${run.label}" (${run.agent}) had ended when Pi quit, before its work came back. pstack has now finished that.${ask}`, "", ...lines].join("\n"));
+			} else {
+				this.deps.log(lines.join(" "));
+				ui?.notify(lines.join("\n"), "warning");
+			}
+		}
+	}
+
 	/** The first session start of the process: once the session's sandbox is chosen, prunes the record, then offers. */
 	startup(ui: Ui | undefined, sessionId: string): Promise<number | undefined> {
 		return this.serial(async () => {
@@ -408,6 +475,7 @@ export class Resume {
 
 	private async offerNow(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number | undefined> {
 		const { roles } = this.deps;
+		if (scope.own) await this.finishBringBacks(ui, sessionId);
 		const read = this.read();
 		if ("problem" in read) {
 			// Fail closed: nothing is dismissed or pruned, and the epic keeps waiting on the runs it lists.
@@ -479,16 +547,19 @@ export class Resume {
 	private async dismiss(ui: Ui, run: RunRecord): Promise<void> {
 		if (run.kind === "role") {
 			const { notes, saved } = this.deps.roles.dismissRoles([run.id]);
-			if (!saved) {
-				ui.notify(notes.join("\n"), "warning");
-				return;
-			}
-		} else if (run.sandboxRunId) {
-			// Its work comes back to the checkout first, instead of waiting in the volume to be pruned.
-			const lines = await this.deps.bringBackOwn(run);
-			if (lines.length > 0) ui.notify(lines.join("\n"), lines.some((l) => l.startsWith("Applied ")) ? "info" : "warning");
+			if (saved) this.markDismissed([run.id]);
+			else ui.notify(notes.join("\n"), "warning");
+			return;
 		}
-		this.markDismissed([run.id]);
+		// Taken before its work comes back: nothing is applied for a run another window continued while the user chose.
+		const taken = claimDismissal(this.deps.mainRoot, this.deps.knownAgents(), run.id, this.deps.owner, this.alive, this.now());
+		if (!taken) {
+			ui.notify(`pstack did not dismiss ${run.id}: it is no longer cut off, since another Pi window took it.`, "warning");
+			return;
+		}
+		if (!taken.sandboxRunId) return;
+		const { lines } = await this.bringBack(taken, run.owner);
+		ui.notify(lines.join("\n"), lines.some((l) => l.startsWith("Applied ")) ? "info" : "warning");
 	}
 }
 

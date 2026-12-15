@@ -38,6 +38,8 @@ export interface RunRecord {
 	sandboxStart?: string;
 	/** The host checkout that run's changes apply to: the main checkout or the session's linked worktree. */
 	checkout?: string;
+	/** The run has ended and its work has not reached the host: it is only in the container's volume, so it is never pruned. */
+	bringBackPending?: true;
 }
 
 export const SESSIONS_DIR = ".pi/pstack/sessions";
@@ -124,6 +126,7 @@ function withValidSandboxFields(e: Record<string, unknown>): RunRecord {
 		sandboxRunId: (v: unknown) => typeof v === "string" && v.startsWith(`${r.id}-`) && /^[0-9a-f]{8}$/.test(v.slice(r.id.length + 1)),
 		sandboxStart: (v: unknown) => typeof v === "string" && FULL_SHA.test(v),
 		checkout: (v: unknown) => typeof v === "string" && path.isAbsolute(v),
+		bringBackPending: (v: unknown) => v === true,
 	};
 	for (const [key, ok] of Object.entries(valid)) if (key in r && !ok(r[key])) delete r[key];
 	return r;
@@ -134,8 +137,8 @@ function withValidSandboxFields(e: Record<string, unknown>): RunRecord {
  * An entry with a wrong field, an unknown agent, state or kind, an id that is not a plain token,
  * or a session file other than `<id>.jsonl` directly inside a sessions folder is left out and named in `dropped` (its id, or `#<index>` when it has none).
  * A file that is not a JSON array, or that is there and cannot be read (after the short retry other reads get), gives no
- * runs and `dropped: ["runs.json"]`; a missing file gives no runs and drops nothing. A bad `sandboxRunId`, `sandboxStart` or
- * `checkout` is left out of its record, which is kept. Never writes.
+ * runs and `dropped: ["runs.json"]`; a missing file gives no runs and drops nothing. A bad `sandboxRunId`, `sandboxStart`,
+ * `checkout` or `bringBackPending` is left out of its record, which is kept. Never writes.
  */
 export function loadRuns(mainRoot: string, knownAgents: Set<string>): { runs: RunRecord[]; dropped: string[] } {
 	let text: string;
@@ -188,6 +191,27 @@ export function updateReadableRuns(mainRoot: string, knownAgents: Set<string>, c
 	});
 }
 
+const sameOwner = (a: Owner, b: Owner): boolean => a.instance === b.instance && a.pid === b.pid;
+
+/**
+ * Edits the first record `which` picks, under the runs lock. Returns the edited record; undefined, writing nothing, when it
+ * picks none. Throws when runs.json is there and cannot be read.
+ */
+function changeOne(mainRoot: string, knownAgents: Set<string>, which: (r: RunRecord) => boolean, edit: (r: RunRecord) => RunRecord): RunRecord | undefined {
+	return withLock(mainRoot, () => {
+		const { runs, dropped } = loadRuns(mainRoot, knownAgents);
+		if (dropped.includes("runs.json")) throw new Error(unreadableRuns(mainRoot));
+		const target = runs.find(which);
+		if (!target) return undefined;
+		const next = edit(target);
+		writeJsonAtomic(
+			runsFile(mainRoot),
+			runs.map((r) => (r === target ? next : r)),
+		);
+		return next;
+	});
+}
+
 /** Runs nobody is driving: marked `cut-off`, or still `running` under an owner that is gone. */
 export function cutOff(runs: RunRecord[], alive: (o: Owner) => boolean): RunRecord[] {
 	return runs.filter((r) => r.state === "cut-off" || (r.state === "running" && !alive(r.owner)));
@@ -218,9 +242,56 @@ export function claimRun(
 }
 
 /**
+ * Takes a cut-off own run to dismiss it, under the runs lock, so a run another window has continued meanwhile is left
+ * alone (undefined, and nothing is written). A container in-place run's work is then still to be brought back.
+ */
+export function claimDismissal(
+	mainRoot: string,
+	knownAgents: Set<string>,
+	id: string,
+	me: Owner,
+	alive: (o: Owner) => boolean,
+	now: number,
+): RunRecord | undefined {
+	return changeOne(
+		mainRoot,
+		knownAgents,
+		(r) => r.id === id && cutOff([r], alive).length > 0,
+		(r) => ({ ...r, state: "dismissed", endedAt: r.endedAt ?? now, ...(r.sandboxRunId ? { owner: me, bringBackPending: true } : {}) }),
+	);
+}
+
+/** Conversation `sessionId`'s own run whose work is still to be brought back, with no live window doing it. */
+export function awaitsBringBack(r: RunRecord, sessionId: string, alive: (o: Owner) => boolean): boolean {
+	return r.kind === "own" && r.origin === sessionId && r.bringBackPending === true && (r.state === "finished" || r.state === "dismissed") && !alive(r.owner);
+}
+
+/** Takes such a run to bring its work back, under the runs lock so two windows cannot both apply it. Undefined when it is taken. */
+export function claimBringBack(
+	mainRoot: string,
+	knownAgents: Set<string>,
+	id: string,
+	sessionId: string,
+	me: Owner,
+	alive: (o: Owner) => boolean,
+): RunRecord | undefined {
+	return changeOne(mainRoot, knownAgents, (r) => r.id === id && awaitsBringBack(r, sessionId, alive), (r) => ({ ...r, owner: me }));
+}
+
+/** The run's work has reached the host. */
+export function settleBringBack(mainRoot: string, knownAgents: Set<string>, id: string): void {
+	changeOne(mainRoot, knownAgents, (r) => r.id === id && r.bringBackPending === true, ({ bringBackPending: _done, ...r }) => r);
+}
+
+/** A bring-back this window took has failed: the record goes back to its earlier owner, so it can be tried again. */
+export function releaseBringBack(mainRoot: string, knownAgents: Set<string>, id: string, me: Owner, earlier: Owner): void {
+	changeOne(mainRoot, knownAgents, (r) => r.id === id && r.bringBackPending === true && sameOwner(r.owner, me), (r) => ({ ...r, owner: earlier }));
+}
+
+/**
  * Why the main conversation `sessionId` cannot send a follow-up to run `id`, or undefined when it can: only to its own
- * run, once that has finished. The first reason that applies, in order. With `alive`, a run still marked running under a
- * window that is gone counts as cut off.
+ * run, once that has finished and its work has come back. The first reason that applies, in order. With `alive`, a run
+ * still marked running under a window that is gone counts as cut off.
  */
 export function canFollowUp(
 	record: RunRecord | undefined,
@@ -233,8 +304,11 @@ export function canFollowUp(
 	if (record.origin !== sessionId && (record.kind === "own" || record.origin !== undefined)) return `${id} belongs to another conversation`;
 	if (record.kind === "role") return `${id} is an epic role; the epic drives it`;
 	if (record.kind === "duck") return `${id} is a rubber duck`;
-	const cut = cutOff([record], alive ?? (() => true)).length > 0;
-	if (record.state === "running" && !cut) return `${id} is still running`;
+	const live = alive ?? (() => true);
+	const cut = cutOff([record], live).length > 0;
+	// Ended, with its work still coming back: a follow-up would edit the tree while the host takes the changes from it.
+	const comingBack = record.bringBackPending === true && live(record.owner);
+	if ((record.state === "running" && !cut) || comingBack) return `${id} is still running`;
 	if (cut) return `${id} was cut off; use /resume-agents`;
 	if (record.state === "dismissed") return `${id} was dismissed`;
 	return undefined;
@@ -273,14 +347,18 @@ export function claimFollowUp(
  * record this window still holds as running is changed.
  */
 export function releaseFollowUp(mainRoot: string, knownAgents: Set<string>, id: string, me: Owner): void {
-	updateReadableRuns(mainRoot, knownAgents, (runs) =>
-		runs.map((r) => (r.id === id && r.state === "running" && r.owner.instance === me.instance && r.owner.pid === me.pid ? { ...r, state: "finished", endedAt: r.endedAt ?? Date.now() } : r)),
+	changeOne(
+		mainRoot,
+		knownAgents,
+		(r) => r.id === id && r.state === "running" && sameOwner(r.owner, me),
+		(r) => ({ ...r, state: "finished", endedAt: r.endedAt ?? Date.now() }),
 	);
 }
 
 /**
  * Splits runs into those to keep and those to remove. An epic's role is removed once its epic is done;
- * any other run once it is `finished` or `dismissed` and ended more than 7 days before `now`.
+ * any other run once it is `finished` or `dismissed` and ended more than 7 days before `now`. A run whose work has not
+ * come back to the host is always kept: its work is only in the volume.
  * Deletes nothing: the caller removes the records and their session files.
  */
 export function prune(
@@ -289,6 +367,7 @@ export function prune(
 	epicDone: (slug: string) => boolean,
 ): { keep: RunRecord[]; remove: RunRecord[] } {
 	const expired = (r: RunRecord): boolean => {
+		if (r.bringBackPending) return false;
 		if (r.kind === "role" && r.epic !== undefined) return epicDone(r.epic);
 		const ended = r.state === "finished" || r.state === "dismissed";
 		return ended && r.endedAt !== undefined && r.endedAt < now - RETENTION_MS;
