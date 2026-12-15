@@ -337,3 +337,27 @@ test("the session's first choice clears dead sessions' containers before it buil
 		else assert.equal(ps, -1);
 	}
 });
+
+test("the probe gets the host's tcp:// engine addresses, and nothing else by that name", async () => {
+	const saved = { DOCKER_HOST: process.env.DOCKER_HOST, CONTAINER_HOST: process.env.CONTAINER_HOST, PSTACK_ENGINE_TCP: process.env.PSTACK_ENGINE_TCP };
+	const probeEnv = async (): Promise<Record<string, string>> => {
+		const calls: Call[] = [];
+		await chooseSandbox({ ...world(), config: DEFAULT_WORKFLOW, deps: deps(), run: engine(calls) });
+		return calls.find((c) => c.args.includes(PROBE))?.env as Record<string, string>;
+	};
+	try {
+		process.env.DOCKER_HOST = "tcp://10.0.0.5:2376";
+		process.env.CONTAINER_HOST = "tcp://build-host:2375";
+		assert.equal((await probeEnv()).PSTACK_ENGINE_TCP, "tcp://10.0.0.5:2376 tcp://build-host:2375");
+		// A socket path is not reachable from the container; a value of the host's own by the probe's name never goes in.
+		process.env.DOCKER_HOST = "unix:///var/run/docker.sock";
+		delete process.env.CONTAINER_HOST;
+		process.env.PSTACK_ENGINE_TCP = "tcp://planted:1";
+		assert.equal((await probeEnv()).PSTACK_ENGINE_TCP, undefined);
+	} finally {
+		for (const [name, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
+});

@@ -3,6 +3,7 @@
 // reach a GitHub credential. pstack calls the container isolated only when found is empty, so a check that cannot run
 // adds a phrase instead of passing. It always exits 0: the host decides.
 import { spawnSync } from "node:child_process";
+import { connect } from "node:net";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join, posix, resolve } from "node:path";
@@ -35,6 +36,10 @@ const CONFIG_CREDENTIAL = new RegExp(`^(url\\..*|(remote\\..*\\.(push)?url|submo
 // Error codes that mean "not there" or "not readable by the agent": the answer, not a failed check.
 const ABSENT = new Set(["ENOENT", "ENOTDIR"]);
 const DENIED = new Set(["EACCES", "EPERM"]);
+// An engine API over TCP (docker's dockerd -H tcp://, Docker Desktop's "expose daemon"): it runs containers with the host's mounts.
+const ENGINE_HOSTS = ["host.docker.internal", "host.containers.internal"];
+const ENGINE_PORTS = [2375, 2376];
+const CONNECT_MS = 1000;
 
 const unescapeMount = (field) => field.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(Number.parseInt(octal, 8)));
 
@@ -187,7 +192,67 @@ function canaryMounted(points, canaryPath, canary, found) {
 /** Test-only overrides (the host test has no mountinfo or /src). Ignored in a container, where PSTACK_ names pass in from the host. */
 function overrides(env) {
 	if (env.PSTACK_IN_SANDBOX === "1" || existsSync("/.dockerenv") || existsSync("/run/.containerenv")) return {};
-	return { roots: env.PSTACK_PROBE_ROOTS, src: env.PSTACK_PROBE_SRC, limit: env.PSTACK_PROBE_FILE_LIMIT };
+	return { roots: env.PSTACK_PROBE_ROOTS, src: env.PSTACK_PROBE_SRC, limit: env.PSTACK_PROBE_FILE_LIMIT, engineHosts: env.PSTACK_PROBE_ENGINE_HOSTS };
+}
+
+/** The default route's gateway in /proc/net/route text, as a dotted address: the table holds it as little-endian hex. */
+function defaultGateway(route) {
+	for (const line of route.split("\n").slice(1)) {
+		const [, destination, gateway] = line.trim().split(/\s+/);
+		if (destination !== "00000000" || !/^[0-9A-Fa-f]{8}$/.test(gateway ?? "") || /^0+$/.test(gateway)) continue;
+		return [6, 4, 2, 0].map((at) => Number.parseInt(gateway.slice(at, at + 2), 16)).join(".");
+	}
+	return undefined;
+}
+
+/**
+ * Where an engine API could answer over TCP: the engines' names for the host and the default gateway on 2375 and 2376,
+ * then each tcp://host[:port] the host's own DOCKER_HOST or CONTAINER_HOST named (PSTACK_ENGINE_TCP, space-separated).
+ * `hosts` replaces the default names, for a test.
+ */
+export function engineTargets(env, route, hosts = ENGINE_HOSTS) {
+	const targets = [];
+	for (const host of [...hosts, defaultGateway(route)].filter(Boolean)) for (const port of ENGINE_PORTS) targets.push({ host, port });
+	for (const value of (env.PSTACK_ENGINE_TCP ?? "").split(/\s+/).filter(Boolean)) {
+		const found = /^tcp:\/\/(\[[^\]]+\]|[^/:]+)(?::(\d+))?\/?$/i.exec(value);
+		if (!found) continue;
+		const host = found[1].replace(/^\[|\]$/g, "");
+		for (const port of found[2] ? [Number(found[2])] : ENGINE_PORTS) targets.push({ host, port });
+	}
+	return targets;
+}
+
+/** The targets a TCP connection reaches within `timeoutMs`, as findings. A name that does not resolve, a refusal or a timeout is none. */
+export async function reachableEngines(targets, timeoutMs = CONNECT_MS) {
+	const reached = await Promise.all(
+		targets.map(
+			({ host, port }) =>
+				new Promise((done) => {
+					const socket = connect({ host, port });
+					const end = (open) => {
+						socket.destroy();
+						done(open);
+					};
+					socket.setTimeout(timeoutMs, () => end(false));
+					socket.once("connect", () => end(true));
+					socket.once("error", () => end(false));
+				}),
+		),
+	);
+	return [...new Set(targets.filter((_, i) => reached[i]).map(({ host, port }) => `engine API reachable at ${host.includes(":") ? `[${host}]` : host}:${port}`))];
+}
+
+/** The engine API check: every target, from the route table when there is one. */
+async function engineFindings(env) {
+	const test = overrides(env);
+	let route = "";
+	try {
+		route = readFileSync("/proc/net/route", "utf8");
+	} catch {
+		// No route table (not Linux): the host names are still tried.
+	}
+	const hosts = test.engineHosts === undefined ? ENGINE_HOSTS : test.engineHosts.split(/\s+/).filter(Boolean);
+	return reachableEngines(engineTargets(env, route, hosts));
 }
 
 // Lets git read a checkout owned by another uid, and keeps the repo's fsmonitor from running.
@@ -303,6 +368,11 @@ if (isMain()) {
 		found = probe();
 	} catch (error) {
 		found = [`no answer from the probe (${error?.message ?? error})`];
+	}
+	try {
+		found.push(...(await engineFindings(process.env)));
+	} catch (error) {
+		found.push(`no answer from the engine API check (${error?.message ?? error})`);
 	}
 	process.stdout.write(`${JSON.stringify({ found })}\n`);
 }

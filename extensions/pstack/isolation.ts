@@ -57,6 +57,15 @@ function apiKeys(home: string): Record<string, string> {
 	return keys;
 }
 
+/**
+ * The host's own engine addresses over TCP, from DOCKER_HOST and CONTAINER_HOST, for the probe to try from inside:
+ * space-separated tcp:// values, or undefined when neither is one.
+ */
+export function engineTcp(env: NodeJS.ProcessEnv): string | undefined {
+	const tcp = [env.DOCKER_HOST, env.CONTAINER_HOST].filter((value): value is string => typeof value === "string" && /^tcp:\/\/\S+$/i.test(value));
+	return tcp.length > 0 ? tcp.join(" ") : undefined;
+}
+
 /** The sources in settings.json `packages`: a string, or an object's `source`. */
 function settingsPackages(settingsDir: string): string[] {
 	const packages = (readJson(join(settingsDir, "settings.json")) as { packages?: unknown } | undefined)?.packages;
@@ -199,7 +208,8 @@ export async function chooseSandbox(o: {
 		await sandbox.ensureStarted();
 
 		// Now, while the container is fresh, and through the same exec, user and environment an agent gets.
-		const env = sandboxEnv({ ...process.env, PSTACK_CANARY: writeCanary(o.home), PSTACK_CANARY_PATH: canaryPathEnv(o.home) }, config.keys);
+		// PSTACK_ENGINE_TCP is pstack's own: a host value by that name is replaced, or dropped when the host has no tcp:// engine.
+		const env = sandboxEnv({ ...process.env, PSTACK_CANARY: writeCanary(o.home), PSTACK_CANARY_PATH: canaryPathEnv(o.home), PSTACK_ENGINE_TCP: engineTcp(process.env) }, config.keys);
 		const out = await run(enginePath, execArgs(config, { dir: "/work", env, interactive: false }, ["node", PROBE]), PROBE_TIMEOUT_MS, { env });
 		const found = out.timedOut || out.code === null ? ["the probe did not finish"] : out.code !== 0 ? [`the probe exited ${out.code}`] : parseProbe(out.stdout);
 		const status = probeStatus(engine, found, config.outside);

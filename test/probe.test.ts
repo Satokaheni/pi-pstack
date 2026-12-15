@@ -8,7 +8,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TOKEN_VARS } from "../extensions/pstack/credentials.ts";
 import { canaryPathEnv, parseProbe, probeStatus, writeCanary } from "../extensions/pstack/probe.ts";
-import { fsProblem, mountsToWalk, mountTable, TOKEN_TEXT, TOKEN_VARS as PROBE_TOKEN_VARS, walkMounts } from "../sandbox/probe.mjs";
+import { engineTargets, fsProblem, mountsToWalk, mountTable, reachableEngines, TOKEN_TEXT, TOKEN_VARS as PROBE_TOKEN_VARS, walkMounts } from "../sandbox/probe.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const base = mkdtempSync(join(tmpdir(), "pstack-probe-"));
@@ -186,7 +186,8 @@ function runProbe(env: NodeJS.ProcessEnv): string[] {
 	for (const name of ["SystemRoot", "SYSTEMROOT", "windir", "TEMP", "TMP"]) if (process.env[name]) keep[name] = process.env[name];
 	const out = execFileSync(process.execPath, [join(REPO, "sandbox", "probe.mjs")], {
 		encoding: "utf8",
-		env: { ...keep, PATH: gitOnlyPath(), HOME: base, USERPROFILE: base, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: globalConfig, ...env },
+		// No engine host names to try: the test machine's own engine is not the one under test.
+		env: { ...keep, PATH: gitOnlyPath(), HOME: base, USERPROFILE: base, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: globalConfig, PSTACK_PROBE_ENGINE_HOSTS: "", ...env },
 	});
 	return parseProbe(out);
 }
@@ -331,4 +332,46 @@ test("the test overrides are ignored inside a container", (t) => {
 	const found = runProbe({ PSTACK_IN_SANDBOX: "1", PSTACK_PROBE_ROOTS: planted, PSTACK_CANARY: "0123456789abcdef0123", PSTACK_CANARY_PATH: "home/z/.pi/agent/pstack/canary" });
 	assert.ok(!found.some((phrase) => phrase.includes(planted)), JSON.stringify(found));
 	assert.ok(found.some((phrase) => phrase.startsWith("no answer from the mount scan")), JSON.stringify(found));
+});
+
+test("the probe looks for an engine API on the host names, the default gateway and the host's tcp:// engine, on 2375 and 2376", () => {
+	// /proc/net/route: the default route's gateway is little-endian hex (0100A8C0 is 192.168.0.1).
+	const route = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\neth0\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+	const targets = engineTargets({ PSTACK_ENGINE_TCP: "tcp://10.0.0.5:2376 tcp://build-host" }, route).map(({ host, port }) => `${host}:${port}`);
+	assert.deepEqual(targets, [
+		"host.docker.internal:2375",
+		"host.docker.internal:2376",
+		"host.containers.internal:2375",
+		"host.containers.internal:2376",
+		"192.168.0.1:2375",
+		"192.168.0.1:2376",
+		"10.0.0.5:2376",
+		"build-host:2375",
+		"build-host:2376",
+	]);
+	assert.deepEqual(engineTargets({}, "").map(({ host }) => host), ["host.docker.internal", "host.docker.internal", "host.containers.internal", "host.containers.internal"]);
+});
+
+test("an engine API that accepts a connection is a finding; a refused port or a name that does not resolve is not", async () => {
+	const server = createServer((socket) => socket.destroy());
+	const port = await new Promise<number>((done) => server.listen(0, "127.0.0.1", () => done((server.address() as { port: number }).port)));
+	const closed = createServer();
+	const free = await new Promise<number>((done) => closed.listen(0, "127.0.0.1", () => done((closed.address() as { port: number }).port)));
+	await new Promise((done) => closed.close(done));
+	try {
+		const targets = [
+			{ host: "127.0.0.1", port },
+			{ host: "127.0.0.1", port: free },
+			{ host: "no-such-host.invalid", port: 2375 },
+		];
+		assert.deepEqual(await reachableEngines(targets, 1000), [`engine API reachable at 127.0.0.1:${port}`]);
+		// The whole probe, with the host's tcp:// engine passed in and no default host names to try.
+		const other = mkdtempSync(join(base, "other-home-"));
+		const clean = mkdtempSync(join(base, "clean-"));
+		const env = { PSTACK_CANARY: writeCanary(other), PSTACK_CANARY_PATH: canaryPathEnv(other), PSTACK_PROBE_ROOTS: clean };
+		assert.deepEqual(runProbe({ ...env, PSTACK_ENGINE_TCP: `tcp://127.0.0.1:${port}` }), [`engine API reachable at 127.0.0.1:${port}`]);
+		assert.deepEqual(runProbe({ ...env, PSTACK_ENGINE_TCP: `tcp://127.0.0.1:${free}` }), []);
+	} finally {
+		server.close();
+	}
 });
