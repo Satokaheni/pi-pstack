@@ -172,19 +172,29 @@ const fold = (p: string): string => {
 	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 };
 
+type Exec = (file: string, args: string[], cwd: string) => Promise<ToolOutput>;
+
+/** The main checkout and its linked worktrees, folded. Only the main checkout when git cannot list them. */
+async function worktreesOf(mainRoot: string, exec: Exec): Promise<Set<string>> {
+	const trees = new Set([fold(mainRoot)]);
+	const listed = await exec("git", ["worktree", "list", "--porcelain"], mainRoot);
+	if (!listed.error) for (const line of listed.stdout.split(/\r?\n/)) if (line.startsWith("worktree ")) trees.add(fold(line.slice("worktree ".length)));
+	return trees;
+}
+
 /**
  * Why a container run's recorded checkout must not be used: runs.json can be written by an agent in plain mode, so the
  * checkout its changes apply to must be the main checkout or one of its linked worktrees.
  */
-export async function checkoutProblem(
-	mainRoot: string,
-	checkout: string,
-	exec: (file: string, args: string[], cwd: string) => Promise<ToolOutput>,
-): Promise<string | undefined> {
-	const trees = new Set([fold(mainRoot)]);
-	const listed = await exec("git", ["worktree", "list", "--porcelain"], mainRoot);
-	if (!listed.error) for (const line of listed.stdout.split(/\r?\n/)) if (line.startsWith("worktree ")) trees.add(fold(line.slice("worktree ".length)));
-	return trees.has(fold(checkout)) ? undefined : "its recorded checkout is not a worktree of this repo";
+export async function checkoutProblem(mainRoot: string, checkout: string, exec: Exec): Promise<string | undefined> {
+	return (await worktreesOf(mainRoot, exec)).has(fold(checkout)) ? undefined : "its recorded checkout is not a worktree of this repo";
+}
+
+/** Why a role must not work in the folders its record names, for the same reason: each must be in one of those checkouts. */
+export async function folderProblem(mainRoot: string, folders: string[], exec: Exec): Promise<string | undefined> {
+	const trees = [...(await worktreesOf(mainRoot, exec))];
+	const inside = (folder: string) => trees.some((tree) => folder === tree || folder.startsWith(tree.endsWith(path.sep) ? tree : tree + path.sep));
+	return folders.map(fold).every(inside) ? undefined : "its recorded folder is not in a worktree of this repo";
 }
 
 /**

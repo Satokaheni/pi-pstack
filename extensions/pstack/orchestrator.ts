@@ -51,7 +51,7 @@ import type { ExtraPrs } from "./pr-state.ts";
 import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts";
 import { nextSteps, planPending, spawnProblem, stepsOfRole, waitingOnUser, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
-import { choicesFor, cutOffIds, placeProblem, restartNote } from "./resume.ts";
+import { choicesFor, cutOffIds, folderProblem, placeProblem, restartNote } from "./resume.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
 import { isSandboxPaused, PlainSandbox, type Sandbox, SandboxPaused } from "./sandbox.ts";
 import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
@@ -1027,7 +1027,8 @@ export class Orchestrator {
 	/**
 	 * Continues a role run a restart cut off, from its saved session under the same id, on its recorded model, with its
 	 * role prompt and environment rebuilt as at spawn. It passes the same checks as a spawn: the epic's sandbox (waiting
-	 * for the choice under way), a run recorded in the place the epic's agents run now, an API key in a container. `claim`
+	 * for the choice under way), a run recorded in the place the epic's agents run now, an API key in a container. A story's
+	 * role works in the story's own worktree; only an epic-level one uses its record's folder, once that is checked. `claim`
 	 * takes the record for this window, after every check. Undefined on success, else why not.
 	 */
 	async continueRole(record: RunRecord, claim: () => boolean): Promise<string | undefined> {
@@ -1055,7 +1056,16 @@ export class Orchestrator {
 		const paused = this.sandboxProblem();
 		if (paused) return why(paused);
 		const sandbox = this.sandbox();
-		const place = await placeProblem(record, sandbox, root);
+		let worktree = record.worktree && record.branch ? { branch: record.branch, dir: record.worktree } : undefined;
+		if (s) {
+			if (!s.worktree || !s.branch) return why(`story ${story} has no worktree`);
+			worktree = { branch: s.branch, dir: s.worktree };
+		} else {
+			const bad = await folderProblem(root, [record.cwd, ...(worktree ? [worktree.dir] : [])], this.deps.exec);
+			if (bad) return why(bad);
+		}
+		const cwd = worktree?.dir ?? record.cwd;
+		const place = await placeProblem({ ...record, cwd, worktree: worktree?.dir, branch: worktree?.branch }, sandbox, root);
 		if (place) return why(place);
 		const keyless = sandbox.keyProblem?.(record.model);
 		if (keyless) return why(keyless);
@@ -1082,14 +1092,14 @@ export class Orchestrator {
 				label: record.label,
 				agent: role.name,
 				prompt: "",
-				cwd: record.cwd,
+				cwd,
 				model: record.model,
 				thinking: record.thinking,
 				readonly: record.readonly,
 				background: true,
 				agentPrompt: brief.agentPrompt,
 				agentSource: this.roleSource(record.id, role.name, state, root, stage, story, sandbox),
-				worktree: record.worktree && record.branch ? { branch: record.branch, dir: record.worktree } : undefined,
+				worktree,
 				depth: 0,
 				env: brief.env,
 				role: role.name,
@@ -1097,7 +1107,7 @@ export class Orchestrator {
 				stage,
 				sandbox,
 				sessionFile: record.sessionFile,
-				continueNote: restartNote(record.endedAt ?? record.lastActivity, record.worktree ?? record.cwd),
+				continueNote: restartNote(record.endedAt ?? record.lastActivity, cwd),
 				record: { kind: "role", epic: state.slug, story, stage },
 			});
 		} catch (error) {

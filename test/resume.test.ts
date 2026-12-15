@@ -578,3 +578,60 @@ test("a cut-off role whose epic's state.json cannot be read is neither dismissed
 	assert.equal(asked.length, 1);
 	assert.match(asked[0], /^code-writer · s1 · /);
 });
+
+// ---- where a continued role works ----
+
+test("a container role is not continued on the host, nor a host role in a container", async () => {
+	const container = { mode: "container", mainRoot: dirs.repo, status: () => "isolated: docker", sessionFile: (_r: string, id: string) => `/work/.pstack/sessions/${id}.jsonl`, sessionExists: async () => true, git: async () => ({ stdout: ".git", stderr: "" }), seedEpic: async () => {}, syncEpic: async () => [], shutdown: async () => {} } as unknown as Sandbox;
+	const cases = [
+		{ over: { sessionFile: "/work/.pstack/sessions/a3.jsonl" }, epic: {}, deps: {}, why: "it ran in a container, and this session runs agents on the host" },
+		{ over: {}, epic: { isolation: "container", engine: "docker" }, deps: { chooseSandbox: async () => ({ sandbox: container, status: "isolated: docker", engine: "docker" }) }, why: "it ran on the host, and this session runs agents in a container" },
+	] as const;
+	for (const { over, epic, deps, why } of cases) {
+		const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] }, epic as never);
+		writeRuns([roleRecord(state.slug, { id: "a3", ...over })]);
+		saveSession("a3");
+		const asked: string[] = [];
+		const w = setup(ALL_MODELS, undefined, { deps: deps as never, ui: { select: async (title: string) => (asked.push(title), asked.length === 1 ? "Continue" : undefined) } });
+		await w.start();
+		await offered(w.manager);
+		assert.equal(asked[1], `Cannot continue a3: ${why}.`);
+		assert.equal(w.manager.started.length, 0);
+		assert.deepEqual(recordOf("a3")?.owner, DEAD);
+		await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+	}
+});
+
+test("a story role continues in its story's own worktree, whatever its record says", async () => {
+	const elsewhere = join(dirs.home, "elsewhere");
+	mkdirSync(elsewhere);
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3", cwd: elsewhere, worktree: elsewhere, branch: "main" })]);
+	saveSession("a3");
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async () => "Continue" } });
+	await w.start();
+	await offered(w.manager);
+	const [options] = w.manager.started;
+	assert.equal(options.cwd, dirs.wt);
+	assert.deepEqual(options.worktree, { branch: "pstack/s1", dir: dirs.wt });
+	assert.ok(options.continueNote?.includes(dirs.wt) && !options.continueNote.includes(elsewhere), options.continueNote);
+});
+
+test("an epic-level role continues only in a folder of this repo", async () => {
+	const elsewhere = join(dirs.home, "elsewhere");
+	mkdirSync(elsewhere);
+	for (const [cwd, starts] of [[elsewhere, 0], [`${dirs.repo}-other`, 0], [dirs.repo, 1]] as const) {
+		mkdirSync(cwd, { recursive: true });
+		const state = saveSmall({ stage: "done", prUrl: "https://github.com/o/r/pull/9" }, { phase: "curate", running: ["a3"] });
+		writeRuns([record({ id: "a3", kind: "role", agent: "curator", epic: state.slug, stage: "curator", cwd, origin: undefined })]);
+		saveSession("a3");
+		const asked: string[] = [];
+		const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), asked.length === 1 ? "Continue" : undefined) } });
+		await w.start();
+		await offered(w.manager);
+		assert.equal(w.manager.started.length, starts, asked.join("\n"));
+		if (starts === 0) assert.equal(asked[1], "Cannot continue a3: its recorded folder is not in a worktree of this repo.");
+		else assert.equal(w.manager.started[0].cwd, dirs.repo);
+		await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+	}
+});

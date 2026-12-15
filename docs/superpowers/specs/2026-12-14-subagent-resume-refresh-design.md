@@ -117,6 +117,8 @@ Without a UI (headless or print mode), and in auto mode (`/auto on`), pstack nev
 
 **Epic changes.** `recoverAfterRestart` no longer drops the ids from `running`. It marks them cut off, and the story waits on the user's choice for those runs. `resumeAfterRestart` still redoes due test runs, checks and PRs, unchanged. A run whose story has moved past its step since (this should not happen, but the record is data) is offered only as dismiss.
 
+**Where a continued role works.** A story's role works in the story's own worktree and branch from the epic, whatever its record says. Only an epic-level role uses its record's folder, after checking that it is inside this repo's main checkout or one of its linked worktrees.
+
 **Unfinished bring-backs.** An own container run's work is brought to the host after the run ends, so Pi can quit in between. `bringBackPending` is set with the end state and cleared only once the work is back. At the next start, in a container session and in the conversation that started the run, pstack takes each such run whose owner is gone, checks its recorded checkout, worktree and branch like any other data, brings the work back, and shows the result like a background report. If that fails, the flag stays, the user is told, and the next start or `/resume-agents` tries again. Work that applied with conflicts, or that was refused and kept in the host's repo, has reached the host and is not tried again.
 
 **What cannot be read is not stale.** While `runs.json`, a role file or an epic's `state.json` cannot be read, the runs it would speak for keep their state: none is dismissed, pruned or offered until it reads again.
