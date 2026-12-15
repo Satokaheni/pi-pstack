@@ -84,12 +84,15 @@ test("a label with a newline or over 200 characters is cut to one line of 200", 
 	assert.deepEqual(sent[2], up("pstack: waiting for your answer"));
 });
 
+/** Pi's session_start handlers have all run: the setImmediate after pstack's has fired. */
+const tick = () => new Promise((resolve) => setImmediate(resolve));
 const blocked = (w: { emitted: { event: string; data: unknown }[] }) => w.emitted.filter((e) => e.event === HERDR_BLOCKED);
 
 test("the main session holds a label while the epic waits for /approve, and releases it on /approve", async () => {
 	saveSmall({ stage: "code" }, { phase: "awaiting-approval", approved: false });
 	const w = setup();
 	await w.start();
+	await tick();
 	assert.deepEqual(blocked(w), [up(WAITING)]);
 	await w.command("approve", "");
 	assert.deepEqual(blocked(w), [up(WAITING), down]);
@@ -98,6 +101,7 @@ test("the main session holds a label while the epic waits for /approve, and rele
 test("the main session forwards a question box through pi.events", async () => {
 	const w = setup();
 	await w.start();
+	await tick();
 	await w.emit("ui_prompt_start", { reason: "ui_prompt", kind: "select", title: "Which model?" }, w.ctx);
 	await w.emit("ui_prompt_end", { reason: "ui_prompt" }, w.ctx);
 	assert.deepEqual(blocked(w), [up("Which model?"), down]);
@@ -107,6 +111,7 @@ test("auto on releases the /approve label", async () => {
 	saveSmall({ stage: "code" }, { phase: "awaiting-approval", approved: false });
 	const w = setup();
 	await w.start();
+	await tick();
 	assert.deepEqual(blocked(w), [up(WAITING)]);
 	await w.command("auto", "on");
 	assert.deepEqual(blocked(w), [up(WAITING), down]);
@@ -116,11 +121,13 @@ test("a /reload re-emits the held label through the new pi.events, and a core wi
 	saveSmall({ stage: "code" }, { phase: "awaiting-approval", approved: false });
 	const w = setup();
 	await w.start();
+	await tick();
 	assert.deepEqual(blocked(w), [up(WAITING)]);
 	await w.emit("ui_prompt_start", { reason: "ui_prompt", kind: "input", title: "Name?" }, w.ctx);
 	await w.emit("session_shutdown", { reason: "reload" }, w.ctx);
 	const next = setup();
 	await next.emit("session_start", { reason: "reload" }, next.ctx);
+	await tick();
 	assert.deepEqual(blocked(next), [up("Name?"), up(WAITING)]);
 	// The old Pi hears nothing more.
 	assert.equal(blocked(w).length, 2);
@@ -129,6 +136,7 @@ test("a /reload re-emits the held label through the new pi.events, and a core wi
 	for (const core of cores().values()) delete (core as { herdr?: unknown }).herdr;
 	const last = setup();
 	await last.emit("session_start", { reason: "reload" }, last.ctx);
+	await tick();
 	assert.deepEqual(blocked(last), [up(WAITING)]);
 	await last.command("approve", "");
 	assert.deepEqual(blocked(last), [up(WAITING), down]);
@@ -139,6 +147,7 @@ test("a subagent session makes no holder", async () => {
 	const cored = cores().size;
 	const w = setup();
 	await w.start();
+	await tick();
 	await w.emit("ui_prompt_start", { reason: "ui_prompt", kind: "select", title: "Which?" }, w.ctx);
 	await w.emit("ui_prompt_end", { reason: "ui_prompt" }, w.ctx);
 	assert.deepEqual(w.emitted, []);
@@ -150,6 +159,7 @@ test("a session in the sandbox, or without a TUI, makes no holder", async () => 
 	process.env.PSTACK_IN_SANDBOX = "1";
 	const inSandbox = setup();
 	await inSandbox.start();
+	await tick();
 	await inSandbox.emit("ui_prompt_start", { reason: "ui_prompt", kind: "select" }, inSandbox.ctx);
 	assert.deepEqual(inSandbox.emitted, []);
 	delete process.env.PSTACK_IN_SANDBOX;
@@ -157,7 +167,63 @@ test("a session in the sandbox, or without a TUI, makes no holder", async () => 
 	cores().clear();
 	const headless = setup(undefined, undefined, { hasUI: false });
 	await headless.start();
+	await tick();
 	await headless.emit("ui_prompt_start", { reason: "ui_prompt", kind: "select" }, headless.ctx);
 	assert.deepEqual(headless.emitted, []);
 	assert.ok(dirs.repo);
+});
+
+test("pause records holds and emits nothing until resume, which emits each hold once", () => {
+	const { sent, herdr } = holder();
+	herdr.waiting("old");
+	sent.length = 0;
+	const resume = herdr.pause();
+	herdr.waiting("new");
+	herdr.prompt(true, "Pick");
+	herdr.prompt(true, "Gone");
+	herdr.prompt(false);
+	assert.deepEqual(sent, []);
+	resume();
+	assert.deepEqual(sent, [up("Pick"), up("new")]);
+	resume();
+	assert.equal(sent.length, 2, "a second resume emits nothing");
+	// A later pause supersedes an earlier one's resume.
+	sent.length = 0;
+	const first = herdr.pause();
+	const second = herdr.pause();
+	first();
+	assert.deepEqual(sent, []);
+	second();
+	assert.deepEqual(sent, [up("Pick"), up("new")]);
+});
+
+test("a session_start of any reason emits each hold exactly once, after every handler has run", async () => {
+	saveSmall({ stage: "code" }, { phase: "awaiting-approval", approved: false });
+	const first = setup();
+	await first.start();
+	await tick();
+	assert.deepEqual(blocked(first), [up(WAITING)]);
+	await first.emit("ui_prompt_start", { reason: "ui_prompt", kind: "input", title: "Name?" }, first.ctx);
+	let current = first;
+	for (const reason of ["reload", "new", "resume", "fork"]) {
+		// A question box left open does not survive a session switch; a reload keeps it.
+		await current.emit("session_shutdown", { reason }, current.ctx);
+		current = setup();
+		await current.emit("session_start", { reason }, current.ctx);
+		assert.deepEqual(blocked(current), [], `${reason}: nothing is emitted while the other extensions' handlers may still run`);
+		await tick();
+		assert.deepEqual(blocked(current), reason === "reload" ? [up("Name?"), up(WAITING)] : [up(WAITING)], reason);
+		await tick();
+		assert.equal(blocked(current).length, reason === "reload" ? 2 : 1, `${reason}: no second emit`);
+		if (reason === "reload") await current.emit("ui_prompt_end", { reason: "ui_prompt" }, current.ctx);
+	}
+});
+
+test("a label that changes while session_start is running is emitted once, at the end", async () => {
+	saveSmall({ stage: "code" }, { phase: "awaiting-approval", approved: false });
+	const w = setup();
+	await w.start();
+	await w.command("approve", "");
+	await tick();
+	assert.deepEqual(blocked(w), []);
 });

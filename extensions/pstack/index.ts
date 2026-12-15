@@ -627,9 +627,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			if (found) found.ducks ??= makeDucks(found.manager, found.link, found.orchestrator);
 			core = found ?? newCore(key, root);
 			core.link.bind(pi);
-			// A /reload starts herdr's count again at zero: say what is still held before anything changes it.
+			// Every new runtime loads herdr's extension again, with its count at zero, and herdr ignores our events until its own
+			// session_start handler has run. Nothing is emitted until the handlers have all run (setImmediate: Pi awaits them one
+			// after another), and then every hold is emitted once.
 			const herdr = herdrOf(core, ctx.hasUI);
-			if (found && herdr && event.reason === "reload") herdr.replay();
+			const resumeHerdr = herdr?.pause();
 			core.orchestrator.onWaiting = herdr ? (label) => herdr.waiting(label) : undefined;
 			manager = core.manager;
 			if (!dashboard) mount(manager);
@@ -655,6 +657,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			}
 			// A core made by an older pstack has no waiting(): it holds no label.
 			herdr?.waiting(typeof live.orchestrator.waiting === "function" ? live.orchestrator.waiting() : undefined);
+			if (resumeHerdr) setImmediate(resumeHerdr);
 			dashboard?.refresh();
 			return;
 		}
@@ -797,6 +800,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		if (core) {
 			core.orchestrator.onChange = undefined;
 			core.orchestrator.onWaiting = undefined;
+			// A question box open across /new, /resume, /fork or quit is gone with its runtime; a reload keeps its count.
+			if (event.reason !== "reload" && isHerdrBlocked(core.herdr)) core.herdr.clearPrompts();
 			core.link.unbind(pi);
 			core.orchestrator.detach();
 			core = undefined;

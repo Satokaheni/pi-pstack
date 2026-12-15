@@ -20,6 +20,9 @@ export class HerdrBlocked {
 	/** The label of each open question box, oldest first. */
 	private readonly prompts: string[] = [];
 	private held: string | undefined;
+	/** While paused, holds are recorded and nothing is emitted: see pause(). */
+	private paused = false;
+	private ticket = 0;
 
 	constructor(private readonly emit: (event: string, data: unknown) => void) {}
 
@@ -41,6 +44,27 @@ export class HerdrBlocked {
 		if (next !== undefined) this.up(next);
 	}
 
+	/**
+	 * Stops emitting until the returned function is called, which emits every hold once. A new Pi runtime (after /new,
+	 * /resume, /fork or /reload) loads herdr's extension again with its count at zero, and herdr ignores herdr:blocked until
+	 * its own session_start handler has run, which may be after pstack's. Pausing at session_start and resuming after the
+	 * handlers have run keeps every hold at exactly one `active: true`. A later pause supersedes an earlier one's resume.
+	 */
+	pause(): () => void {
+		this.paused = true;
+		const mine = ++this.ticket;
+		return () => {
+			if (this.ticket !== mine || !this.paused) return;
+			this.paused = false;
+			this.replay();
+		};
+	}
+
+	/** Forgets the open question boxes without emitting: their runtime is gone, and so is herdr's count of them. */
+	clearPrompts(): void {
+		this.prompts.length = 0;
+	}
+
 	/** Emits every hold again: after a /reload herdr's count starts at zero. */
 	replay(): void {
 		for (const label of this.prompts) this.up(label);
@@ -48,11 +72,11 @@ export class HerdrBlocked {
 	}
 
 	private up(label: string): void {
-		this.send({ active: true, label });
+		if (!this.paused) this.send({ active: true, label });
 	}
 
 	private down(): void {
-		this.send({ active: false });
+		if (!this.paused) this.send({ active: false });
 	}
 
 	private send(data: { active: boolean; label?: string }): void {
@@ -67,5 +91,5 @@ export class HerdrBlocked {
 /** Whether `value` is a holder, by shape: a core made by an older pstack has none, and a reload may bring another copy of this module. */
 export function isHerdrBlocked(value: unknown): value is HerdrBlocked {
 	const holder = value as Partial<HerdrBlocked> | undefined;
-	return typeof holder?.prompt === "function" && typeof holder.waiting === "function" && typeof holder.replay === "function";
+	return typeof holder?.prompt === "function" && typeof holder.waiting === "function" && typeof holder.replay === "function" && typeof holder.pause === "function" && typeof holder.clearPrompts === "function";
 }
