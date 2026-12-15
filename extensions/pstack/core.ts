@@ -6,6 +6,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Ducks } from "./duck.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 import { newInstanceId, type Owner } from "./owners.ts";
+import type { Resume } from "./resume.ts";
 import type { SubagentManager } from "./runner.ts";
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -83,6 +84,10 @@ export interface Core {
 	owner: Owner;
 	/** Stops the owner's heartbeat and the ownership check that runs with it. Called at quit; a reload keeps them. */
 	stopOwner: () => void;
+	/** The runs a restart cut off, from the run record in the main checkout. None outside git or in a subagent's Pi. */
+	resume?: Resume;
+	/** The offer of cut-off runs under way, if any. It never rejects. */
+	resuming?: Promise<unknown>;
 }
 
 const REGISTRY = Symbol.for("pi-pstack.orchestrator-cores");

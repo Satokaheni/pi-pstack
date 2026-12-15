@@ -42,10 +42,11 @@ import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
+import { checkoutProblem, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
 import { schemaForResult } from "./results.ts";
-import { configDirs } from "./roles.ts";
+import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
-import { savesRuns } from "./runs.ts";
+import { type RunRecord, savesRuns } from "./runs.ts";
 import { isSandboxPaused, PlainSandbox, type Sandbox, type Tree } from "./sandbox.ts";
 import { asToolContainer, bashOperations, containerGrep, containerPath, findOperations, lsOperations, readOperations, resolveToolPath, type ToolContainer } from "./sandbox-tools.ts";
 import { counterFor, FAILING_KINDS, findStep, isResultKind, replanTargets, type ResultKind, type Step, type Steps } from "./steps.ts";
@@ -111,11 +112,12 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 
 /**
  * For a worktree run in a container: when it ends, its branch is fetched into the host repo as pstack/<name>, through the
- * bundle flow. Returns what that adds to the run's report.
+ * bundle flow. Returns what that adds to the run's report. `fromHead` false: a run continued after a restart, whose start
+ * was in the process that stopped; its bundle brings the whole branch, whose base the host has.
  */
-async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree): Promise<() => Promise<string[]>> {
+async function exportOnEnd(sandbox: Sandbox, mainRoot: string, tree: Tree, fromHead = true): Promise<() => Promise<string[]>> {
 	// From the commit the tree started at, which the host has: the bundle holds only the run's own commits.
-	const head = await sandbox.git(["rev-parse", "HEAD"], tree.dir).catch(() => undefined);
+	const head = fromHead ? await sandbox.git(["rev-parse", "HEAD"], tree.dir).catch(() => undefined) : undefined;
 	const since = head && !head.error && SHA.test(head.stdout.trim()) ? head.stdout.trim() : undefined;
 	return async () => {
 		try {
@@ -184,6 +186,20 @@ export async function inPlaceRun(
 		}
 	};
 	return { runCwd, sandboxRunId: runId, bringBack };
+}
+
+/** A run's report, with what came back to the host once it ended (done, failed or stopped). */
+async function reportWith(finished: SubagentRun, bringBack?: () => Promise<string[]>): Promise<string> {
+	return [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");
+}
+
+/** A background run's report goes to whichever session is live when it ends. */
+function reportWhenDone(link: PiLink | undefined, run: SubagentRun, bringBack?: () => Promise<string[]>): void {
+	void run.done.then((finished) => reportWith(finished, bringBack)).then((content) => {
+		link?.call("a subagent report", (live) =>
+			live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id: run.id } }, { triggerTurn: true, deliverAs: "followUp" }),
+		);
+	});
 }
 
 const isEffort = (value: string | undefined): value is Effort => EFFORTS.includes(value as Effort);
@@ -364,6 +380,94 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	const makeDucks = (m: SubagentManager, link: PiLink, orchestrator: Orchestrator): Ducks =>
 		new Ducks({ manager: m, link, report, pkgDir: PKG_DIR, home: deps.home, sandbox: () => ownSandbox(orchestrator), epic: () => orchestrator.snapshot?.()?.state.slug });
 
+	/**
+	 * Continues an own run a restart cut off, from its saved session under the same id, as the task tool started it: its
+	 * agent, model and readonly flags, in the session's sandbox if it ran in that place. A container in-place run works on
+	 * in its own tree from its recorded start (never startInPlace), once its recorded checkout is checked; a container
+	 * worktree run brings its whole branch back. Its report arrives as a background run's does. Undefined on success.
+	 */
+	const continueOwn = async (made: Core, root: string, record: RunRecord, claim: () => boolean): Promise<string | undefined> => {
+		const why = (reason: string) => `Cannot continue ${record.id}: ${reason.replace(/\.$/, "")}.`;
+		const sandbox = await ownSandbox(made.orchestrator);
+		if (typeof sandbox === "string") return why(sandbox);
+		const general = record.agent === "general";
+		if (!general && !agents.has(record.agent)) return why(`no agent file defines ${record.agent}`);
+		const place = await placeProblem(record, sandbox, root);
+		if (place) return why(place);
+		const keyless = sandbox.keyProblem?.(record.model);
+		if (keyless) return why(keyless);
+		const worktree = record.worktree && record.branch ? { branch: record.branch, dir: record.worktree } : undefined;
+		let runCwd = record.cwd;
+		let bringBack: (() => Promise<string[]>) | undefined;
+		if (record.sandboxRunId) {
+			const { sandboxRunId, sandboxStart, checkout } = record;
+			if (!sandboxStart || !checkout) return why("its start or checkout in the container is not recorded");
+			const bad = await checkoutProblem(root, checkout, deps.exec);
+			if (bad) return why(bad);
+			try {
+				({ runCwd, bringBack } = await inPlaceRun(sandbox, sandbox.mainRoot ?? root, record.cwd, record.id, { sandboxRunId, sandboxStart, checkout }));
+			} catch (error) {
+				return why(errorText(error));
+			}
+		} else if (worktree && sandbox.mode === "container") bringBack = await exportOnEnd(sandbox, sandbox.mainRoot ?? root, worktree, false);
+		if (!claim()) return why("another Pi window took it");
+		let run: SubagentRun;
+		try {
+			run = made.manager.start(record.id, {
+				label: record.label,
+				agent: record.agent,
+				prompt: "",
+				cwd: runCwd,
+				model: record.model,
+				thinking: record.thinking,
+				readonly: record.readonly,
+				env: record.readonlyHelper ? { PSTACK_READONLY_HELPER: "1" } : undefined,
+				background: true,
+				agentPrompt: general ? undefined : agents.get(record.agent),
+				worktree,
+				depth,
+				sandbox,
+				sessionFile: record.sessionFile,
+				continueNote: restartNote(record.endedAt ?? record.lastActivity, record.worktree ?? record.cwd),
+				record: {
+					kind: "own",
+					origin: record.origin,
+					...(record.sandboxRunId
+						? { sandboxRunId: record.sandboxRunId, sandboxStart: sandbox.startOf?.(record.sandboxRunId) ?? record.sandboxStart, checkout: record.checkout }
+						: {}),
+				},
+			});
+		} catch (error) {
+			return why(errorText(error));
+		}
+		reportWhenDone(made.link, run, bringBack);
+		return undefined;
+	};
+
+	/**
+	 * Before an own container in-place run is dismissed, brings its work back to the checkout it applies to, once that
+	 * recorded checkout is checked. Report lines; one that did not apply says the work stays in the volume until pruned.
+	 */
+	const bringBackOwn = async (made: Core, root: string, record: RunRecord): Promise<string[]> => {
+		const runId = record.sandboxRunId as string;
+		const stays = `Its work stays in /work/runs/${runId} until it is pruned.`;
+		const notBack = (why: string) => [`Run ${record.id}'s work was not brought back: ${why.replace(/\.$/, "")}. ${stays}`];
+		const sandbox = await ownSandbox(made.orchestrator);
+		if (typeof sandbox === "string") return notBack(sandbox);
+		if (sandbox.mode !== "container") return notBack("this session runs agents on the host");
+		const { sandboxStart, checkout } = record;
+		if (!sandboxStart || !checkout) return notBack("its start or checkout in the container is not recorded");
+		const bad = await checkoutProblem(root, checkout, deps.exec);
+		if (bad) return notBack(bad);
+		try {
+			const { bringBack } = await inPlaceRun(sandbox, sandbox.mainRoot ?? root, record.cwd, record.id, { sandboxRunId: runId, sandboxStart, checkout });
+			const lines = await bringBack();
+			return lines.some((line) => line.startsWith("Applied ") || line.endsWith(" changed no files.")) ? lines : [...lines, stays];
+		} catch (error) {
+			return notBack(errorText(error));
+		}
+	};
+
 	const newCore = (key: string, root: string | undefined): Core => {
 		const link = new PiLink(root ? path.join(root, ".pi", "pstack", "pstack.log") : undefined);
 		const m =
@@ -389,6 +493,37 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			{ owner },
 		);
 		const made: Core = { key, link, manager: m, orchestrator, ducks: makeDucks(m, link, orchestrator), stopWatch: () => {}, owner, stopOwner: () => {} };
+		// The main session's runs keep a record in the main checkout, so a restart can offer the ones it cut off.
+		if (root && savesRuns()) {
+			const knownAgents = () => new Set([...loadRoles(configDirs(root, deps.home, PKG_DIR)).keys(), ...agents.keys(), "general"]);
+			m.useJournal(recordJournal(root, owner, knownAgents));
+			const resume = new Resume({
+				mainRoot: root,
+				owner,
+				knownAgents,
+				plain,
+				ownSandbox: () => ownSandbox(orchestrator),
+				roles: orchestrator,
+				continueOwn: (record, claim) => continueOwn(made, root, record, claim),
+				bringBackOwn: (record) => bringBackOwn(made, root, record),
+				exec: deps.exec,
+				log: (line) => link.log(line),
+			});
+			made.resume = resume;
+			orchestrator.resumeHooks = {
+				cutOffRoles: (slug) => resume.cutOffRoles(slug),
+				dismissed: (ids) => {
+					try {
+						resume.markDismissed(ids);
+					} catch (error) {
+						link.log(`pstack could not mark runs ${ids.join(", ")} dismissed: ${errorText(error)}`);
+					}
+				},
+				offerRoles: (ui) => {
+					made.resuming = resume.offer(ui, "", { roles: true, own: false });
+				},
+			};
+		}
 		if (root) {
 			// Other windows on this checkout see this process alive by its heartbeat; at each beat this one checks who drives the epic.
 			try {
@@ -415,7 +550,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		return made;
 	};
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;
 		for (const entry of ctx.sessionManager.getEntries()) {
 			if (entry.type === "custom" && entry.customType === "pstack-todo") todos = (entry.data as TodoItem[]) ?? [];
@@ -435,8 +570,24 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			const live = core;
 			live.orchestrator.onChange = () => dashboard?.refresh();
 			dashboard?.refresh();
-			if (found) found.orchestrator.adopt(ctx);
-			else await live.orchestrator.sessionStart(ctx);
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (found) {
+				found.orchestrator.adopt(ctx);
+				// An in-process /resume opens an earlier conversation: its own cut-off runs are offered. A /reload offers nothing.
+				if (event.reason === "resume" && found.resume) found.resuming = found.resume.offer(ui, sessionId, { roles: false, own: true });
+			} else {
+				const resume = live.resume;
+				try {
+					// A new run never takes a recorded id; the epic's running lists seed it too (sessionStart).
+					if (resume) manager.seedIds(resume.load().map((r) => r.id));
+				} catch (error) {
+					live.link.log(`pstack could not read runs.json: ${errorText(error)}`);
+				}
+				const dismissed = await live.orchestrator.sessionStart(ctx);
+				live.orchestrator.resumeHooks?.dismissed(dismissed);
+				// In the background, once the session's sandbox is chosen: Pi's startup does not wait on the user's answers.
+				if (resume && event.reason !== "reload") live.resuming = resume.startup(ui, sessionId);
+			}
 			dashboard?.refresh();
 			return;
 		}
@@ -759,16 +910,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 						: undefined,
 				});
 
-				// The report, with what came back to the host once the run ended (done, failed or stopped).
-				const reportOf = async (finished: SubagentRun): Promise<string> => [report(finished), ...(bringBack ? ["", ...(await bringBack())] : [])].join("\n");
 				if (background) {
 					// Background runs exist only in the main session: the report goes to whichever session is live then.
-					const link = core?.link;
-					run.done.then(reportOf).then((content) => {
-						link?.call("a subagent report", (live) =>
-							live.sendMessage({ customType: "pstack-subagent", content, display: true, details: { id } }, { triggerTurn: true, deliverAs: "followUp" }),
-						);
-					});
+					reportWhenDone(core?.link, run, bringBack);
 					const where = worktree
 						? ` in worktree ${worktree.dir} on branch ${worktree.branch}`
 						: bringBack
@@ -784,7 +928,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				signal?.addEventListener("abort", onAbort, { once: true });
 				const finished = await run.done;
 				signal?.removeEventListener("abort", onAbort);
-				return text(await reportOf(finished));
+				return text(await reportWith(finished, bringBack));
 			},
 		});
 
@@ -944,6 +1088,19 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		pi.registerCommand("isolation", {
 			description: "Check the container engine again and show how agents are isolated: the status, the engine and what named it",
 			handler: async (_args, ctx) => orchestrator().isolationCommand(ctx),
+		});
+		pi.registerCommand("resume-agents", {
+			description: "Offer the subagents a restart cut off again: continue, dismiss or keep each for later",
+			handler: async (_args, ctx) => {
+				const live = requireCore();
+				if (!live.resume) {
+					ctx.ui.notify("pstack keeps a run record only in a git repository's main session, so there is nothing to resume here.", "info");
+					return;
+				}
+				const offer = live.resume.offer(ctx.ui, ctx.sessionManager.getSessionId(), { roles: true, own: true });
+				live.resuming = offer;
+				if ((await offer) === 0) ctx.ui.notify("pstack: no cut-off subagents to offer.", "info");
+			},
 		});
 		pi.registerCommand("replan", {
 			description: replanDescription(deps.home),

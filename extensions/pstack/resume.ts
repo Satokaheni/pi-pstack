@@ -1,0 +1,409 @@
+// After a restart: the subagents Pi cut off are offered to the user to continue, dismiss or keep for later. Nothing is
+// continued without a yes. The run journal keeps each saved run's record in runs.json as the run goes.
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { formatElapsed } from "./dashboard.ts";
+import type { EpicState } from "./epic.ts";
+import type { ToolOutput } from "./mechanics.ts";
+import { type Owner, ownerAlive, pidAlive } from "./owners.ts";
+import type { RunJournal, SpawnOptions, SubagentRun } from "./runner.ts";
+import { claimRun, cutOff, loadRuns, prune, type RecordState, type RunRecord, SANDBOX_SESSIONS_DIR, updateRuns } from "./runs.ts";
+import type { Sandbox } from "./sandbox.ts";
+
+export type Choice = "continue" | "dismiss" | "later";
+
+const ALL: Choice[] = ["continue", "dismiss", "later"];
+const LABELS: Record<Choice, string> = { continue: "Continue", dismiss: "Dismiss", later: "Later" };
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * The cut-off runs this window may offer: a role of the active epic when this window drives it, or an own run started
+ * in this conversation. A duck is never offered: its question is gone with the process that asked it.
+ */
+export function offerable(
+	runs: RunRecord[],
+	view: { sessionId: string; epicSlug?: string; ownsEpic: boolean },
+	alive: (o: Owner) => boolean,
+): RunRecord[] {
+	return cutOff(runs, alive).filter((r) =>
+		r.kind === "own" ? r.origin === view.sessionId : r.kind === "role" && view.ownsEpic && view.epicSlug !== undefined && r.epic === view.epicSlug,
+	);
+}
+
+/** The choices for a cut-off run: a role whose story has moved past the step it was on can only be dismissed or kept. */
+export function choicesFor(run: RunRecord, state: EpicState | undefined): Choice[] {
+	if (run.kind !== "role" || !state || run.story === undefined) return ALL;
+	const story = Object.hasOwn(state.stories, run.story) ? state.stories[run.story] : undefined;
+	return story && story.stage === run.stage ? ALL : ["dismiss", "later"];
+}
+
+/** `<agent> · <story or label> · <age> ago · last: <lastTool>` */
+function offerTitle(run: RunRecord, now: number): string {
+	const age = formatElapsed(Math.max(0, now - (run.endedAt ?? run.lastActivity)));
+	return `${run.agent} · ${run.story ?? run.label} · ${age} ago · last: ${run.lastTool ?? "nothing yet"}`;
+}
+
+/** Asks about each run in turn, one select each. Esc, or no answer, keeps it for later. */
+export async function askResume(
+	ui: Pick<ExtensionUIContext, "select">,
+	runs: RunRecord[],
+	choices: (run: RunRecord) => Choice[] = () => ALL,
+	now = Date.now(),
+): Promise<Map<string, Choice>> {
+	const answers = new Map<string, Choice>();
+	for (const run of runs) {
+		const options = choices(run);
+		const picked = await ui.select(offerTitle(run, now), options.map((c) => LABELS[c]));
+		answers.set(run.id, options.find((c) => LABELS[c] === picked) ?? "later");
+	}
+	return answers;
+}
+
+/** `2026-12-14 09:05 UTC` */
+const utc = (at: number): string => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
+/**
+ * The prompt a continued run gets. Pi answers a tool call the restart left without a result with an error result ("No
+ * result provided"), so the run sees that call failed and needs no line about it.
+ */
+export function restartNote(at: number, worktree: string): string {
+	return `You were interrupted by a restart at ${utc(at)}. Your earlier work is in this conversation and in ${worktree}. Check \`git status\` there before you continue, then carry on.`;
+}
+
+/** A run whose session and tree are in the container's volume. */
+export function inContainer(run: RunRecord): boolean {
+	return run.sandboxRunId !== undefined || path.posix.dirname(run.sessionFile) === SANDBOX_SESSIONS_DIR;
+}
+
+/** What the record's state becomes when the run ends: Pi quitting cuts it off; only an explicit stop dismisses it. */
+const endState = (run: SubagentRun): RecordState => (run.endReason === "quit" ? "cut-off" : run.endReason === "stopped" ? "dismissed" : "finished");
+
+/**
+ * Keeps each saved run's record in `<mainRoot>/.pi/pstack/runs.json`: added when it starts, its last tool as it works,
+ * and its state when it ends. `knownAgents` is read at each write: a record of an agent it does not name is dropped.
+ */
+export function recordJournal(mainRoot: string, owner: Owner, knownAgents: () => Set<string>, now: () => number = Date.now): RunJournal {
+	const change = (id: string, edit: (r: RunRecord) => RunRecord) => updateRuns(mainRoot, knownAgents(), (runs) => runs.map((r) => (r.id === id ? edit(r) : r)));
+	return {
+		started(run: SubagentRun, options: SpawnOptions): void {
+			const given = options.record;
+			if (!given || !options.sessionFile) return;
+			const fresh: RunRecord = {
+				id: run.id,
+				kind: given.kind,
+				label: run.label,
+				agent: run.agent,
+				model: run.model,
+				thinking: run.thinking,
+				readonly: options.readonly,
+				readonlyHelper: options.env?.PSTACK_READONLY_HELPER === "1",
+				background: options.background,
+				cwd: run.cwd,
+				worktree: run.worktree,
+				branch: run.branch,
+				epic: given.epic,
+				story: given.story,
+				stage: given.stage,
+				origin: given.origin,
+				sessionFile: options.sessionFile,
+				owner,
+				state: "running",
+				startedAt: run.startedAt,
+				lastActivity: now(),
+				sandboxRunId: given.sandboxRunId,
+				sandboxStart: given.sandboxStart,
+				checkout: given.checkout,
+			};
+			for (const key of Object.keys(fresh) as (keyof RunRecord)[]) if (fresh[key] === undefined) delete fresh[key];
+			updateRuns(mainRoot, knownAgents(), (runs) => {
+				// A continued run keeps its first start and what its new start does not say.
+				const earlier = runs.find((r) => r.id === run.id);
+				const { endedAt: _ended, ...kept } = earlier ?? ({} as Partial<RunRecord>);
+				const next: RunRecord = { ...kept, ...fresh, startedAt: earlier?.startedAt ?? fresh.startedAt };
+				return earlier ? runs.map((r) => (r === earlier ? next : r)) : [...runs, next];
+			});
+		},
+		activity(run: SubagentRun): void {
+			change(run.id, (r) => ({ ...r, lastActivity: now(), ...(run.activity ? { lastTool: run.activity } : {}) }));
+		},
+		ended(run: SubagentRun): void {
+			change(run.id, (r) => ({ ...r, state: endState(run), endedAt: run.endedAt ?? now() }));
+		},
+	};
+}
+
+const fold = (p: string): string => {
+	let resolved = path.resolve(p);
+	try {
+		resolved = realpathSync.native(resolved);
+	} catch {
+		// A folder that is gone is compared as written.
+	}
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+};
+
+/**
+ * Why a container run's recorded checkout must not be used: runs.json can be written by an agent in plain mode, so the
+ * checkout its changes apply to must be the main checkout or one of its linked worktrees.
+ */
+export async function checkoutProblem(
+	mainRoot: string,
+	checkout: string,
+	exec: (file: string, args: string[], cwd: string) => Promise<ToolOutput>,
+): Promise<string | undefined> {
+	const trees = new Set([fold(mainRoot)]);
+	const listed = await exec("git", ["worktree", "list", "--porcelain"], mainRoot);
+	if (!listed.error) for (const line of listed.stdout.split(/\r?\n/)) if (line.startsWith("worktree ")) trees.add(fold(line.slice("worktree ".length)));
+	return trees.has(fold(checkout)) ? undefined : "its recorded checkout is not a worktree of this repo";
+}
+
+/**
+ * Why a run cannot continue in `sandbox`: it ran somewhere else (the host or a container), or its saved session or its
+ * folder is gone. Pi would start a blank run under the old id without the session, and exits on a folder that is gone.
+ */
+export async function placeProblem(run: RunRecord, sandbox: Sandbox, mainRoot: string): Promise<string | undefined> {
+	const container = inContainer(run);
+	if (container && sandbox.mode !== "container") return "it ran in a container, and this session runs agents on the host";
+	if (!container && sandbox.mode !== "plain") return "it ran on the host, and this session runs agents in a container";
+	let file: string;
+	try {
+		file = sandbox.sessionFile(mainRoot, run.id);
+	} catch (error) {
+		return errorText(error);
+	}
+	const same = container ? file === run.sessionFile : fold(file) === fold(run.sessionFile);
+	if (!same) return `its saved session ${run.sessionFile} is not where this session keeps it`;
+	if (!(await sandbox.sessionExists(mainRoot, run.id).catch(() => false))) return `its saved session ${run.sessionFile} is gone`;
+	const folder = run.worktree ?? run.cwd;
+	if (!container) {
+		if (!existsSync(run.cwd) || !statSync(run.cwd).isDirectory()) return `its folder ${run.cwd} is gone`;
+		return undefined;
+	}
+	// The container's own trees are in the volume; /src is the checkout itself.
+	if (folder === "/src" || folder.startsWith("/src/")) return undefined;
+	const there = await sandbox.git(["rev-parse", "--git-dir"], run.cwd).catch((error: unknown) => ({ stdout: "", stderr: "", error: error as Error }));
+	return there.error ? `its folder ${run.cwd} is gone from the container's volume` : undefined;
+}
+
+/** What the resume flow needs of the orchestrator: the epic this window drives, and its cut-off roles. */
+export interface RoleSide {
+	readonly epic: EpicState | undefined;
+	ownsEpic(): boolean;
+	auto(): boolean;
+	/** Undefined when the role run started again, else why not. `claim` takes the record for this window. */
+	continueRole(record: RunRecord, claim: () => boolean): Promise<string | undefined>;
+	/** Frees the steps of these cut-off runs; tells the orchestrator. */
+	dismissRoles(ids: string[]): { notes: string[]; saved: boolean };
+}
+
+export interface ResumeDeps {
+	mainRoot: string;
+	owner: Owner;
+	knownAgents: () => Set<string>;
+	/** The host: its session files are removed through it. */
+	plain: Sandbox;
+	/** The sandbox for the main session's own runs, once the choice under way is made, or why there is none. */
+	ownSandbox: () => Promise<Sandbox | string>;
+	roles: RoleSide;
+	/** Starts an own run again: undefined on success, else why not. */
+	continueOwn(record: RunRecord, claim: () => boolean): Promise<string | undefined>;
+	/** Brings an own container run's work back to the checkout before it is dismissed: report lines. */
+	bringBackOwn(record: RunRecord): Promise<string[]>;
+	exec: (file: string, args: string[], cwd: string) => Promise<ToolOutput>;
+	log: (line: string) => void;
+	alive?: (o: Owner) => boolean;
+	now?: () => number;
+}
+
+type Ui = Pick<ExtensionUIContext, "select" | "notify">;
+
+/** Which cut-off runs an offer covers: the epic's roles, this conversation's own runs, or both. */
+export interface OfferScope {
+	roles: boolean;
+	own: boolean;
+}
+
+/** One core's cut-off runs: pruning the record, recovering the epic's roles, and the offer. */
+export class Resume {
+	private readonly alive: (o: Owner) => boolean;
+	private readonly now: () => number;
+	/** The offer under way: a second one waits for it, so no run is asked about twice at once. */
+	private queue: Promise<void> = Promise.resolve();
+
+	constructor(private readonly deps: ResumeDeps) {
+		this.now = deps.now ?? Date.now;
+		this.alive = deps.alive ?? ((o) => ownerAlive(deps.mainRoot, o, this.now(), pidAlive));
+	}
+
+	/** The records as runs.json has them now; one that does not load is logged and left out. */
+	load(): RunRecord[] {
+		const { runs, dropped } = loadRuns(this.deps.mainRoot, this.deps.knownAgents());
+		if (dropped.length > 0) this.deps.log(`pstack left these runs.json entries out: ${dropped.join(", ")}`);
+		return runs;
+	}
+
+	/** The epic's role runs that a restart (or a window that stopped) cut off: they wait for the user's choice. */
+	cutOffRoles(slug: string): Set<string> {
+		try {
+			return new Set(cutOff(this.load(), this.alive).filter((r) => r.kind === "role" && r.epic === slug).map((r) => r.id));
+		} catch (error) {
+			this.deps.log(`pstack could not read runs.json: ${errorText(error)}`);
+			return new Set();
+		}
+	}
+
+	/** Marks these runs dismissed. */
+	markDismissed(ids: string[]): void {
+		if (ids.length === 0) return;
+		const at = this.now();
+		updateRuns(this.deps.mainRoot, this.deps.knownAgents(), (runs) =>
+			runs.map((r) => (ids.includes(r.id) ? { ...r, state: "dismissed", endedAt: r.endedAt ?? at } : r)),
+		);
+	}
+
+	/** The first session start of the process: once the session's sandbox is chosen, prunes the record, then offers. */
+	startup(ui: Ui | undefined, sessionId: string): Promise<number> {
+		return this.serial(async () => {
+			const sandbox = await this.deps.ownSandbox();
+			await this.prune(typeof sandbox === "string" ? undefined : sandbox);
+			return this.offerNow(ui, sessionId, { roles: true, own: true });
+		});
+	}
+
+	/** Offers the cut-off runs in `scope`: /resume-agents, a /resume to an earlier conversation, a takeover. Resolves to how many were asked about. */
+	offer(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number> {
+		return this.serial(() => this.offerNow(ui, sessionId, scope));
+	}
+
+	/** Runs one offer after the one under way. Never rejects: a failure is logged, and counts as none asked. */
+	private serial(work: () => Promise<number>): Promise<number> {
+		const next = this.queue.then(work).catch((error) => {
+			this.deps.log(`pstack could not offer the cut-off subagents: ${errorText(error)}`);
+			return 0;
+		});
+		this.queue = next.then(() => undefined);
+		return next;
+	}
+
+	/**
+	 * Removes the records prune lets go, with their saved sessions: host files directly, container files (and the run's
+	 * tree in the volume) through the container. A container record waits for a container session to remove it.
+	 */
+	private async prune(sandbox: Sandbox | undefined): Promise<void> {
+		const { mainRoot } = this.deps;
+		const { remove } = prune(this.load(), this.now(), (slug) => epicDone(mainRoot, slug));
+		const gone: string[] = [];
+		for (const run of remove) {
+			try {
+				if (inContainer(run)) {
+					if (sandbox?.mode !== "container") continue;
+					await sandbox.removeSession(mainRoot, run.id);
+					if (run.sandboxRunId) await sandbox.removeRun?.(run.sandboxRunId);
+				} else await this.deps.plain.removeSession(mainRoot, run.id);
+				if (run.sandboxRunId) {
+					for (const ref of [`refs/pstack/runs/${run.sandboxRunId}`, `refs/pstack/unapplied/${run.sandboxRunId}`]) {
+						await this.deps.exec("git", ["update-ref", "-d", ref], mainRoot);
+					}
+				}
+				gone.push(run.id);
+			} catch (error) {
+				this.deps.log(`pstack could not prune run ${run.id}: ${errorText(error)}`);
+			}
+		}
+		if (gone.length > 0) updateRuns(mainRoot, this.deps.knownAgents(), (runs) => runs.filter((r) => !gone.includes(r.id)));
+	}
+
+	private async offerNow(ui: Ui | undefined, sessionId: string, scope: OfferScope): Promise<number> {
+		const { roles } = this.deps;
+		let cut = cutOff(this.load(), this.alive);
+		// A duck's question is gone with the process that asked it: it is dismissed, never offered.
+		const notes: string[] = [];
+		const stale = cut.filter((r) => r.kind === "duck").map((r) => r.id);
+		const owns = roles.ownsEpic();
+		const epic = roles.epic && roles.epic.phase !== "done" ? roles.epic : undefined;
+		if (scope.roles) {
+			for (const r of cut) {
+				const why = r.kind === "role" ? unknownRole(r, epic, owns) : undefined;
+				if (why === undefined) continue;
+				notes.push(`pstack dismissed the cut-off ${r.agent} run ${r.id}: ${why}.`);
+				stale.push(r.id);
+			}
+		}
+		this.markDismissed(stale);
+		for (const note of notes) ui?.notify(note, "warning");
+		cut = cut.filter((r) => !stale.includes(r.id));
+		const list = offerable(cut, { sessionId, epicSlug: epic?.slug, ownsEpic: owns }, this.alive).filter((r) => (r.kind === "role" ? scope.roles : scope.own));
+		if (list.length === 0) return 0;
+		const asked = list.filter((r) => r.kind === "own" || (ui !== undefined && !roles.auto()));
+		const dismissed = list.filter((r) => r.kind === "role" && !asked.includes(r)).map((r) => r.id);
+		// Without a UI, or in auto mode, the epic keeps moving: its cut-off roles are dismissed. Own runs wait for a UI.
+		if (dismissed.length > 0 && roles.dismissRoles(dismissed).saved) this.markDismissed(dismissed);
+		if (!ui || asked.length === 0) return 0;
+		ui.notify(`pstack: ${asked.length} subagent${asked.length === 1 ? " was" : "s were"} cut off when Pi stopped.`, "info");
+		const answers = await askResume(ui, asked, (r) => choicesFor(r, roles.epic), this.now());
+		for (const run of asked) await this.apply(ui, run, answers.get(run.id) ?? "later");
+		return asked.length;
+	}
+
+	/** Carries out one choice. A continue that cannot start says why and offers dismiss instead. */
+	private async apply(ui: Ui, run: RunRecord, choice: Choice): Promise<void> {
+		if (choice === "later") return;
+		if (choice === "continue") {
+			const claim = () => claimRun(this.deps.mainRoot, this.deps.knownAgents(), run.id, this.deps.owner, this.alive) !== undefined;
+			let refused: string | undefined;
+			try {
+				refused = run.kind === "role" ? await this.deps.roles.continueRole(run, claim) : await this.deps.continueOwn(run, claim);
+			} catch (error) {
+				refused = `Cannot continue ${run.id}: ${errorText(error).replace(/\.$/, "")}.`;
+			}
+			if (refused === undefined) {
+				ui.notify(`pstack continued subagent ${run.id} "${run.label}".`, "info");
+				return;
+			}
+			const instead = await ui.select(refused, [LABELS.dismiss, LABELS.later]);
+			if (instead !== LABELS.dismiss) return;
+		}
+		await this.dismiss(ui, run);
+	}
+
+	private async dismiss(ui: Ui, run: RunRecord): Promise<void> {
+		if (run.kind === "role") {
+			const { notes, saved } = this.deps.roles.dismissRoles([run.id]);
+			if (!saved) {
+				ui.notify(notes.join("\n"), "warning");
+				return;
+			}
+		} else if (run.sandboxRunId) {
+			// Its work comes back to the checkout first, instead of waiting in the volume to be pruned.
+			const lines = await this.deps.bringBackOwn(run);
+			if (lines.length > 0) ui.notify(lines.join("\n"), lines.some((l) => l.startsWith("Applied ")) ? "info" : "warning");
+		}
+		this.markDismissed([run.id]);
+	}
+}
+
+/** True when the epic is done, or gone: its roles' records go. */
+function epicDone(mainRoot: string, slug: string): boolean {
+	try {
+		const state = JSON.parse(readFileSync(path.join(mainRoot, ".pi", "pstack", "epics", slug, "state.json"), "utf8"));
+		return state?.phase === "done";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+}
+
+/**
+ * Why a cut-off role is dismissed instead of offered: its epic is not the active one, its story is not in it, or the epic
+ * does not wait on it. Undefined when it may be offered, and for the active epic's roles while another window drives it.
+ */
+function unknownRole(run: RunRecord, epic: EpicState | undefined, owns: boolean): string | undefined {
+	if (!epic || run.epic !== epic.slug) return `its epic ${run.epic ?? "(none)"} is not the active epic`;
+	if (!owns) return undefined;
+	const story = run.story === undefined ? undefined : Object.hasOwn(epic.stories, run.story) ? epic.stories[run.story] : null;
+	if (story === null) return `its story ${run.story} is not in epic ${epic.slug}`;
+	const track = story ?? epic;
+	if (!track.cutOff?.includes(run.id)) return `epic ${epic.slug} does not wait on it`;
+	return undefined;
+}

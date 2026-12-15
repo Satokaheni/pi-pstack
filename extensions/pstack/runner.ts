@@ -313,11 +313,16 @@ export class SubagentManager {
 	 */
 	constructor(
 		private readonly onUsage: (usage: AssistantUsage) => void,
-		private readonly journal?: RunJournal,
+		protected journal?: RunJournal,
 		options: { idRoot?: string; now?: () => number } = {},
 	) {
 		this.idRoot = options.idRoot;
 		this.now = options.now ?? Date.now;
+	}
+
+	/** The journal that keeps each saved run's record, for a manager made before it (one a caller passed in). */
+	useJournal(journal: RunJournal | undefined): void {
+		this.journal = journal;
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -384,7 +389,7 @@ export class SubagentManager {
 	}
 
 	/** Calls the journal for a run that saves its session. A journal that throws is logged; the run goes on. */
-	private tell(options: SpawnOptions, call: (journal: RunJournal) => void): void {
+	protected tell(options: SpawnOptions, call: (journal: RunJournal) => void): void {
 		if (!this.journal || !options.sessionFile) return;
 		try {
 			call(this.journal);

@@ -461,3 +461,30 @@ test("flag_risky after a refused save returns only the refusal", async () => {
 	assert.equal(text, LOST);
 	assert.equal(readFileSync(stateFile(state.slug), "utf8"), before);
 });
+
+test("a takeover keeps the dead owner's cut-off roles waiting and offers them", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true });
+	let aAlive = true;
+	const a = window(A, () => true);
+	await a.orchestrator.sessionStart(a.ctx);
+	// The first window's role runs when it stops: a3 was journaled, a4 was not.
+	saveEpic(dirs.repo, { ...readState(state.slug), stories: { s1: { ...readState(state.slug).stories.s1, running: ["a3", "a4"] } } });
+	const b = window(B, (o) => o.instance === A.instance && aAlive);
+	const offers: unknown[] = [];
+	const asked: string[] = [];
+	b.orchestrator.resumeHooks = {
+		cutOffRoles: (slug) => (asked.push(slug), new Set(["a3"])),
+		dismissed: () => {},
+		offerRoles: (ui) => offers.push(ui),
+	};
+	await b.orchestrator.sessionStart(b.ctx);
+	assert.equal(b.orchestrator.ownsEpic(), false);
+	aAlive = false;
+	b.clock.now += HEARTBEAT_MS;
+	assert.equal(b.orchestrator.ownsEpic(), true);
+	assert.deepEqual(asked, [state.slug]);
+	const saved = readState(state.slug).stories.s1;
+	assert.deepEqual(saved.running, ["a3"]);
+	assert.deepEqual(saved.cutOff, ["a3"]);
+	assert.equal(offers.length, 1, "the same offer as at startup, for the roles");
+});

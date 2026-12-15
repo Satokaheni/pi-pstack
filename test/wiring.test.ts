@@ -862,13 +862,20 @@ class FakeContainer implements Sandbox {
 		return [`Applied run ${id}'s changes to the checkout (1 file).`];
 	}
 	async stopRun(_runId: string, _pid: number | undefined, _exited?: () => boolean): Promise<void> {}
+	/** Whether a saved session is in the volume. */
+	sessions = false;
 	sessionFile(_mainRoot: string, runId: string): string {
 		return `/work/.pstack/sessions/${runId}.jsonl`;
 	}
 	async sessionExists(): Promise<boolean> {
-		return false;
+		return this.sessions;
 	}
-	async removeSession(): Promise<void> {}
+	async removeSession(_mainRoot: string, runId: string): Promise<void> {
+		this.calls.push(`remove session ${runId}`);
+	}
+	async removeRun(runId: string): Promise<void> {
+		this.calls.push(`remove run ${runId}`);
+	}
 	async seedEpic(_mainRoot: string, slug: string): Promise<void> {
 		this.calls.push(`seed ${slug}`);
 		this.check("seed");
@@ -1563,7 +1570,7 @@ test("a worktree run's branch is exported to the host when it finishes", async (
 	assert.ok(!container.calls.includes("export pstack/s1-a3") && !container.calls.includes("export pstack/s1-a4"));
 	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
 
-	// An export the engine cuts short is reported, with where the branch is.
+	// An export the engine cuts short is reported, with where the branch is. The next Pi's ids go on past the recorded runs.
 	const dying = new FakeContainer("export");
 	const d = setup(ALL_MODELS, OK, { model: "anthropic/claude-opus-5", deps: { chooseSandbox: async () => DOCKER(dying) } });
 	await d.start();
@@ -1571,10 +1578,10 @@ test("a worktree run's branch is exported to the host when it finishes", async (
 	await d.command("orchestrator", "off");
 	await d.tool("task", { description: "fix it", prompt: "p", worktree: true });
 	report = d.nextMessage();
-	d.manager.finish("a1", undefined);
+	d.manager.finish("a5", undefined);
 	text = await report;
 	assert.ok(
-		text.endsWith("the docker engine stopped answering (docker exited 125: Cannot connect to the Docker daemon). Branch pstack/s1-a1 was not brought to the host repo; it is in the container's volume at /work/trees/s1-a1."),
+		text.endsWith("the docker engine stopped answering (docker exited 125: Cannot connect to the Docker daemon). Branch pstack/s1-a5 was not brought to the host repo; it is in the container's volume at /work/trees/s1-a5."),
 		text,
 	);
 });
@@ -1626,7 +1633,8 @@ test("the main session's own runs save their sessions and carry what their recor
 	await w.tool("task", { description: "edit it", prompt: "p" });
 	const [options] = w.manager.started;
 	const key = options.cwd.slice("/work/runs/".length);
-	assert.equal(options.sessionFile, "/work/.pstack/sessions/a1.jsonl");
+	// a1 is the first session's recorded run, so this Pi starts at a2.
+	assert.equal(options.sessionFile, "/work/.pstack/sessions/a2.jsonl");
 	assert.deepEqual(options.record, { kind: "own", origin: "test-session", sandboxRunId: key, sandboxStart: "e".repeat(40), checkout: "/host/repo" });
 	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
 
@@ -1746,4 +1754,135 @@ test("in a container session the duck and own tasks on a provider with no API ke
 	assert.equal(await w.tool("task", { description: "edit it", prompt: "p", model: "openai/gpt-6-sol", worktree: true }), refusal);
 	assert.equal(w.manager.started.length, 0);
 	assert.deepEqual(box.commands, []);
+});
+
+// ---- after a restart: cut-off container runs ----
+
+const GONE = { instance: "gone", pid: 2_000_000_000 };
+const RUN_KEY = "a3-0123abcd";
+const runsFile = (): string => join(dirs.repo, ".pi", "pstack", "runs.json");
+const records = (): { id: string; state: string }[] => (existsSync(runsFile()) ? JSON.parse(readFileSync(runsFile(), "utf8")) : []);
+
+/** An own in-place run in the container, cut off when its Pi stopped. */
+function cutOffContainerRun(over: Record<string, unknown> = {}): void {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	const run = {
+		id: "a3",
+		kind: "own",
+		label: "edit it",
+		agent: "general",
+		readonly: false,
+		readonlyHelper: false,
+		background: true,
+		cwd: `/work/runs/${RUN_KEY}`,
+		sessionFile: "/work/.pstack/sessions/a3.jsonl",
+		owner: GONE,
+		state: "running",
+		startedAt: Date.now() - 3_600_000,
+		lastActivity: Date.now() - 3_600_000,
+		origin: "test-session",
+		sandboxRunId: RUN_KEY,
+		sandboxStart: "e".repeat(40),
+		checkout: dirs.repo,
+		...over,
+	};
+	writeFileSync(runsFile(), JSON.stringify([run]));
+}
+
+/** A container session over FakeContainer mounting this test's repository, answering each offer with `answers` in turn. */
+async function containerSession(container: FakeContainer, answers: (string | undefined)[]) {
+	container.mainRoot = dirs.repo;
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, OK, {
+		model: "anthropic/claude-opus-5",
+		deps: { chooseSandbox: async () => DOCKER(container) },
+		ui: { select: async (title: string) => (asked.push(title), answers.shift()) },
+	});
+	await w.start();
+	await [...cores().values()].find((c) => c.manager === w.manager)?.resuming;
+	return { ...w, asked };
+}
+
+test("dismissing a cut-off own container run brings its work back first", async () => {
+	cutOffContainerRun();
+	const container = new FakeContainer();
+	const w = await containerSession(container, ["Dismiss"]);
+	assert.deepEqual(container.calls, [`finish in place ${RUN_KEY}`]);
+	assert.ok(w.calls.notes.includes(`Applied run ${RUN_KEY}'s changes to the checkout (1 file).`), w.calls.notes.join("\n"));
+	assert.equal(records()[0].state, "dismissed");
+	assert.equal(w.manager.started.length, 0);
+});
+
+test("a refused bring-back still dismisses the run, and says its work stays in the volume until it is pruned", async () => {
+	cutOffContainerRun();
+	const container = new FakeContainer();
+	container.finishPaused = true;
+	const w = await containerSession(container, ["Dismiss"]);
+	assert.deepEqual(container.calls, [`finish in place ${RUN_KEY}`]);
+	assert.ok(w.calls.notes.some((n) => n.includes(`Its work stays in /work/runs/${RUN_KEY} until it is pruned.`)), w.calls.notes.join("\n"));
+	assert.equal(records()[0].state, "dismissed");
+});
+
+test("continuing an own container run works in its own tree from its recorded start, and brings its work back when it ends", async () => {
+	cutOffContainerRun();
+	const container = new FakeContainer();
+	container.sessions = true;
+	const w = await containerSession(container, ["Continue"]);
+	assert.equal(w.manager.started.length, 1);
+	const [options] = w.manager.started;
+	assert.equal(options.cwd, `/work/runs/${RUN_KEY}`);
+	assert.equal(options.sessionFile, "/work/.pstack/sessions/a3.jsonl");
+	assert.equal(options.record?.sandboxRunId, RUN_KEY);
+	assert.equal(options.record?.origin, "test-session");
+	assert.ok(!container.calls.some((c) => c.startsWith("start in place")), "never startInPlace");
+	const report = w.nextMessage();
+	w.manager.finish("a3", undefined);
+	assert.ok((await report).endsWith(`Applied run ${RUN_KEY}'s changes to the checkout (1 file).`));
+});
+
+test("a recorded checkout that is not a worktree of this repo is refused on continue and not brought back on dismiss", async () => {
+	cutOffContainerRun({ checkout: join(dirs.home, "elsewhere") });
+	const container = new FakeContainer();
+	container.sessions = true;
+	const w = await containerSession(container, ["Continue", "Dismiss"]);
+	assert.equal(w.asked[1], "Cannot continue a3: its recorded checkout is not a worktree of this repo.");
+	assert.equal(w.manager.started.length, 0);
+	assert.ok(!container.calls.some((c) => c.includes("in place")), "nothing started or applied in place");
+	assert.ok(w.calls.notes.some((n) => n.includes("its recorded checkout is not a worktree of this repo") && n.includes(`/work/runs/${RUN_KEY}`)), w.calls.notes.join("\n"));
+	assert.equal(records()[0].state, "dismissed");
+});
+
+test("a run recorded on the host is not continued in a container session", async () => {
+	mkdirSync(join(dirs.repo, ".pi", "pstack", "sessions"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "sessions", "a3.jsonl"), "{}\n");
+	cutOffContainerRun({ cwd: dirs.repo, sessionFile: join(dirs.repo, ".pi", "pstack", "sessions", "a3.jsonl"), sandboxRunId: undefined, sandboxStart: undefined, checkout: undefined });
+	const container = new FakeContainer();
+	const w = await containerSession(container, ["Continue", undefined]);
+	assert.equal(w.asked[1], "Cannot continue a3: it ran on the host, and this session runs agents in a container.");
+	assert.equal(w.manager.started.length, 0);
+});
+
+test("pruning a container run removes its /work/runs folder", async () => {
+	cutOffContainerRun({ state: "finished", endedAt: Date.now() - 8 * 24 * 3_600_000 });
+	const container = new FakeContainer();
+	const w = await containerSession(container, []);
+	assert.deepEqual(container.calls, ["remove session a3", `remove run ${RUN_KEY}`]);
+	assert.deepEqual(records(), []);
+	const refs = w.calls.exec.filter((c) => c.args[0] === "update-ref").map((c) => c.args.join(" "));
+	assert.deepEqual(refs, [`update-ref -d refs/pstack/runs/${RUN_KEY}`, `update-ref -d refs/pstack/unapplied/${RUN_KEY}`]);
+});
+
+test("a continued own worktree run in a container brings its whole branch back, with no start from the Pi that stopped", async () => {
+	cutOffContainerRun({ cwd: "/work/trees/s1-a3", worktree: "/work/trees/s1-a3", branch: "pstack/s1-a3", sandboxRunId: undefined, sandboxStart: undefined, checkout: undefined });
+	const container = new FakeContainer();
+	container.sessions = true;
+	const w = await containerSession(container, ["Continue"]);
+	assert.equal(w.manager.started.length, 1);
+	assert.deepEqual(w.manager.started[0].worktree, { branch: "pstack/s1-a3", dir: "/work/trees/s1-a3" });
+	const report = w.nextMessage();
+	w.manager.finish("a3", undefined);
+	assert.ok((await report).endsWith("Branch pstack/s1-a3 is in the host repo."));
+	assert.ok(!container.calls.includes("git rev-parse HEAD"), "no start read from the tree");
+	assert.ok(!container.calls.some((c) => c.startsWith("git rev-list")), "nothing counted from a start it does not have");
+	assert.ok(container.calls.includes("export pstack/s1-a3"));
 });

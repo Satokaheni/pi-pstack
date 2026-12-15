@@ -10,6 +10,7 @@ import {
 	approve,
 	checkSpawn,
 	commitsWork,
+	dismissAllCutOff,
 	phaseAfter,
 	recordExit,
 	recordPaused,
@@ -17,6 +18,7 @@ import {
 	recordSpawn,
 	recordUncommitted,
 	replan,
+	resolveCutOff,
 	setRisky,
 	startEpic,
 	stepForPhase,
@@ -48,11 +50,12 @@ import type { ExtraPrs } from "./pr-state.ts";
 import { ReviewResultSchema, schemaForResult, type Finding } from "./results.ts";
 import { nextSteps, planPending, spawnProblem, stepsOfRole, type Board, type RoleRun } from "./next.ts";
 import { normalizeReview } from "./review.ts";
+import { choicesFor, placeProblem, restartNote } from "./resume.ts";
 import { configDirs, loadRoles, type Role } from "./roles.ts";
 import { isSandboxPaused, PlainSandbox, type Sandbox, SandboxPaused } from "./sandbox.ts";
 import { agentProblems, agentsOf, appliesTo, findStep, replanTargets, resultKindOf, workflowProblems, type Step as WorkflowStep } from "./steps.ts";
 import type { SubagentManager, SubagentRun } from "./runner.ts";
-import { savesRuns } from "./runs.ts";
+import { type RunRecord, savesRuns } from "./runs.ts";
 import { checkoutRoot, ensureExcluded, epicDir, lessonsFile, loadActiveEpic, mainCheckoutRoot, recoverAfterRestart, saveEpic } from "./store.ts";
 import { DEFAULT_WORKFLOW, EPIC_PAUSED, loadWorkflow, type WorkflowConfig } from "./workflow.ts";
 
@@ -94,6 +97,22 @@ export interface Ownership {
 const WAKE_GAP_MS = 60_000;
 /** How long after waking a stale owner whose pid is alive still counts as alive: it woke too, and gets time to beat. */
 const WAKE_GRACE_MS = 45_000;
+
+/** What the run record tells the orchestrator about cut-off roles, and how it offers them (set by the core). */
+export interface ResumeHooks {
+	/** The epic's role runs the record says were cut off: they keep waiting for the user's choice. */
+	cutOffRoles(slug: string): ReadonlySet<string>;
+	/** These cut-off roles were dismissed without asking (no UI, or auto mode): their records say so. */
+	dismissed(ids: string[]): void;
+	/** Offers the epic's cut-off roles, as at startup. */
+	offerRoles(ui: ExtensionContext["ui"] | undefined): void;
+}
+
+/** Every run id an epic lists as running, its stories' included. */
+const runningIds = (state: EpicState): string[] => [...state.running, ...Object.values(state.stories).flatMap((s) => s.running)];
+
+/** The ids a recovered epic still waits on. */
+const cutOffIds = (state: EpicState): string[] => [...(state.cutOff ?? []), ...Object.values(state.stories).flatMap((s) => s.cutOff ?? [])];
 
 /** The refusal a window gives for every epic write while another window drives the epic. */
 export const drivenElsewhere = (epic: { name: string }): string => `epic ${epic.name} is driven by another Pi window`;
@@ -156,6 +175,8 @@ export class Orchestrator {
 	private drives: string | undefined;
 	/** When a window that does not own the epic last read state.json. */
 	private lastRead: number | undefined;
+	/** The run record's side of a restart or takeover: set by the core that has one. */
+	resumeHooks: ResumeHooks | undefined;
 
 	constructor(
 		private readonly link: PiLink,
@@ -465,12 +486,26 @@ export class Orchestrator {
 		const root = this.mainRoot;
 		if (!root) return;
 		const { epic } = loadActiveEpic(root);
-		this.epic = epic && recoverAfterRestart(epic, new Set());
+		const recovered = epic && this.recoverRoles(epic);
+		this.epic = recovered?.state;
 		this.drives = epic?.slug;
 		this.changed();
-		if (!epic) return;
+		if (!epic || !recovered) return;
 		this.ui?.notify(`pstack: this window now drives epic "${epic.name}": the Pi window that drove it stopped.`, "info");
+		this.resumeHooks?.dismissed(recovered.dismissed);
 		this.resumeAfterRestart(`Took over epic "${epic.name}" from a Pi window that stopped.`);
+		this.resumeHooks?.offerRoles(this.ui);
+	}
+
+	/**
+	 * After a restart or a takeover: the roles the record says were cut off keep waiting for the user's choice, and every
+	 * other run the epic lists is dropped. Without a UI to ask, or in auto mode, those roles are dismissed too, so the epic
+	 * keeps moving; `dismissed` names them.
+	 */
+	private recoverRoles(epic: EpicState): { state: EpicState; dismissed: string[] } {
+		const recovered = recoverAfterRestart(epic, this.resumeHooks?.cutOffRoles(epic.slug) ?? new Set());
+		if (this.ui && !this.auto()) return { state: recovered, dismissed: [] };
+		return { state: dismissAllCutOff(recovered), dismissed: cutOffIds(recovered) };
 	}
 
 	/** A window that does not drive the epic reads state.json again, at most every HEARTBEAT_MS, to show it current. */
@@ -582,8 +617,12 @@ export class Orchestrator {
 		this.ui = undefined;
 	}
 
-	/** The first session of the process: loads the active epic and redoes the test runs and PRs due when Pi stopped. */
-	async sessionStart(ctx: ExtensionContext): Promise<void> {
+	/**
+	 * The first session of the process: loads the active epic and redoes the test runs and PRs due when Pi stopped. The
+	 * roles the run record says were cut off keep waiting for the user's choice (resumeHooks). Returns the cut-off roles
+	 * it dismissed instead, having no UI to ask or being in auto mode.
+	 */
+	async sessionStart(ctx: ExtensionContext): Promise<string[]> {
 		// The active epic is read before the settings: it runs its stored steps, so workflow.json loads for it as for a spawn.
 		const found = this.root(ctx.cwd);
 		const { epic, skipped } = found ? loadActiveEpic(found) : { epic: undefined, skipped: [] };
@@ -592,8 +631,10 @@ export class Orchestrator {
 			// The recovery below is this window's takeover, if it gets the epic.
 			this.drives = epic?.slug;
 		}
+		// An epic from before the run record lists ids no record has: a new run never takes one of them.
+		if (epic) this.manager.seedIds(runningIds(epic));
 		const { root, loaded } = this.bindSession(ctx);
-		if (!root) return;
+		if (!root) return [];
 		// Once per core: a later session of the process (/new, /resume) keeps the session's sandbox.
 		if (this.generation === 0) void this.choose(root);
 		if (skipped.length > 0) {
@@ -601,23 +642,25 @@ export class Orchestrator {
 		}
 		if (!epic) {
 			this.changed();
-			return;
+			return [];
 		}
 		if (!this.ownsEpic()) {
 			// Another window drives it: this one shows it and leaves its runs and state.json alone.
 			this.ui?.notify(drivenElsewhere(epic), "info");
 			this.changed();
-			return;
+			return [];
 		}
-		this.epic = recoverAfterRestart(epic, new Set());
+		const { state, dismissed } = this.recoverRoles(epic);
+		this.epic = state;
 		if (!loaded) {
 			// Paused until workflow.json loads (bindSession said so): the runs Pi lost are cleared, and the recovery waits for the next settings load.
 			saveEpic(root, this.epic);
 			this.changed();
 			this.recoveryDeferred = true;
-			return;
+			return dismissed;
 		}
 		this.resumeAfterRestart(`Resumed epic "${epic.name}" after a restart.`);
+		return dismissed;
 	}
 
 	/** Set when a restart found workflow.json unloadable: the restart's recovery runs once the settings load. */
@@ -835,38 +878,22 @@ export class Orchestrator {
 			Object.assign(state.stories[story], { worktree: worktree.dir, branch: worktree.branch, base: worktree.base });
 			if (worktree.start) state.stories[story].startSha = worktree.start;
 		}
-		const spawned = story === undefined ? undefined : state.stories[story];
-		const testCommand = spawned ? resolveTestCommand(config, spawned, spawned.worktree, root) : undefined;
-		const step = findStep(state.steps, stage) as WorkflowStep;
-		const toPath = briefPaths(sandbox, root, state.slug, this.pkgDir);
-		const facts = extensionFacts({
-			state,
-			config,
-			mainRoot: root,
-			step: stage,
-			story,
-			testCommand,
-			lessonsPath: lessonsFile(root),
-			roleFiles: [...roles.values()].map((r) => r.source),
-			userAgentsDir: this.effects.userAgentsDir(),
-			toPath,
-		});
-		const lessons = role.kind === "author" ? recentLessons(lessonsFile(root), role.name, config.lessonsPerBrief) : "";
+		const brief = this.roleBrief(role, state, config, roles, root, stage, story, sandbox);
 		const background = (params.run_in_background ?? true) && ctx.hasUI;
 		const run = this.manager.start(id, {
 			label: params.description,
 			agent: role.name,
-			prompt: `${params.prompt}\n\n${facts}`,
+			prompt: `${params.prompt}\n\n${brief.facts}`,
 			cwd: worktree?.dir ?? root,
 			model: choice.model,
 			thinking: choice.thinking,
 			modelNote: choice.note,
 			readonly: role.readonly,
 			background,
-			agentPrompt: rolePrompt(role, this.pkgDir, lessons, toPath),
+			agentPrompt: brief.agentPrompt,
 			worktree: worktree && { branch: worktree.branch, dir: worktree.dir },
 			depth: 0,
-			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: stage, PSTACK_RESULT: resultKindOf(step) ?? "", PSTACK_STORY: story ?? "" },
+			env: brief.env,
 			role: role.name,
 			story,
 			stage,
@@ -889,6 +916,142 @@ export class Orchestrator {
 		const after = background ? " Its report and what to spawn next arrive as a message when it finishes." : "";
 		const started = `Started subagent ${id} "${params.description}" as ${what} on ${shortModel(choice.model, choice.thinking) || "the default model"}${where}.${after}`;
 		return { run, started: [...notes, started].join("\n") };
+	}
+
+	/**
+	 * What a role run of `stage` is given beyond its task: the facts for its brief, its role prompt and its environment
+	 * (role, step, result kind, story). A spawn and a continue both build them here.
+	 */
+	private roleBrief(
+		role: Role,
+		state: EpicState,
+		config: WorkflowConfig,
+		roles: Map<string, Role>,
+		root: string,
+		stage: string,
+		story: string | undefined,
+		sandbox: Sandbox,
+	): { facts: string; agentPrompt: string; env: Record<string, string> } {
+		const spawned = story === undefined ? undefined : state.stories[story];
+		const testCommand = spawned ? resolveTestCommand(config, spawned, spawned.worktree, root) : undefined;
+		const step = findStep(state.steps, stage) as WorkflowStep;
+		const toPath = briefPaths(sandbox, root, state.slug, this.pkgDir);
+		const facts = extensionFacts({
+			state,
+			config,
+			mainRoot: root,
+			step: stage,
+			story,
+			testCommand,
+			lessonsPath: lessonsFile(root),
+			roleFiles: [...roles.values()].map((r) => r.source),
+			userAgentsDir: this.effects.userAgentsDir(),
+			toPath,
+		});
+		const lessons = role.kind === "author" ? recentLessons(lessonsFile(root), role.name, config.lessonsPerBrief) : "";
+		return {
+			facts,
+			agentPrompt: rolePrompt(role, this.pkgDir, lessons, toPath),
+			env: { PSTACK_ROLE: role.name, PSTACK_STAGE: stage, PSTACK_RESULT: resultKindOf(step) ?? "", PSTACK_STORY: story ?? "" },
+		};
+	}
+
+	// ---- cut-off roles ----
+
+	/**
+	 * Continues a role run a restart cut off, from its saved session under the same id, on its recorded model, with its
+	 * role prompt and environment rebuilt as at spawn. It passes the same checks as a spawn: the epic's sandbox (waiting
+	 * for the choice under way), a run recorded in the place the epic's agents run now, an API key in a container. `claim`
+	 * takes the record for this window, after every check. Undefined on success, else why not.
+	 */
+	async continueRole(record: RunRecord, claim: () => boolean = () => true): Promise<string | undefined> {
+		const why = (reason: string) => `Cannot continue ${record.id}: ${reason.replace(/\.$/, "")}.`;
+		const root = this.mainRoot;
+		const stage = record.stage;
+		const epic = this.epic;
+		if (!root || !epic || epic.phase === "done" || record.epic !== epic.slug) return why("its epic is not the active epic");
+		if (!this.ownsEpic()) return why(drivenElsewhere(epic));
+		if (stage === undefined) return why("its step is not recorded");
+		const story = record.story;
+		const s = story === undefined ? undefined : storyOf(epic, story);
+		if (story !== undefined && !s) return why(`story ${story} is not in the epic`);
+		if (!(s ?? epic).cutOff?.includes(record.id)) return why("the epic does not wait on it");
+		if (!choicesFor(record, epic).includes("continue")) return why(`its story has moved past ${stage}`);
+		let settings: ReturnType<Orchestrator["settings"]>;
+		try {
+			settings = this.settings();
+		} catch (error) {
+			return why(`pstack configuration error: ${errorText(error)}`);
+		}
+		const role = settings.roles.get(record.agent);
+		if (!role) return why(`no role file defines ${record.agent}`);
+		if (this.choosing && this.sandboxProblem()) await this.choosing;
+		const paused = this.sandboxProblem();
+		if (paused) return why(paused);
+		const sandbox = this.sandbox();
+		const place = await placeProblem(record, sandbox, root);
+		if (place) return why(place);
+		const keyless = sandbox.keyProblem?.(record.model);
+		if (keyless) return why(keyless);
+		try {
+			await sandbox.seedEpic(root, epic.slug);
+		} catch (error) {
+			return why(isSandboxPaused(error) ? (this.sandboxProblem() ?? error.message) : `could not copy the epic folder into the sandbox: ${errorText(error)}`);
+		}
+		const away = this.elsewhere();
+		if (away) return why(away);
+		// A run that ended while the sandbox worked may have changed the epic.
+		const state = this.epic as EpicState;
+		if (!(story === undefined ? state : storyOf(state, story))?.cutOff?.includes(record.id)) return why("the epic does not wait on it");
+		if (!claim()) return why("another Pi window took it");
+		const brief = this.roleBrief(role, state, settings.config, settings.roles, root, stage, story, sandbox);
+		let run: SubagentRun;
+		try {
+			run = this.manager.start(record.id, {
+				label: record.label,
+				agent: role.name,
+				prompt: "",
+				cwd: record.cwd,
+				model: record.model,
+				thinking: record.thinking,
+				readonly: record.readonly,
+				background: true,
+				agentPrompt: brief.agentPrompt,
+				worktree: record.worktree && record.branch ? { branch: record.branch, dir: record.worktree } : undefined,
+				depth: 0,
+				env: brief.env,
+				role: role.name,
+				story,
+				stage,
+				sandbox,
+				sessionFile: record.sessionFile,
+				continueNote: restartNote(record.endedAt ?? record.lastActivity, record.worktree ?? record.cwd),
+				record: { kind: "role", epic: state.slug, story, stage },
+			});
+		} catch (error) {
+			return why(errorText(error));
+		}
+		this.roleRuns.set(record.id, { role: role.name, stage, story });
+		const recorded = this.save(resolveCutOff(state, record.id, "continue"));
+		if (!recorded.saved) {
+			this.roleRuns.delete(record.id);
+			this.manager.stop(record.id);
+			return why(recorded.notes.join(" "));
+		}
+		void run.done.then((finished) => this.followUp(this.onExit(finished), this.report(finished)));
+		return undefined;
+	}
+
+	/** Dismisses cut-off role runs: their steps can spawn again, and the orchestrator hears so with what is next. */
+	dismissRoles(ids: string[]): { notes: string[]; saved: boolean } {
+		const epic = this.epic;
+		if (!epic || ids.length === 0) return { notes: [], saved: true };
+		const result = this.save(ids.reduce((state, id) => resolveCutOff(state, id, "dismiss"), epic));
+		if (result.saved) {
+			const which = ids.length === 1 ? `run ${ids[0]}; its step` : `runs ${ids.join(", ")}; their steps`;
+			void this.followUp(Promise.resolve([...result.notes, `Dismissed the cut-off ${which} can start again.`]));
+		}
+		return result;
 	}
 
 	// ---- results and effects ----

@@ -1,0 +1,405 @@
+// After a restart: which cut-off subagents are offered, what continue, dismiss and later do, and the run record's journal.
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, beforeEach, test } from "node:test";
+import { cores, processOwner } from "../extensions/pstack/core.ts";
+import type { Owner } from "../extensions/pstack/owners.ts";
+import { askResume, choicesFor, offerable, recordJournal, restartNote } from "../extensions/pstack/resume.ts";
+import { childEnv, SubagentManager } from "../extensions/pstack/runner.ts";
+import type { PiLaunch, Sandbox } from "../extensions/pstack/sandbox.ts";
+import type { RunRecord } from "../extensions/pstack/runs.ts";
+import { ALL_MODELS, dirs, type FakeManager, freshDirs, readState, removeDirs, saveSmall, setup } from "./wiring-helpers.ts";
+
+beforeEach(freshDirs);
+after(removeDirs);
+
+/** A window that is gone: no heartbeat file, and a pid no process has. */
+const DEAD: Owner = { instance: "gone", pid: 2_000_000_000 };
+const LIVE: Owner = { instance: "here", pid: 1 };
+const alive = (o: Owner) => o.instance === LIVE.instance;
+const HOUR = 60 * 60 * 1000;
+
+const sessionPath = (id: string): string => join(dirs.repo, ".pi", "pstack", "sessions", `${id}.jsonl`);
+const runsPath = (): string => join(dirs.repo, ".pi", "pstack", "runs.json");
+
+function record(over: Partial<RunRecord> & { id: string }): RunRecord {
+	return {
+		kind: "own",
+		label: "look around",
+		agent: "general",
+		readonly: false,
+		readonlyHelper: false,
+		background: true,
+		cwd: dirs.repo,
+		sessionFile: sessionPath(over.id),
+		owner: DEAD,
+		state: "running",
+		startedAt: Date.now() - 2 * HOUR,
+		lastActivity: Date.now() - 2 * HOUR,
+		lastTool: "$ npm test",
+		origin: "test-session",
+		...over,
+	};
+}
+
+function writeRuns(runs: RunRecord[]): void {
+	mkdirSync(join(dirs.repo, ".pi", "pstack"), { recursive: true });
+	writeFileSync(runsPath(), JSON.stringify(runs));
+}
+
+const readRuns = (): RunRecord[] => (existsSync(runsPath()) ? JSON.parse(readFileSync(runsPath(), "utf8")) : []);
+const recordOf = (id: string): RunRecord | undefined => readRuns().find((r) => r.id === id);
+
+/** The saved session Pi would have written. */
+function saveSession(id: string): void {
+	mkdirSync(join(dirs.repo, ".pi", "pstack", "sessions"), { recursive: true });
+	writeFileSync(sessionPath(id), '{"type":"session","id":"x"}\n');
+}
+
+/** Waits for the offer the session start runs in the background. */
+async function offered(manager: SubagentManager): Promise<void> {
+	const core = [...cores().values()].find((c) => c.manager === manager);
+	await core?.resuming;
+}
+
+/** A role run of the small epic's story s1, cut off at its step. */
+const roleRecord = (slug: string, over: Partial<RunRecord> & { id: string }): RunRecord =>
+	record({ kind: "role", agent: "code-writer", label: "code", epic: slug, story: "s1", stage: "code", cwd: dirs.wt, worktree: dirs.wt, branch: "pstack/s1", origin: undefined, ...over });
+
+// ---- what is offered ----
+
+test("offerable lists an own run only in the conversation that started it", () => {
+	const runs = [
+		record({ id: "a1", origin: "conv-1" }),
+		record({ id: "a2", origin: "conv-2" }),
+		record({ id: "a3", origin: "conv-1", state: "finished" }),
+		record({ id: "a4", origin: "conv-1", owner: LIVE }),
+		record({ id: "a5", origin: "conv-1", state: "cut-off", owner: LIVE }),
+	];
+	const ids = (sessionId: string) => offerable(runs, { sessionId, ownsEpic: true }, alive).map((r) => r.id);
+	assert.deepEqual(ids("conv-1"), ["a1", "a5"], "cut off (a dead owner, or marked), and started here; not finished, not a live window's");
+	assert.deepEqual(ids("conv-2"), ["a2"]);
+	assert.deepEqual(ids("conv-3"), []);
+});
+
+test("offerable lists epic roles only in the window that owns the epic", () => {
+	const runs = [
+		record({ id: "a1", kind: "role", epic: "e1", origin: undefined }),
+		record({ id: "a2", kind: "role", epic: "e2", origin: undefined }),
+		record({ id: "a3", kind: "duck", epic: "e1", origin: undefined }),
+	];
+	const ids = (view: { epicSlug?: string; ownsEpic: boolean }) => offerable(runs, { sessionId: "conv-1", ...view }, alive).map((r) => r.id);
+	assert.deepEqual(ids({ epicSlug: "e1", ownsEpic: true }), ["a1"], "the active epic's role; a duck is never offered");
+	assert.deepEqual(ids({ epicSlug: "e1", ownsEpic: false }), [], "another window drives the epic");
+	assert.deepEqual(ids({ ownsEpic: true }), [], "no active epic");
+});
+
+test("a role whose story has moved past its step is offered dismiss and later only", () => {
+	const state = saveSmall({ stage: "code-review" });
+	const role = roleRecord(state.slug, { id: "a3" });
+	assert.deepEqual(choicesFor(role, state), ["dismiss", "later"]);
+	assert.deepEqual(choicesFor({ ...role, stage: "code-review" }, state), ["continue", "dismiss", "later"]);
+	assert.deepEqual(choicesFor(record({ id: "a4" }), state), ["continue", "dismiss", "later"]);
+});
+
+test("askResume asks once per run with its agent, story or label, age and last tool; Esc is later", async () => {
+	const asked: { title: string; options: string[] }[] = [];
+	const answers = ["Continue", undefined, "Dismiss"];
+	const ui = {
+		select: async (title: string, options: string[]) => {
+			asked.push({ title, options });
+			return answers.shift();
+		},
+	};
+	const now = Date.now();
+	const runs = [
+		record({ id: "a1", agent: "code-writer", story: "s1", lastActivity: now - 2 * HOUR }),
+		record({ id: "a2", label: "find the retry code", lastActivity: now - 5 * 60_000, lastTool: "grep retry" }),
+		record({ id: "a3", lastTool: undefined }),
+	];
+	const choices = await askResume(ui as never, runs, (r) => (r.id === "a3" ? ["dismiss", "later"] : ["continue", "dismiss", "later"]), now);
+	assert.deepEqual([...choices], [["a1", "continue"], ["a2", "later"], ["a3", "dismiss"]]);
+	assert.equal(asked[0].title, "code-writer · s1 · 2h00m ago · last: $ npm test");
+	assert.equal(asked[1].title, "general · find the retry code · 5m00s ago · last: grep retry");
+	assert.deepEqual(asked[0].options, ["Continue", "Dismiss", "Later"]);
+	assert.deepEqual(asked[2].options, ["Dismiss", "Later"]);
+});
+
+test("the restart note names the time and the worktree", () => {
+	assert.equal(
+		restartNote(Date.UTC(2026, 11, 14, 9, 5), "/w/s1"),
+		"You were interrupted by a restart at 2026-12-14 09:05 UTC. Your earlier work is in this conversation and in /w/s1. Check `git status` there before you continue, then carry on.",
+	);
+});
+
+// ---- the journal ----
+
+test("the journal records a run's start, its activity and its end: done is finished, stopped is dismissed, quit is cut off", () => {
+	const known = () => new Set(["general"]);
+	const me: Owner = { instance: "me", pid: process.pid };
+	const journal = recordJournal(dirs.repo, me, known, () => 5_000);
+	const run = { id: "a1", label: "l", agent: "general", cwd: dirs.repo, background: true, startedAt: 1_000, activity: "read f.ts" } as never;
+	const options = { readonly: true, background: true, env: { PSTACK_READONLY_HELPER: "1" }, sessionFile: sessionPath("a1"), record: { kind: "own", origin: "conv-1" } } as never;
+	journal.started(run, options);
+	assert.deepEqual(recordOf("a1"), {
+		id: "a1",
+		kind: "own",
+		label: "l",
+		agent: "general",
+		readonly: true,
+		readonlyHelper: true,
+		background: true,
+		cwd: dirs.repo,
+		origin: "conv-1",
+		sessionFile: sessionPath("a1"),
+		owner: me,
+		state: "running",
+		startedAt: 1_000,
+		lastActivity: 5_000,
+	});
+	journal.activity(run);
+	assert.equal(recordOf("a1")?.lastTool, "read f.ts");
+	for (const [endReason, state] of [["done", "finished"], ["failed", "finished"], ["stopped", "dismissed"], ["quit", "cut-off"]]) {
+		journal.ended({ ...(run as object), endReason, endedAt: 9_000 } as never);
+		assert.equal(recordOf("a1")?.state, state, endReason);
+		assert.equal(recordOf("a1")?.endedAt, 9_000);
+	}
+});
+
+// ---- at session start ----
+
+test("session start seeds ids so a new run never reuses a recorded id", async () => {
+	saveSmall({ stage: "code", running: ["a12"] });
+	writeRuns([record({ id: "a7", state: "finished", endedAt: Date.now() })]);
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async () => "Later" } });
+	await w.start();
+	await offered(w.manager);
+	await w.command("orchestrator", "off");
+	assert.match(await w.tool("task", { description: "look", prompt: "p" }), /^Started subagent a13 /);
+});
+
+test("a cut-off duck is dismissed at startup with no prompt", async () => {
+	writeRuns([record({ id: "a5", kind: "duck", agent: "rubber-duck-openai", origin: undefined })]);
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), "Continue") } });
+	await w.start();
+	await offered(w.manager);
+	assert.deepEqual(asked, []);
+	assert.equal(recordOf("a5")?.state, "dismissed");
+	assert.equal(w.manager.started.length, 0);
+});
+
+test("continue reuses the id, the session file, the model and the step's environment, and no continued run gets credentials", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3", model: "anthropic/claude-sonnet-5", thinking: "high", lastActivity: Date.UTC(2026, 11, 14, 8, 0) })]);
+	saveSession("a3");
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async () => "Continue" } });
+	await w.start();
+	await offered(w.manager);
+	assert.equal(w.manager.started.length, 1);
+	const [options] = w.manager.started;
+	assert.equal(w.manager.runs[0].id, "a3");
+	assert.equal(options.sessionFile, sessionPath("a3"));
+	assert.equal(options.model, "anthropic/claude-sonnet-5");
+	assert.equal(options.thinking, "high");
+	assert.equal(options.cwd, dirs.wt);
+	assert.equal(
+		options.continueNote,
+		`You were interrupted by a restart at 2026-12-14 08:00 UTC. Your earlier work is in this conversation and in ${dirs.wt}. Check \`git status\` there before you continue, then carry on.`,
+	);
+	assert.deepEqual(options.env, { PSTACK_ROLE: "code-writer", PSTACK_STAGE: "code", PSTACK_RESULT: "code", PSTACK_STORY: "s1" });
+	assert.match(options.agentPrompt ?? "", /Code Writer/i);
+	assert.deepEqual(options.record, { kind: "role", epic: state.slug, story: "s1", stage: "code" });
+	const env = childEnv("a3", options, { GH_TOKEN: "ghp_secret", GITHUB_TOKEN: "ghp_secret", PATH: "/bin" }, join(dirs.home, "gh"));
+	assert.equal(env.GH_TOKEN, undefined);
+	assert.equal(env.GITHUB_TOKEN, undefined);
+	const saved = readState(state.slug).stories.s1;
+	assert.deepEqual(saved.running, ["a3"]);
+	assert.equal(saved.cutOff, undefined, "the story no longer waits on a choice");
+	assert.deepEqual(recordOf("a3")?.owner, processOwner());
+	assert.equal(recordOf("a3")?.state, "running");
+});
+
+test("continue with a missing session file refuses with the reason and starts nothing", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	const asked: { title: string; options: string[] }[] = [];
+	const w = setup(ALL_MODELS, undefined, {
+		ui: { select: async (title: string, options: string[]) => (asked.push({ title, options }), asked.length === 1 ? "Continue" : undefined) },
+	});
+	await w.start();
+	await offered(w.manager);
+	assert.equal(w.manager.started.length, 0);
+	assert.equal(asked.length, 2);
+	assert.equal(asked[1].title, `Cannot continue a3: its saved session ${sessionPath("a3")} is gone.`);
+	assert.deepEqual(asked[1].options, ["Dismiss", "Later"]);
+	assert.equal(recordOf("a3")?.state, "running", "left cut off, under its dead owner");
+	assert.deepEqual(readState(state.slug).stories.s1.cutOff, ["a3"]);
+});
+
+test("with no UI, a cut-off epic role is dismissed and the story can respawn; an own run stays cut off", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" }), record({ id: "a4" })]);
+	saveSession("a3");
+	saveSession("a4");
+	const w = setup(ALL_MODELS, undefined, { hasUI: false });
+	await w.start();
+	await offered(w.manager);
+	const saved = readState(state.slug).stories.s1;
+	assert.deepEqual(saved.running, []);
+	assert.equal(saved.cutOff, undefined);
+	assert.equal(recordOf("a3")?.state, "dismissed");
+	assert.equal(recordOf("a4")?.state, "running", "still cut off, for its conversation to offer with a UI");
+	assert.equal(w.manager.started.length, 0);
+	const spawned = w.tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" });
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(w.manager.started.length, 1, "the story's step spawns again");
+	w.manager.finish(w.manager.runs[0].id, undefined);
+	await spawned;
+});
+
+test("after later, the story waits and /resume-agents offers the run again", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	saveSession("a3");
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), undefined) } });
+	await w.start();
+	await offered(w.manager);
+	assert.equal(asked.length, 1);
+	assert.match(await w.tool("task", { role: "code-writer", story: "s1", description: "code", prompt: "p" }), /waiting on your choice for the cut-off code-writer on s1: run \/resume-agents/);
+	assert.equal(w.manager.started.length, 0);
+	await w.command("resume-agents", "");
+	assert.equal(asked.length, 2);
+	assert.match(asked[1], /^code-writer · s1 · /);
+});
+
+test("Pi quitting mid-refresh leaves one cut-off record, offered once, and continuing it starts one process", async () => {
+	// The first Pi: a run whose refresh stop is in flight when Pi quits.
+	let release!: () => void;
+	const hold = new Promise<void>((resolve) => (release = resolve));
+	let launches = 0;
+	// The run reaches its safe break (a turn that ran tools) once the test has marked it for a refresh.
+	const gate = join(dirs.home, "gate");
+	const sandbox = {
+		mode: "plain",
+		launchPi: async (_id: string, _files: unknown, _cwd: string, env: NodeJS.ProcessEnv): Promise<PiLaunch> => {
+			launches++;
+			const turn = JSON.stringify({ type: "turn_end", message: { role: "assistant" }, toolResults: [{ role: "toolResult", toolCallId: "t1" }] });
+			const source = `const fs = require("fs"); const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) { clearInterval(wait); process.stdout.write(${JSON.stringify(`${turn}\n`)}); setInterval(() => {}, 1000); } }, 10);`;
+			return { command: process.execPath, args: ["-e", source], cwd: ".", env: { ...process.env, ...env }, cleanup: () => {} };
+		},
+		stopRun: async (_id: string, pid: number | undefined, exited?: () => boolean) => {
+			try {
+				if (pid !== undefined && !exited?.()) process.kill(pid);
+			} catch {
+				// Gone already; a sandbox's stop never rejects.
+			}
+			await hold;
+		},
+	} as unknown as Sandbox;
+	const first = new SubagentManager(() => {}, recordJournal(dirs.repo, DEAD, () => new Set(["general"])));
+	const run = first.start("a1", {
+		label: "look around",
+		agent: "general",
+		prompt: "p",
+		cwd: dirs.repo,
+		readonly: false,
+		background: true,
+		depth: 0,
+		sandbox,
+		sessionFile: sessionPath("a1"),
+		record: { kind: "own", origin: "test-session" },
+	});
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(first.refreshAll("refresh"), 1);
+	writeFileSync(gate, "");
+	const deadline = Date.now() + 5000;
+	while (launches < 1 || !(first as unknown as { refreshing: Map<string, unknown> }).refreshing.has("a1")) {
+		if (Date.now() > deadline) throw new Error("the refresh stop never started");
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	first.stopAll("quit");
+	release();
+	await run.done;
+	assert.equal(launches, 1, "the quit stopped the relaunch");
+	assert.equal(readRuns().length, 1);
+	assert.equal(recordOf("a1")?.state, "cut-off");
+
+	// The next Pi offers it once; continuing it starts one process.
+	saveSession("a1");
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), "Continue") } });
+	await w.start();
+	await offered(w.manager);
+	assert.equal(asked.length, 1);
+	assert.equal(w.manager.started.length, 1);
+	assert.equal(w.manager.started[0].sessionFile, sessionPath("a1"));
+	assert.match(w.manager.started[0].continueNote ?? "", /^You were interrupted by a restart at /);
+	assert.equal(readRuns().length, 1);
+	assert.equal(recordOf("a1")?.state, "running");
+	await w.command("resume-agents", "");
+	assert.equal(asked.length, 1, "a continued run is not offered again");
+});
+
+test("a found core offers only that conversation's own runs on /resume, and nothing on /reload", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), undefined) } });
+	await w.start();
+	await offered(w.manager);
+	// Another conversation's run and a role, cut off by an earlier Pi: written after this one started.
+	writeRuns([roleRecord(state.slug, { id: "a3" }), record({ id: "a4", origin: "conv-2", label: "the other one" })]);
+	await w.emit("session_start", { reason: "reload" }, w.ctx);
+	await offered(w.manager);
+	assert.deepEqual(asked, []);
+	await w.emit("session_start", { reason: "resume" }, { ...w.ctx, sessionManager: { ...w.ctx.sessionManager, getSessionId: () => "conv-2" } });
+	await offered(w.manager);
+	assert.equal(asked.length, 1);
+	assert.match(asked[0], /^general · the other one · /);
+});
+
+test("a cut-off role whose story is not in the epic is dismissed with a warning", async () => {
+	const state = saveSmall({ stage: "code" });
+	writeRuns([roleRecord(state.slug, { id: "a3", story: "s9" })]);
+	const asked: string[] = [];
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async (title: string) => (asked.push(title), undefined) } });
+	await w.start();
+	await offered(w.manager);
+	assert.deepEqual(asked, []);
+	assert.equal(recordOf("a3")?.state, "dismissed");
+	assert.ok(w.calls.notes.some((n) => /a3/.test(n) && /s9/.test(n)), w.calls.notes.join("\n"));
+});
+
+test("dismissing a cut-off role frees its step and tells the orchestrator", async () => {
+	const state = saveSmall({ stage: "code", worktree: dirs.wt, branch: "pstack/s1", started: true, running: ["a3"] });
+	writeRuns([roleRecord(state.slug, { id: "a3" })]);
+	saveSession("a3");
+	const w = setup(ALL_MODELS, undefined, { ui: { select: async () => "Dismiss" } });
+	const message = w.nextMessage();
+	await w.start();
+	await offered(w.manager);
+	assert.match(await message, /a3/);
+	const saved = readState(state.slug).stories.s1;
+	assert.deepEqual(saved.running, []);
+	assert.equal(saved.cutOff, undefined);
+	assert.equal(recordOf("a3")?.state, "dismissed");
+	assert.equal(typeof recordOf("a3")?.endedAt, "number");
+});
+
+test("the task tool's own runs are journaled through the manager", async () => {
+	const w = setup();
+	await w.start();
+	await offered(w.manager);
+	await w.command("orchestrator", "off");
+	await w.tool("task", { description: "look around", prompt: "p" });
+	assert.equal(recordOf("a1")?.state, "running");
+	assert.equal(recordOf("a1")?.origin, "test-session");
+	w.manager.finish("a1", undefined);
+	assert.equal(recordOf("a1")?.state, "finished");
+	await w.tool("task", { description: "again", prompt: "p" });
+	await w.emit("session_shutdown", { reason: "quit" }, w.ctx);
+	assert.equal(recordOf("a2")?.state, "cut-off", "a quit cuts the run off");
+	void (w.manager as FakeManager);
+});
