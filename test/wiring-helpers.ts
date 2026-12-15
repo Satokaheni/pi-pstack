@@ -113,6 +113,7 @@ export class FakeManager extends SubagentManager {
 			story: options.story,
 			stage: options.stage,
 			sandboxRunId: options.record?.sandboxRunId,
+			origin: options.record?.origin,
 			done: new Promise((resolve) => this.resolvers.set(id, resolve)),
 		};
 		// A continue replaces the finished row of its id, as the real manager does.

@@ -52,6 +52,10 @@ export interface SubagentRun {
 	result?: unknown;
 	/** An in-place run's id in the container's volume: its tree is /work/runs/<sandboxRunId>. */
 	sandboxRunId?: string;
+	/** The main conversation's Pi session id, for a run it started. */
+	origin?: string;
+	/** The last assistant message stopped at the model's output limit, so the output may be incomplete. */
+	cutShort?: boolean;
 	/** Set when the run ends. */
 	endReason?: EndReason;
 	/** The run restarts at its next safe break to pick up new skills and agent files; cleared once it has. */
@@ -283,6 +287,7 @@ export class RunEvents {
 				this.run.turns++;
 				this.run.cost += message.usage?.cost?.total ?? 0;
 				this.stopReason = message.stopReason;
+				this.run.cutShort = message.stopReason === "length";
 				if (message.errorMessage) this.run.error = message.errorMessage;
 				const text = textOf(message.content).trim();
 				if (text) this.run.output = text;
@@ -457,6 +462,7 @@ export class SubagentManager {
 			story: options.story,
 			stage: options.stage,
 			sandboxRunId: options.record?.sandboxRunId,
+			origin: options.record?.origin,
 			done: new Promise((resolve) => {
 				resolveDone = resolve;
 			}),

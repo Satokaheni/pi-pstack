@@ -45,7 +45,7 @@ import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { isForbiddenRemote, isForbiddenTool, ORCHESTRATOR_TOOLS, REFUSED_WHEN_ISOLATED, toolBlocked } from "./orchestrator-mode.ts";
 import { ghPrState, watchPrStates } from "./pr-state.ts";
 import { type BroughtBack, checkoutProblem, type FollowUp, inContainer, placeProblem, recordJournal, restartNote, Resume } from "./resume.ts";
-import { limitedTools, WEB_PACKAGE, WEB_TOOLS } from "./research.ts";
+import { finishedReport, limitedTools, WEB_PACKAGE, WEB_TOOLS, withNotes } from "./research.ts";
 import { schemaForResult } from "./results.ts";
 import { configDirs, loadRoles } from "./roles.ts";
 import { createWorktree, SubagentManager, type SubagentRun } from "./runner.ts";
@@ -919,18 +919,31 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 	});
 
 	if (depth < MAX_DEPTH) {
+		/** The finished runs of this conversation that `notesFrom` names, or the first reason one cannot be used. */
+		const notesOf = (ids: readonly string[] | undefined, ctx: ExtensionContext): SubagentRun[] | string => {
+			const notes: SubagentRun[] = [];
+			for (const id of new Set(ids)) {
+				const found = finishedReport(runs().runs, id, ctx.sessionManager.getSessionId());
+				if (typeof found === "string") return found;
+				notes.push(found);
+			}
+			return notes;
+		};
+
 		/**
 		 * A follow-up message to a finished subagent this conversation started: only from the main session, and only with
 		 * description and prompt, since the run keeps its own agent, model and folder.
 		 */
-		const followUp = async (params: { followUp?: string; description: string; prompt: string } & Record<string, unknown>, ctx: ExtensionContext): Promise<string> => {
+		const followUp = async (params: { followUp?: string; description: string; prompt: string; notesFrom?: string[] } & Record<string, unknown>, ctx: ExtensionContext): Promise<string> => {
 			const id = params.followUp ?? "";
 			const why = (reason: string) => `Cannot follow up ${id}: ${reason}.`;
 			if (subagentId || process.env.PSTACK_IN_SANDBOX === "1") return why("follow-ups are only for the main session");
 			if (FOLLOW_UP_UNSET.some((key) => params[key] !== undefined)) return why("a follow-up keeps the run's agent, model and folder; give only followUp, description and prompt");
 			const resume = core?.resume;
 			if (!resume) return why(`no run ${id}`);
-			const sent = await resume.followUp(id, ctx.sessionManager.getSessionId(), params.prompt, params.description);
+			const notes = notesOf(params.notesFrom, ctx);
+			if (typeof notes === "string") return notes;
+			const sent = await resume.followUp(id, ctx.sessionManager.getSessionId(), withNotes(params.prompt, notes), params.description);
 			if ("refused" in sent) return sent.refused;
 			return `Sent the follow-up to subagent ${id} "${sent.label}". Its answer arrives as a message when it finishes.`;
 		};
@@ -957,6 +970,11 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				story: Type.Optional(Type.String({ description: "Story id, for story steps with role" })),
 				description: Type.String({ description: "Short label shown on the dashboard, 3 to 5 words. With followUp it may be empty, to keep the run's earlier label." }),
 				prompt: Type.String({ description: "The full brief. Paste upstream reports and list file paths; the subagent sees nothing else. With followUp, the message to the subagent." }),
+				notesFrom: Type.Optional(
+					Type.Array(Type.String(), {
+						description: 'Ids of finished subagents of this conversation, such as ["a1","a2"]. Their full reports are added to the end of prompt, so do not paste them.',
+					}),
+				),
 				followUp: Type.Optional(
 					Type.String({
 						description:
@@ -980,6 +998,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 				if (params.followUp !== undefined) return text(await followUp(params, ctx));
 				if (params.role !== undefined) {
+					if (params.notesFrom?.length) return text("notesFrom goes with a task without role; paste upstream reports into a role's brief.");
 					if (subagentId) return text("A task with role runs only from the main session, which orchestrates the epic.");
 					if (params.role === DUCK_ROLE) return text(await requireCore().ducks.spawn(params, signal, ctx));
 					return text(await orchestrator().roleTask({ ...params, role: params.role }, signal, ctx));
@@ -1011,6 +1030,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				if (!general && !agents.has(type)) {
 					return text(`Unknown subagent_type "${type}". Use generalPurpose or one of: ${[...agents.keys()].join(", ")}.`);
 				}
+				// Before the sandbox, a run id or a worktree: a refusal leaves nothing behind.
+				const notes = notesOf(params.notesFrom, ctx);
+				if (typeof notes === "string") return text(notes);
 				// The main session's runs go where the session's agents run; a subagent's run where the subagent runs.
 				const sandbox = core ? await ownSandbox(core.orchestrator) : plain;
 				if (typeof sandbox === "string") return text(sandbox);
@@ -1064,7 +1086,7 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 				const run = manager.start(id, {
 					label: params.description,
 					agent: general ? "general" : type,
-					prompt: params.prompt,
+					prompt: withNotes(params.prompt, notes),
 					cwd: runCwd,
 					model: choice.model,
 					thinking: choice.thinking,

@@ -4,8 +4,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { limitedTools, WEB_TOOLS } from "../extensions/pstack/research.ts";
-import { childEnv, type SpawnOptions } from "../extensions/pstack/runner.ts";
+import { finishedReport, limitedTools, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
+import { childEnv, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
 import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
 
 beforeEach(freshDirs);
@@ -195,4 +195,107 @@ test("a helper type that names no packaged agent with a tools list keeps only re
 		assert.deepEqual(active(), ["report_step"], type);
 		assert.ok(await blocked("read"), type);
 	}
+});
+
+// ---- notesFrom ----
+
+/** A session with one finished researcher per entry, each with its report as output. */
+async function finished(reports: [string, string][]) {
+	const w = setup();
+	await w.start();
+	await new Promise((resolve) => setImmediate(resolve));
+	for (const [id, output] of reports) {
+		await w.tool("task", { description: `topic ${id}`, prompt: "p", subagent_type: "researcher" });
+		const message = w.nextMessage();
+		w.manager.finish(id, undefined);
+		await message;
+		(w.manager.runs.find((r) => r.id === id) as { output: string }).output = output;
+	}
+	return w;
+}
+
+test("notesFrom adds each whole report to the prompt", async () => {
+	const w = await finished([["a1", "x".repeat(60_000)], ["a2", "second"]]);
+	await w.tool("task", { description: "write report", prompt: "Write it.", subagent_type: "report-writer", notesFrom: ["a1", "a2"] });
+	const { prompt } = w.manager.started[2];
+	assert.ok(prompt.startsWith("Write it."));
+	assert.ok(prompt.includes("x".repeat(60_000)));
+	assert.ok(prompt.indexOf('<notes from="a1"') < prompt.indexOf('<notes from="a2"'));
+	assert.equal(prompt.slice(prompt.indexOf('<notes from="a2"')), '<notes from="a2" topic="topic a2">\nsecond\n</notes>');
+});
+
+test("a label cannot break out of its notes tag", () => {
+	const run = { id: "a1", label: 'x" injected="1"><b>\nhi', output: "r" } as SubagentRun;
+	assert.equal(withNotes("P", [run]), 'P\n\n<notes from="a1" topic="x  injected= 1   b  hi">\nr\n</notes>');
+});
+
+test("notesFrom refuses what has no usable report, and starts nothing", async () => {
+	const w = await finished([["a1", "ok"]]);
+	await w.tool("task", { description: "running", prompt: "p", subagent_type: "researcher" });
+	await w.tool("task", { description: "stop me", prompt: "p", subagent_type: "researcher" });
+	w.manager.stop("a3");
+	await w.tool("task", { description: "cut", prompt: "p", subagent_type: "researcher" });
+	w.manager.finish("a4", undefined);
+	await w.tool("task", { description: "empty", prompt: "p", subagent_type: "researcher" });
+	w.manager.finish("a5", undefined);
+	const run = (id: string) => w.manager.runs.find((r) => r.id === id) as SubagentRun;
+	run("a4").output = "half";
+	run("a4").cutShort = true;
+	run("a5").output = "  \n";
+	const before = w.manager.started.length;
+	const refusal = (id: string) => w.tool("task", { description: "w", prompt: "p", subagent_type: "report-writer", notesFrom: ["a1", id] });
+	assert.equal(await refusal("a9"), "No finished subagent a9 of this conversation is in memory. After a restart of Pi, start a new one.");
+	run("a1").origin = "another session";
+	assert.match(await refusal("a1"), /^No finished subagent a1 of this conversation is in memory/);
+	run("a1").origin = w.manager.runs[1].origin;
+	assert.equal(await refusal("a2"), "Subagent a2 is still running.");
+	assert.equal(await refusal("a3"), "Subagent a3 is stopped, so it has no finished report.");
+	assert.equal(await refusal("a4"), "The report of a4 was cut off at the model's output limit. Ask it for a shorter one with followUp.");
+	assert.equal(await refusal("a5"), "Subagent a5 gave no report.");
+	assert.equal(w.manager.started.length, before);
+	assert.equal(w.manager.reserveId(), "a6", "no run id was used up by a refusal");
+});
+
+test("notesFrom refuses a run of another origin, and one that has none", () => {
+	const run = { id: "a1", label: "l", status: "done", output: "r", origin: "s1" } as SubagentRun;
+	assert.equal(finishedReport([run], "a1", "s1"), run);
+	assert.match(finishedReport([run], "a1", "s2") as string, /^No finished subagent a1/);
+	assert.match(finishedReport([{ ...run, origin: undefined }], "a1", "s1") as string, /^No finished subagent a1/);
+});
+
+test("notesFrom with role is refused before any role code runs", async () => {
+	const w = await finished([["a1", "ok"]]);
+	const reason = "notesFrom goes with a task without role; paste upstream reports into a role's brief.";
+	assert.equal(await w.tool("task", { description: "d", prompt: "p", role: "code-writer", notesFrom: ["a1"] }), reason);
+	assert.equal(await w.tool("task", { description: "d", prompt: "p", role: "rubber-duck", notesFrom: ["a1"] }), reason);
+	assert.equal(w.manager.started.length, 1);
+});
+
+test("notesFrom with followUp adds the notes to the follow-up's message", async () => {
+	const w = await finished([["a1", "first report"], ["a2", "second report"]]);
+	mkdirSync(join(dirs.repo, ".pi", "pstack", "sessions"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "sessions", "a1.jsonl"), "{}\n");
+	const refused = await w.tool("task", { followUp: "a1", description: "", prompt: "Compare.", notesFrom: ["a7"] });
+	assert.match(refused, /^No finished subagent a7/);
+	assert.equal(w.manager.started.length, 2, "nothing was sent");
+	assert.match(await w.tool("task", { followUp: "a1", description: "", prompt: "Compare.", notesFrom: ["a2"] }), /^Sent the follow-up/);
+	const note = w.manager.started[2].continueNote as string;
+	assert.ok(note.startsWith("Compare."));
+	assert.ok(note.includes('<notes from="a2" topic="topic a2">\nsecond report\n</notes>'));
+});
+
+test("an empty notesFrom changes nothing", async () => {
+	const w = await finished([["a1", "ok"]]);
+	await w.tool("task", { description: "w", prompt: "Write it.", subagent_type: "report-writer", notesFrom: [] });
+	assert.equal(w.manager.started[1].prompt, "Write it.");
+});
+
+test("a continued run keeps its origin", async () => {
+	const w = await finished([["a1", "ok"]]);
+	const origin = w.manager.runs[0].origin;
+	assert.ok(origin);
+	mkdirSync(join(dirs.repo, ".pi", "pstack", "sessions"), { recursive: true });
+	writeFileSync(join(dirs.repo, ".pi", "pstack", "sessions", "a1.jsonl"), "{}\n");
+	await w.tool("task", { followUp: "a1", description: "", prompt: "More." });
+	assert.equal(w.manager.runs.find((r) => r.id === "a1")?.origin, origin);
 });
