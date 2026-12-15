@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -381,6 +381,13 @@ test("the folders that hold per-container outboxes and briefs are 0700, the outb
 		assert.equal(mode(join(pstack, "outbox")), 0o700);
 		assert.equal(mode(join(pstack, "briefs")), 0o700);
 		assert.equal(mode(c.outbox), 0o777);
+		assert.equal(mode(c.briefs), 0o755);
+		// A parent made earlier with a looser mode is tightened, and a later briefs folder keeps its mode.
+		chmodSync(join(pstack, "briefs"), 0o755);
+		rmSync(c.briefs, { recursive: true });
+		const launched = await new ContainerSandbox(c, fakeRun((call) => (call.args[1] === "inspect" ? { code: 0, stdout: "true\n" } : { code: 0, stdout: "" }), []), Date.now, s.home).launchPi("r1", { "task.md": "t" }, "/work/trees/story-1", {}, piArgs("anthropic/claude-haiku-4-5"));
+		launched.cleanup();
+		assert.equal(mode(join(pstack, "briefs")), 0o700);
 		assert.equal(mode(c.briefs), 0o755);
 	} finally {
 		s.done();

@@ -413,6 +413,13 @@ export class ContainerSandbox implements Sandbox {
 		}
 	}
 
+	/** This container's briefs folder, there and 0755 whatever the host umask, under a parent kept 0700. */
+	private briefsFolder(): void {
+		privateParent(path.dirname(this.c.briefs));
+		mkdirSync(this.c.briefs, { recursive: true });
+		readableByContainer(this.c.briefs, true);
+	}
+
 	/** Starts the session's container unless it is running, checked at most every 10 s. Concurrent callers share one check. */
 	ensureStarted(): Promise<void> {
 		if (this.closed) return Promise.reject(new Error(SHUT_DOWN));
@@ -723,7 +730,7 @@ export class ContainerSandbox implements Sandbox {
 		this.starts.delete(id);
 		await this.ready();
 		await this.ensureCloned();
-		mkdirSync(this.c.briefs, { recursive: true });
+		this.briefsFolder();
 		const briefDir = path.join(this.c.briefs, id);
 		// As in launchPi: a leftover folder goes (rmSync does not follow a final link), and nothing is opened that exists.
 		rmSync(briefDir, { recursive: true, force: true });
@@ -954,7 +961,7 @@ export class ContainerSandbox implements Sandbox {
 		const { piArgs, key } = this.modelAndKey(args(paths));
 		const dir = this.sandboxDir(cwd);
 
-		mkdirSync(this.c.briefs, { recursive: true });
+		this.briefsFolder();
 		const runDir = path.join(this.c.briefs, runId);
 		// The container cannot write here; still, a leftover folder goes (rmSync does not follow a final link) and nothing
 		// is opened that already exists.

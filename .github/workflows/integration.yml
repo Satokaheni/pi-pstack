@@ -28,8 +28,12 @@ jobs:
         run: npm install --prefix "$RUNNER_TEMP/pi" @earendil-works/pi-coding-agent@${PI_VERSION}
       - name: Check the test packages resolve
         run: |
+          # ESM resolution, as the tests import them: some of these packages export for import only.
           export PI_NODE_MODULES="$RUNNER_TEMP/pi/node_modules"
-          node -e 'for (const m of ["jiti/register", "typebox", "typebox/value", "@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-tui", "@earendil-works/pi-coding-agent"]) require.resolve(m, { paths: [process.env.PI_NODE_MODULES] })'
+          mkdir -p "$RUNNER_TEMP/check"
+          ln -sfn "$PI_NODE_MODULES" "$RUNNER_TEMP/check/node_modules"
+          cd "$RUNNER_TEMP/check"
+          node --input-type=module -e 'for (const m of ["jiti/register", "typebox", "typebox/value", "@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-tui", "@earendil-works/pi-coding-agent"]) console.log(m, "->", import.meta.resolve(m))'
       # Docker is on the runner, so the real-engine test in test/container.integration.test.ts runs here.
       - name: Test
         run: |
