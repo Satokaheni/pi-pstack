@@ -273,27 +273,33 @@ const IDENT = ["-c", "user.name=pstack", "-c", "user.email=pstack@localhost", "-
 const LINK_MODES = new Set(["120000", "160000"]);
 /**
  * What an in-place run may not change in the checkout: files that could run a command with the user's credentials at
- * pstack's next git call, or when the user opens the checkout or commits. Matched per path segment after Unicode case
- * folding: folders anywhere in the path, names exactly, and names that start with a prefix.
+ * pstack's next git call, when the user opens the checkout or commits, or that load into the user's own Pi session as
+ * instructions. Matched after Unicode case folding: folders anywhere in the path, names exactly, names that start with a
+ * prefix, and whole paths from the checkout's root.
  */
 export const DENIED_PATHS = {
-	// git's own; hook managers'; editors' and coding agents' task and rule files; Pi's and pstack's (test commands, roles, the extensions Pi loads).
-	folders: [".git", ".husky", ".githooks", ".vscode", ".idea", ".claude", ".cursor", ".pi"],
-	// Submodule and filter settings, git-lfs's server, and the pre-commit and overcommit hook managers.
-	names: [".gitmodules", ".gitattributes", ".lfsconfig", ".pre-commit-config.yaml", ".overcommit.yml"],
+	// git's own; hook managers' (overcommit's plugins in .git-hooks); editors' and coding agents' task and rule files; Pi's
+	// project skills (.agents/skills); Pi's and pstack's (test commands, roles, the extensions Pi loads).
+	folders: [".git", ".husky", ".githooks", ".git-hooks", ".vscode", ".idea", ".claude", ".cursor", ".agents", ".pi"],
+	// Submodule and filter settings, git-lfs's server, the pre-commit and overcommit hook managers, and the context files
+	// Pi and other coding agents load from the cwd and every folder above it.
+	names: [".gitmodules", ".gitattributes", ".lfsconfig", ".pre-commit-config.yaml", ".overcommit.yml", "agents.md", "agents.override.md", "claude.md", ".cursorrules", ".windsurfrules"],
 	// lint-staged's, husky v4's and lefthook's settings, in each format they read (lefthook's also under .config/).
 	prefixes: [".lintstagedrc", "lint-staged.config.", ".huskyrc", "husky.config.", "lefthook.", "lefthook-local.", ".lefthook.", ".lefthook-local."],
+	// Copilot's repository instructions.
+	paths: [".github/copilot-instructions.md"],
 };
 
 /**
  * A path segment as a case-insensitive file system may read it: HFS+ ignores some zero-width characters, NTFS reads
  * what follows a colon as a stream name (.git::$INDEX_ALLOCATION is .git) and drops trailing dots and spaces, and
- * both fold Unicode case.
+ * both fold Unicode case. NTFS compares by upper case, so the upper case is lowered again: the dotless i (U+0131) reads as i.
  */
 const fold = (part: string): string =>
 	part
 		.replace(/[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/g, "")
 		.normalize("NFKC")
+		.toUpperCase()
 		.toLowerCase()
 		.split(":")[0]
 		.replace(/[. ]+$/, "");
@@ -307,6 +313,7 @@ function deniedPath(rel: string, hooks: string | undefined): boolean {
 	if (process.platform === "win32" && parts.some((part) => /~\d/.test(part))) return true;
 	if (DENIED_PATHS.names.includes(name) || DENIED_PATHS.prefixes.some((prefix) => name.startsWith(prefix))) return true;
 	const joined = parts.join("/");
+	if (DENIED_PATHS.paths.includes(joined)) return true;
 	// A hooks folder that is the checkout itself makes any file a hook.
 	return hooks !== undefined && (hooks === "" || joined === hooks || joined.startsWith(`${hooks}/`));
 }
@@ -1116,6 +1123,8 @@ export class ContainerSandbox implements Sandbox {
 		const parts = rel.split("/");
 		// spec.md itself, or a file inside plans or proof: never the folders themselves, nor something under spec.md.
 		if (rel !== "spec.md" && !((parts[0] === "plans" || parts[0] === "proof") && parts.length >= 2)) return "not spec.md or a file in plans or proof";
+		// The epic folder is in the checkout: a hooks folder, a git folder or a context file Pi loads must not appear there.
+		if (deniedPath(rel, undefined)) return "a git, hook, editor, agent or Pi settings path";
 		const dest = path.resolve(root, ...rel.split("/"));
 		const inside = path.relative(root, dest);
 		if (!inside || inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) return "outside the epic folder";

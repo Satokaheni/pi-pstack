@@ -1045,6 +1045,25 @@ test("syncEpic writes regular files only and refuses an escaping path", async ()
 	}
 });
 
+test("syncEpic never writes a git, hook, agent or Pi settings path into the epic folder", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pstack-sync-denied-"));
+	try {
+		const c = config({ mainRoot: join(dir, "repo") });
+		const slug = "2026-12-14-shop";
+		const epic = epicDir(c.mainRoot, slug);
+		mkdirSync(epic, { recursive: true });
+		const denied = ["plans/.git/config", "proof/s1/.GIT/hooks/pre-commit", "proof/s1/AGENTS.md", "plans/CLAUDE.md", "proof/s1/.husky/pre-commit", "plans/.gitattributes", "proof/s1/.agents/skills/x/SKILL.md"];
+		const listing = { files: [...denied, "plans/s1.md"].map((path) => ({ path, base64: Buffer.from("x").toString("base64") })), skipped: [] };
+		const sandbox = new ContainerSandbox(c, running(() => ({ code: 0, stdout: JSON.stringify(listing) }), []));
+		const lines = await sandbox.syncEpic(c.mainRoot, slug);
+		assert.deepEqual(lines, denied.map((path) => `Not copied from the epic folder: ${path} (a git, hook, editor, agent or Pi settings path).`));
+		assert.equal(readFileSync(join(epic, "plans", "s1.md"), "utf8"), "x");
+		for (const path of denied) assert.ok(!existsSync(join(epic, ...path.split("/"))), path);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("syncEpic writes at most 2,000 files and lists at most 20 it did not copy", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pstack-sync-many-"));
 	try {
@@ -1431,6 +1450,7 @@ test("a result that touches hooks, git, editor, agent, Pi or pstack settings is 
 			...DENIED_PATHS.folders.filter((folder) => folder !== ".git").map((folder) => `${folder}/x`),
 			...DENIED_PATHS.names,
 			...DENIED_PATHS.prefixes.map((prefix) => (prefix.endsWith(".") ? `${prefix}js` : `${prefix}.json`)),
+			...DENIED_PATHS.paths,
 		];
 		const named = [
 			".Husky/pre-push",
@@ -1460,6 +1480,19 @@ test("a result that touches hooks, git, editor, agent, Pi or pstack settings is 
 			// And HFS+'s ignored zero-width characters.
 			".hus\u200Cky/pre-commit",
 			"lint-staged.con\uFB01g.js",
+			// Context files Pi loads from the cwd and every folder above it, and Pi's project skills.
+			"AGENTS.md",
+			"docs/Agents.md",
+			"AGENTS.override.md",
+			"CLAUDE.md",
+			"packages/web/claude.md",
+			".agents/skills/x/SKILL.md",
+			".git-hooks/pre-commit",
+			".github/copilot-instructions.md",
+			".cursorrules",
+			".windsurfrules",
+			// NTFS upcases the dotless i to I, so .g\u0131thooks is .githooks there.
+			".g\u0131thooks/pre-push",
 		];
 		const id = "a1-0000";
 		await s.sandbox.startInPlace(s.repo, s.repo, id);
