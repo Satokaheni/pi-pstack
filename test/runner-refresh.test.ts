@@ -79,7 +79,11 @@ function box(
 			log.push("stop");
 			if (pid !== undefined) pids.push(pid);
 			await opts.killAfter;
-			if (opts.kill !== false && pid !== undefined && !exited?.()) process.kill(pid);
+			try {
+				if (opts.kill !== false && pid !== undefined && !exited?.()) process.kill(pid);
+			} catch {
+				// A second stop found it gone, as a real sandbox's may.
+			}
 			await opts.hold;
 		},
 	};
@@ -361,7 +365,8 @@ test("a run killed by its refresh stop after its final reply ends done with that
 	const gate = join(root, "gate");
 	let kill!: () => void;
 	const killAfter = new Promise<void>((resolve) => (kill = resolve));
-	const b = box([hangs(TOOL_START, TOOL_END, TURN_WITH_TOOLS, { gate }, reply("final"), TURN_LAST), exits(reply("again"))], { killAfter });
+	// The reply and its turn's end in one write: the kill below must not land between them.
+	const b = box([hangs(TOOL_START, TOOL_END, TURN_WITH_TOOLS, { gate }, `${reply("final")}\n${TURN_LAST}`), exits(reply("again"))], { killAfter });
 	const manager = new SubagentManager(() => {});
 	const run = manager.start("a1", options(b.sandbox));
 	assert.equal(manager.refreshAll(NOTE), 1);
@@ -435,4 +440,131 @@ test("a policy that refuses the run while its refresh stop lands fails it with t
 	assert.equal(done.status, "failed");
 	assert.equal(done.error, "Could not restart the run to pick up updated skills and agent files: requireIsolation is on in workflow.json and agents are not isolated");
 	assert.equal(b.launches.length, 1, b.log.join(", "));
+});
+
+// ---- the limits on one run ----
+
+const paid = (cost: number) => line({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "so far" }], stopReason: "toolUse", usage: { cost: { total: cost } } } });
+const TURN = [paid(1), TOOL_START, TOOL_END, TURN_WITH_TOOLS];
+
+test("a run is stopped once the turn that reaches its limit has ended, as failed, with what it had", async () => {
+	for (const [limits, error] of [[{ turns: 2, cost: 0 }, /^Stopped at its limit of 2 turns/], [{ turns: 0, cost: 2 }, /^Stopped at its limit of \$2\.00/]] as const) {
+		const b = box([hangs(...TURN, ...TURN)]);
+		const run = await new SubagentManager(() => {}, undefined, { limits: () => limits }).start("a1", options(b.sandbox)).done;
+		assert.deepEqual([run.status, run.endReason, run.limited, run.turns, run.output], ["failed", "failed", true, 2, "so far"]);
+		assert.match(run.error ?? "", error);
+		assert.deepEqual(b.log, ["launch 1", "stop", "cleanup 1"]);
+	}
+});
+
+test("a run that gives its final reply on the turn of its limit is done", async () => {
+	const b = box([exits(...TURN, reply("the report"), TURN_LAST)]);
+	const run = await new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 2, cost: 0 }) }).start("a1", options(b.sandbox)).done;
+	assert.deepEqual([run.status, run.limited, run.output], ["done", undefined, "the report"]);
+	assert.deepEqual(b.log, ["launch 1", "cleanup 1"]);
+});
+
+test("a run that gives its final reply before the limit's stop lands is done", async () => {
+	const b = box([exits(...TURN, reply("the report"), TURN_LAST)], { kill: false });
+	const run = await new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) }).start("a1", options(b.sandbox)).done;
+	assert.deepEqual([run.status, run.limited, run.error, run.output], ["done", undefined, undefined, "the report"]);
+});
+
+test("the limit's stop is sent once, also when more turns end before it lands", async () => {
+	const b = box([exits(...TURN, ...TURN, ...TURN)], { kill: false });
+	const run = await new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) }).start("a1", options(b.sandbox)).done;
+	assert.deepEqual([run.status, run.limited], ["failed", true]);
+	assert.equal(b.log.filter((entry) => entry === "stop").length, 1);
+});
+
+test("a run at its limit is not started again by a refresh, and one refreshed earlier keeps its count", async () => {
+	const go = join(root, "go");
+	const atLimit = box([hangs({ gate: go }, ...TURN)]);
+	const m1 = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) });
+	const first = m1.start("a1", options(atLimit.sandbox));
+	await until(() => atLimit.launches.length === 1);
+	assert.equal(m1.refreshAll(NOTE), 1);
+	writeFileSync(go, "");
+	assert.equal((await first.done).status, "failed");
+	assert.equal(first.refreshPending, false);
+	assert.equal(atLimit.launches.length, 1);
+
+	const refreshed = box([hangs({ gate: go }, ...TURN), hangs(...TURN)]);
+	const m2 = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 2, cost: 0 }) });
+	rmSync(go);
+	const second = m2.start("a1", options(refreshed.sandbox));
+	await until(() => refreshed.launches.length === 1);
+	m2.refreshAll(NOTE);
+	writeFileSync(go, "");
+	assert.equal((await second.done).limited, true);
+	assert.deepEqual([second.turns, refreshed.launches.length], [2, 2]);
+});
+
+test("a run the user stops at its limit is stopped, not failed", async () => {
+	let land!: () => void;
+	const b = box([hangs(...TURN)], { killAfter: new Promise((resolve) => (land = resolve)) });
+	const m = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) });
+	const run = m.start("a1", options(b.sandbox));
+	await until(() => b.log.includes("stop"));
+	m.stop("a1");
+	land();
+	await run.done;
+	assert.deepEqual([run.status, run.endReason, run.limited, run.error], ["stopped", "stopped", undefined, undefined]);
+});
+
+test("a run that the limit's stop kills after its final reply is done", async () => {
+	let land!: () => void;
+	const gate = join(root, "gate");
+	const b = box([hangs(...TURN, { gate }, `${reply("the report")}\n${TURN_LAST}`)], { killAfter: new Promise((resolve) => (land = resolve)) });
+	const run = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) }).start("a1", options(b.sandbox));
+	await until(() => b.log.includes("stop"));
+	writeFileSync(gate, "");
+	await until(() => run.output === "the report");
+	land();
+	await run.done;
+	assert.deepEqual([run.status, run.limited, run.error, run.output], ["done", undefined, undefined, "the report"]);
+});
+
+test("a run that reaches its limit while its refresh stop lands fails, and is not started again", async () => {
+	let land!: () => void;
+	const gate = join(root, "gate");
+	const b = box([hangs(...TURN, { gate }, ...TURN), exits(reply("again"), TURN_LAST)], { killAfter: new Promise((resolve) => (land = resolve)) });
+	const m = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 2, cost: 0 }) });
+	const run = m.start("a1", options(b.sandbox));
+	assert.equal(m.refreshAll(NOTE), 1);
+	await until(() => b.log.includes("stop"));
+	writeFileSync(gate, "");
+	await until(() => b.log.filter((entry) => entry === "stop").length === 2, "the limit's stop");
+	land();
+	await run.done;
+	assert.deepEqual([run.status, run.limited, b.launches.length], ["failed", true, 1]);
+});
+
+test("a run at its limit ends only when the sandbox's stop is through, so a follow-up never meets that stop", async () => {
+	let release!: () => void;
+	const b = box([hangs(...TURN)], { hold: new Promise((resolve) => (release = resolve)) });
+	const run = new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 1, cost: 0 }) }).start("a1", options(b.sandbox));
+	await until(() => b.pids.length === 1);
+	await until(() => {
+		try {
+			process.kill(b.pids[0], 0);
+			return false;
+		} catch {
+			return true;
+		}
+	}, "the process's exit");
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	assert.equal(run.status, "running");
+	release();
+	await run.done;
+	assert.deepEqual([run.status, run.limited], ["failed", true]);
+});
+
+test("a run passes its limits on to the helpers it starts", async () => {
+	const seen: NodeJS.ProcessEnv[] = [];
+	const b = box([exits(reply("ok"), TURN_LAST)]);
+	const launchPi = b.sandbox.launchPi.bind(b.sandbox);
+	b.sandbox.launchPi = (id, files, cwd, env, args) => (seen.push(env), launchPi(id, files, cwd, env, args));
+	await new SubagentManager(() => {}, undefined, { limits: () => ({ turns: 5, cost: 1.5 }) }).start("a1", options(b.sandbox)).done;
+	assert.deepEqual([seen[0].PSTACK_MAX_TURNS, seen[0].PSTACK_MAX_COST], ["5", "1.5"]);
 });

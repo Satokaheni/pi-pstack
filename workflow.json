@@ -36,6 +36,7 @@
 	"testCommand": "detect",
 	"sandboxes": {},
 	"lessonsPerBrief": 10,
+	"subagentLimits": { "turns": 300, "cost": 10 },
 	"orchestratorAllowTools": [],
 	"rubberDuck": {
 		"anthropic": "rubber-duck-openai",

@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { assertTrustedRepo, emptyGhConfigDir, trustedEnv, trustedGitArgs, withHooksDir, withoutCredentials } from "./credentials.ts";
+import { DEFAULT_LIMITS, limitReached, limitsEnv, type SubagentLimits } from "./guards.ts";
 import { withLock, writeJsonAtomic } from "./owners.ts";
 import type { RunKind } from "./runs.ts";
 import type { PiLaunch, Sandbox } from "./sandbox.ts";
@@ -58,6 +59,8 @@ export interface SubagentRun {
 	cutShort?: boolean;
 	/** Set when the run ends. */
 	endReason?: EndReason;
+	/** pstack stopped the run at its turn or cost limit: it failed, and `error` says at which. */
+	limited?: boolean;
 	/** The run restarts at its next safe break to pick up new skills and agent files; cleared once it has. */
 	refreshPending?: boolean;
 	done: Promise<SubagentRun>;
@@ -319,6 +322,8 @@ export class SubagentManager {
 	private readonly refreshNotes = new Map<string, Refresh>();
 	/** Runs stopped at a safe break to be launched again: the refresh, and the sandbox's stop, which the relaunch waits for. */
 	private readonly refreshing = new Map<string, Refresh & { stopping: Promise<void> }>();
+	/** Each live run's limits. They hold for the whole run, across its refreshes. */
+	private readonly runLimits = new Map<string, SubagentLimits>();
 	/** When the journal last heard of each run's activity. */
 	private readonly lastActivity = new Map<string, number>();
 	private readonly listeners = new Set<() => void>();
@@ -326,18 +331,21 @@ export class SubagentManager {
 	private nextId = 1;
 	private readonly idRoot: string | undefined;
 	private readonly now: () => number;
+	private readonly limits: () => SubagentLimits;
 
 	/**
 	 * `idRoot`: the main checkout whose `.pi/pstack/next-id` every window on it reserves ids from, so no two hand out one
 	 * id. Without it (a subagent's own helpers) ids are this manager's alone. `now` is the activity throttle's clock.
+	 * `limits` is asked at each start, so a changed setting applies to the next run.
 	 */
 	constructor(
 		private readonly onUsage: (usage: AssistantUsage) => void,
 		protected journal?: RunJournal,
-		options: { idRoot?: string; now?: () => number } = {},
+		options: { idRoot?: string; now?: () => number; limits?: () => SubagentLimits } = {},
 	) {
 		this.idRoot = options.idRoot;
 		this.now = options.now ?? Date.now;
+		this.limits = options.limits ?? (() => DEFAULT_LIMITS);
 	}
 
 	/** The journal that keeps each saved run's record, for a manager made before it (one a caller passed in). */
@@ -443,7 +451,8 @@ export class SubagentManager {
 		this.refreshing.delete(id);
 		this.lastActivity.delete(id);
 		const cwd = options.worktree?.dir ?? options.cwd;
-		const env = childEnv(id, options, process.env, emptyGhConfigDir());
+		const limits = this.limits();
+		const env = { ...childEnv(id, options, process.env, emptyGhConfigDir()), ...limitsEnv(limits) };
 
 		let resolveDone!: (run: SubagentRun) => void;
 		const run: SubagentRun = {
@@ -474,6 +483,7 @@ export class SubagentManager {
 		};
 		this.runs.push(run);
 		this.tell(options, (journal) => journal.started(run, options));
+		this.runLimits.set(id, limits);
 		this.launch(run, options, env, resolveDone, false);
 		this.changed();
 		return run;
@@ -496,6 +506,7 @@ export class SubagentManager {
 		if (run.refreshPending) run.refreshPending = false;
 		this.refreshNotes.delete(run.id);
 		this.refreshing.delete(run.id);
+		this.runLimits.delete(run.id);
 		this.lastActivity.delete(run.id);
 		this.tell(options, (journal) => journal.ended(run));
 	}
@@ -578,6 +589,8 @@ export class SubagentManager {
 		// This process's refresh stop was sent; it gave its final reply (a turn without tools that was not cut off).
 		let refreshStopSent = false;
 		let finalReply = false;
+		// The limit the run was stopped at, once that stop was sent.
+		let limit: { reached: string; stopping: Promise<void> } | undefined;
 		// An agent with its own tool list (a researcher) has no shell to open one with.
 		const opensPrs = options.env?.PSTACK_HELPER_TYPE === undefined;
 		const events = new RunEvents(
@@ -594,6 +607,9 @@ export class SubagentManager {
 				if (withTools) {
 					// The run went on after a reply (a queued message): that reply was not its last.
 					finalReply = false;
+					if (limit !== undefined) return;
+					limit = this.stopAtLimit(run, child, options.sandbox);
+					if (limit !== undefined) return;
 					refreshStopSent = this.stopForRefresh(run, child, options.sandbox) || refreshStopSent;
 				} else if (events.stopReason !== "aborted" && events.stopReason !== "error") {
 					finalReply = true;
@@ -619,8 +635,14 @@ export class SubagentManager {
 			if (over) return;
 			over = true;
 			if (buffer.trim()) events.handle(buffer);
+			// The sandbox's stop may still be clearing the run's processes under this id, which a follow-up would start again.
+			if (limit) void limit.stopping.then(() => ended(code, spawnError));
+			else ended(code, spawnError);
+		};
+		const ended = (code: number | null, spawnError?: Error) => {
 			const refresh = this.refreshing.get(id);
-			if (refresh && !finalReply && !this.stopped.has(id)) {
+			const limited = limit !== undefined && !finalReply && !this.stopped.has(id);
+			if (refresh && !limited && !finalReply && !this.stopped.has(id)) {
 				// Not the run's end: done stays pending, and the old launch is cleaned up before the relaunch writes its briefs.
 				launch.cleanup();
 				this.processes.set(id, { sandbox: options.sandbox, options, env });
@@ -630,9 +652,13 @@ export class SubagentManager {
 			this.processes.delete(id);
 			run.endedAt = Date.now();
 			let status: Exclude<RunStatus, "running"> = "done";
-			// The refresh stop landed after the final reply: the exit code is the stop's, not the run's.
-			const killedAfterEnd = refreshStopSent && finalReply;
-			if (spawnError || (code !== 0 && !killedAfterEnd) || events.stopReason === "error" || events.stopReason === "aborted") {
+			// The refresh or limit stop landed after the final reply: the exit code is the stop's, not the run's.
+			const killedAfterEnd = (refreshStopSent || limit !== undefined) && finalReply;
+			if (limited) {
+				status = "failed";
+				run.limited = true;
+				run.error = limit?.reached;
+			} else if (spawnError || (code !== 0 && !killedAfterEnd) || events.stopReason === "error" || events.stopReason === "aborted") {
 				status = "failed";
 				if (!this.stopped.has(id)) run.error ??= spawnError?.message ?? (run.stderr.trim().split("\n").at(-1) || `exit code ${code}`);
 			}
@@ -644,6 +670,20 @@ export class SubagentManager {
 		};
 		child.on("error", (error) => finish(null, error));
 		child.on("close", (code) => finish(code));
+	}
+
+	/**
+	 * At a safe break, so the saved session can go on later: stops a run that has reached a limit, and returns which, with
+	 * the sandbox's stop. Undefined for a run under its limits, and for one already being stopped or whose sandbox is gone.
+	 */
+	private stopAtLimit(run: SubagentRun, child: ChildProcess, sandbox: Sandbox): { reached: string; stopping: Promise<void> } | undefined {
+		const limits = this.runLimits.get(run.id);
+		const reached = limits && limitReached(run, limits);
+		if (reached === undefined || this.stopped.has(run.id) || !child.pid || sandbox.lost) return undefined;
+		const stopping = Promise.resolve()
+			.then(() => sandbox.stopRun(run.id, child.pid, () => child.exitCode !== null || child.signalCode !== null))
+			.catch(() => {});
+		return { reached, stopping };
 	}
 
 	/**
