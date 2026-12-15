@@ -1,11 +1,13 @@
 // Deep research: the personas' own tool lists, in the main session that starts them and in their own process.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseFrontmatter } from "../extensions/pstack/frontmatter.ts";
-import { finishedReport, limitedTools, saveReport, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
+import { finishedReport, limitedTools, saveReport, WEB_PACKAGE, WEB_TOOLS, withNotes } from "../extensions/pstack/research.ts";
 import { childEnv, type SpawnOptions, type SubagentRun } from "../extensions/pstack/runner.ts";
 import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, setup } from "./wiring-helpers.ts";
 
@@ -453,3 +455,97 @@ test("the model rule has a line for each deep-research subagent, under the name 
 		assert.ok(skillFile("deep-research").includes(`\`${role}\``), role);
 	}
 });
+
+// The setup scripts install the web package and keep its search on Exa. Each marks the part that writes the file.
+const SEARCH_JSON = '{"webSearch": {"allowedProviders": ["exa"]}}\n';
+const setupScript = (name: string): string => readFileSync(join(PKG, "setup", name), "utf8");
+const writerPart = (script: string): string => /# web-search: begin\r?\n([\s\S]*?)# web-search: end/.exec(script)?.[1] ?? "";
+const hasSh = spawnSync("sh", ["-c", "exit 0"]).status === 0;
+const hasPowerShell = process.platform === "win32" && spawnSync("powershell", ["-NoProfile", "-Command", "exit 0"]).status === 0;
+
+for (const name of ["install.ps1", "install.sh"]) {
+	test(`${name} installs the pinned web package after pi-codegraph, names it in its header and writes the Exa-only file`, () => {
+		const script = setupScript(name);
+		const header = script.split(/\r?\n/).slice(0, 4).join("\n");
+		assert.ok(header.includes("pi-web-access"), "the header names it");
+		assert.ok(script.includes(`pi install '${WEB_PACKAGE}'`) || script.includes(`pi install ${WEB_PACKAGE}`), "installs the pin");
+		assert.ok(script.indexOf(WEB_PACKAGE) > script.indexOf("pi-codegraph@"), "after pi-codegraph");
+		assert.ok(script.indexOf("# web-search: begin") > script.indexOf(WEB_PACKAGE), "the file is written after the install");
+		const part = writerPart(script);
+		assert.ok(part.includes('{"webSearch": {"allowedProviders": ["exa"]}}'), "the exact content");
+		assert.ok(part.includes("PI_CODING_AGENT_DIR"), "Pi's agent folder");
+		assert.match(part, /web-search\.json/);
+		assert.match(part, name.endsWith(".sh") ? /\.pi\/web-search\.json/ : /\.pi\\web-search\.json/, "also looks for the older file");
+	});
+}
+
+test("install.sh parses", { skip: !hasSh }, () => {
+	assert.equal(spawnSync("sh", ["-n", join(PKG, "setup", "install.sh")]).status, 0);
+});
+
+test("install.ps1 parses and has no byte order mark", { skip: !hasPowerShell }, () => {
+	const file = join(PKG, "setup", "install.ps1");
+	const probe = `$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:PS1_FILE, [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { $_.Message }; exit 1 }`;
+	const r = spawnSync("powershell", ["-NoProfile", "-Command", probe], { encoding: "utf8", env: { ...process.env, PS1_FILE: file } });
+	assert.equal(r.status, 0, r.stdout);
+	assert.notDeepEqual([...readFileSync(file).subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+});
+
+type Home = { dir: string; home: string; agent: string; env: Record<string, string> };
+function tempHome(agentDir?: "custom"): Home {
+	const dir = mkdtempSync(join(tmpdir(), "pstack-websearch-"));
+	const home = join(dir, "home");
+	mkdirSync(home);
+	const agent = agentDir ? join(dir, "elsewhere") : join(home, ".pi", "agent");
+	const env: Record<string, string> = { HOME: home, USERPROFILE: home };
+	if (agentDir) env.PI_CODING_AGENT_DIR = agent;
+	return { dir, home, agent, env };
+}
+const cleanEnv = (extra: Record<string, string>) => {
+	const env = { ...process.env, ...extra };
+	if (!extra.PI_CODING_AGENT_DIR) delete env.PI_CODING_AGENT_DIR;
+	return env;
+};
+function runWriter(kind: "sh" | "ps1", h: Home): void {
+	const part = writerPart(setupScript(kind === "sh" ? "install.sh" : "install.ps1"));
+	assert.ok(part, "the marked part exists");
+	const file = join(h.dir, kind === "sh" ? "writer.sh" : "writer.ps1");
+	writeFileSync(file, kind === "sh" ? `set -eu\n${part}` : `$ErrorActionPreference = 'Stop'\n${part}`);
+	const r = kind === "sh"
+		? spawnSync("sh", [file], { env: cleanEnv(h.env), encoding: "utf8" })
+		: spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file], { env: cleanEnv(h.env), encoding: "utf8" });
+	assert.equal(r.status, 0, r.stderr + r.stdout);
+}
+
+for (const [kind, skip] of [["sh", !hasSh], ["ps1", !hasPowerShell]] as const) {
+	test(`the ${kind} part that writes web-search.json: new file, kept files, the older file, a custom agent folder`, { skip }, () => {
+		const made: string[] = [];
+		const fresh = (custom?: "custom") => { const h = tempHome(custom); made.push(h.dir); return h; };
+		try {
+			const none = fresh();
+			runWriter(kind, none);
+			assert.equal(readFileSync(join(none.agent, "web-search.json"), "utf8"), SEARCH_JSON);
+			assert.notDeepEqual([...readFileSync(join(none.agent, "web-search.json")).subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+
+			const kept = fresh();
+			mkdirSync(kept.agent, { recursive: true });
+			writeFileSync(join(kept.agent, "web-search.json"), '{"mine":1}');
+			runWriter(kind, kept);
+			assert.equal(readFileSync(join(kept.agent, "web-search.json"), "utf8"), '{"mine":1}');
+
+			const older = fresh();
+			mkdirSync(join(older.home, ".pi"), { recursive: true });
+			writeFileSync(join(older.home, ".pi", "web-search.json"), '{"old":1}');
+			runWriter(kind, older);
+			assert.equal(existsSync(join(older.agent, "web-search.json")), false);
+			assert.equal(readFileSync(join(older.home, ".pi", "web-search.json"), "utf8"), '{"old":1}');
+
+			const custom = fresh("custom");
+			runWriter(kind, custom);
+			assert.equal(readFileSync(join(custom.agent, "web-search.json"), "utf8"), SEARCH_JSON);
+			assert.equal(existsSync(join(custom.home, ".pi", "agent", "web-search.json")), false);
+		} finally {
+			for (const d of made) rmSync(d, { recursive: true, force: true });
+		}
+	});
+}

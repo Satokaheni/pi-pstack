@@ -55,3 +55,7 @@ if (Array.isArray(settings.packages)) {
 fs.writeFileSync(to, JSON.stringify(settings, null, 2) + "\n");
 ' "$src/settings.json" "$dst/settings.json"
 fi
+
+# Search stays on Exa in the container too. pi-web-access reads this from the agent folder, so it is written on every
+# start, after the copy above, and wins over one from the image.
+printf '%s\n' '{"webSearch": {"allowedProviders": ["exa"]}}' > "$dst/web-search.json"

@@ -549,6 +549,12 @@ test("agent-dir.sh links Pi's skill folders to the user-skills mounts, only when
 	assert.match(script, /ln -s "\$user_skills\/agents" \/home\/agent\/\.agents\/skills/);
 });
 
+test("agent-dir.sh writes the Exa-only file into the agent folder after copying the image's", () => {
+	const script = readFileSync(join(import.meta.dirname, "..", "sandbox", "agent-dir.sh"), "utf8");
+	assert.ok(script.includes(`printf '%s\\n' '{"webSearch": {"allowedProviders": ["exa"]}}' > "$dst/web-search.json"`));
+	assert.ok(script.indexOf("web-search.json") > script.indexOf("done\n"), "after the copy loop");
+});
+
 // A temp folder for the briefs and a host home with Pi's settings.json.
 function scratch(settings?: object): { dir: string; home: string; briefs: string; done: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), "pstack-launch-"));

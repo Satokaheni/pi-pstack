@@ -1,5 +1,5 @@
 # Sets up the Pi harness on a new Windows machine: Pi, the CodeGraph CLI, and the Pi packages
-# this repo is built around (pi-pstack, pi-tuck, pi-codegraph, agentmemory). Safe to run again.
+# this repo is built around (pi-pstack, pi-tuck, pi-codegraph, pi-web-access, agentmemory). Safe to run again.
 #   powershell -ExecutionPolicy Bypass -File setup\install.ps1
 param(
 	[string]$PstackSource = 'git:github.com/Satokaheni/pi-pstack'
@@ -32,6 +32,15 @@ Update-SessionPath
 Invoke-Step 'Install pi-pstack (skills, subagents, Chat/Agents dashboard)' { pi install $PstackSource }
 Invoke-Step 'Install pi-tuck 1.18.1 (model-free compaction)' { pi install 'npm:pi-tuck@1.18.1' }
 Invoke-Step 'Install pi-codegraph 0.10.0 (per-worktree CodeGraph)' { pi install 'npm:@henryqw/pi-codegraph@0.10.0' }
+Invoke-Step 'Install pi-web-access 0.48.0 (web search and page fetch for deep research)' { pi install 'npm:pi-web-access@0.48.0' }
+# Only Exa may be used. A new web-search.json would hide an older one at ~\.pi, so write one only when neither exists.
+# web-search: begin
+$agentDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $env:USERPROFILE '.pi\agent' }
+if (-not (Test-Path (Join-Path $agentDir 'web-search.json')) -and -not (Test-Path (Join-Path $env:USERPROFILE '.pi\web-search.json'))) {
+	New-Item -ItemType Directory -Force $agentDir | Out-Null
+	[IO.File]::WriteAllText((Join-Path $agentDir 'web-search.json'), '{"webSearch": {"allowedProviders": ["exa"]}}' + "`n")
+}
+# web-search: end
 Invoke-Step 'Connect agentmemory 0.9.35 to Pi (local, no API key)' { npx -y '@agentmemory/agentmemory@0.9.35' connect pi }
 
 Write-Host ''
