@@ -128,7 +128,7 @@ Not verified, so check before you rely on them:
 - **Whether a role bypass still applies to a non-admin fine-grained token.** If you would rather add the **Repository admin** role to the bypass list **For pull requests only** than use a second account, try `gh pr merge --admin` with the token once on a throwaway repository with the same ruleset. If it merges, use the second account.
 - **Whether a deletion rule on all branches (`~ALL`) blocks GitHub's automatic deletion of head branches after a merge.** Add one if you want story branches protected too, and check what happens to the branch of the next merged PR.
 
-What still remains: your own browser session on this machine, which a deliberate agent could reach. OS isolation, running agents as a separate user, is the fully local fix, and it is being designed separately.
+What still remains: your own browser session on this machine, which a deliberate agent could reach. Container isolation, described next, closes more of this: agents run in a container that never holds your credentials.
 
 The same ruleset from the command line, if you prefer (pstack never runs this; you do, with a login that has admin rights, before you switch this machine to the fine-grained token):
 
@@ -278,6 +278,44 @@ When an epic starts, pstack also checks that every agent the workflow names has 
 - **Files layer.** The package default comes first, then `~/.pi/agent/pstack/workflow.json`, then the repo's `.pi/pstack/workflow.json`, each over the one before. Settings merge field by field. The `project` and `story` lists replace whole: a file that has one replaces that list, and a file without it keeps the list below it. So a repo can turn on `autoMode` and keep the machine's steps. The rules run on the merged result, and an error names every file used, most specific first.
 - **An epic keeps the steps it started with.** It stores a copy of the workflow, so editing the file mid-epic changes only new epics. While an epic is active, the orchestrator is shown that epic's copy. A file that breaks a step rule mid-epic doesn't stop the active epic: it runs its stored steps and takes the other settings from the file, and no new epic starts until the file is fixed. A file that isn't valid JSON or doesn't fit the schema pauses the active epic: pstack spawns no role until the file loads.
 - **The old format is refused.** A file with `roles`, `maxRounds` or the `trackIssues`, `interrogateRisky` and `curator` switches won't load. Move each into the steps: a role becomes a step's `agent`, a round limit its `rounds`, and a switch whether the step is in the list. `interrogateRisky` is the `interrogate` review step with `"when": "risky"`.
+
+## Agent isolation
+
+pstack can run agent work in a container that holds none of your credentials. It is off until a container engine answers. pstack installs no engine: it uses Docker or Podman if one is already running, found from the commands your harness files and role files mention, then from your PATH. It starts, installs and repairs nothing.
+
+**What runs in the container.** Every subagent and role run, each story's worktree and its test and check commands, the epic folder's spec, plans and proof, and, with orchestrator mode on, the main session's `bash`, `grep`, `find`, `ls` and `read`. There is one container per Pi session, running as a non-root user with every capability dropped, a read-only root file system, and the default bridge network. Your checkout is mounted read-only. Work goes in a Docker or Podman volume, `pstack-repo-<hash>`, and a shared `pstack-cache` volume holds npm's cache. No engine socket is mounted. The container gets no `GH_TOKEN`, no ssh agent, no git config and no `gh` login. The only environment it gets is `PSTACK_*` names and the model key for the provider a role uses, read from Pi's `auth.json` (`api_key` entries only; an OAuth login gives no key, so such a run stops at start and names the provider).
+
+**How work comes back.** pstack pushes, opens PRs and writes issues itself, on the host, as before. A story's branch comes out of the container as a git bundle, which pstack fetches into your repo with object checks. A subagent that edits your checkout in place (an own-session subagent) works on a copy in the container. Its edits come back as a patch that pstack builds on the host from git trees, never from text the agent wrote, and applies to your checkout. Some paths are refused, because they could run a command with your credentials: links, submodules, git and hook folders, editor and coding-agent settings, and Pi and pstack settings. The list is `DENIED_PATHS` in `extensions/pstack/container.ts`. A refused result is kept, and nothing from it is applied.
+
+**Status.** The dashboard and `/isolation` show one of these:
+
+- `isolated: docker` or `isolated: podman`, with ` (outside: <tool names>)` added when `orchestratorAllowTools` lists tools that still run on the host;
+- `not isolated: no container engine answered`;
+- `not isolated: probe found <what>`.
+
+Isolation is claimed only after a probe runs inside the container as an agent would and finds no way to a GitHub credential: a token in the environment, a `gh` login, a git credential, your credential files through any mount, an agent or D-Bus socket, a canary file pstack writes to your home, or a credential in `/src`'s git config. If the probe finds anything, or no engine answers, pstack runs agents as it did before, on the host, with the protections in [Merging stays with you](#merging-stays-with-you). `/isolation` checks again and also prints which engine was chosen and which file named it. To override the choice, set `"engine"` in `~/.pi/agent/pstack/isolation.json`.
+
+**Settings** (in `workflow.json`):
+
+- `requireIsolation` (default `false`). When `true`, pstack starts no agent unless the container is up and the probe passed, instead of falling back to the host.
+- `isolation.image`. A base image for the agent image, such as one with your project's toolchain. pstack builds its own layer on top of it. It must be Debian or Ubuntu based, with `apt-get`; Alpine is refused.
+
+pstack builds the image from the pinned Pi, pstack itself, and the `npm:` packages in your `~/.pi/agent/settings.json`. Packages from other sources are left out, and `/isolation` lists them.
+
+An epic keeps the mode it started in. If the engine stops mid-epic (Docker Desktop quits, say), a container epic pauses with a message and never moves to the host, because its code is in the volume. A plain epic stays plain when an engine appears. Runtime proofs that need a container engine (`docker run`, `podman compose up`) cannot run in the container, so a plan in a container epic records them as `none`, and you accept or reject the story.
+
+pstack's own git and gh calls, the ones that do hold your credentials, run with hooks off, and its push uses `--no-verify`.
+
+### What stays open
+
+The container does not close these:
+
+- **GitHub Actions.** A workflow in code pstack pushes can run with the repository's Actions token. In each repository's **Settings → Actions → General**, set the default workflow token to read-only, and turn off **Allow GitHub Actions to create and approve pull requests**. The [ruleset](#guarantee-github-ruleset) covers the rest.
+- **Code you run yourself.** Agent-written code is data until you run it. `npm test` on a fetched branch, run on the host by you, has your credentials.
+- **The main session with orchestrator mode off.** `/orchestrator off` gives you normal Pi on the host with your credentials, because you drive it.
+- **Ignored secret files in the checkout.** The checkout is mounted read-only into the container, and an agent can read any file in it, ignored ones included (a `.env`, say). The probe flags a GitHub token or credential it finds there, and `isolated` is not claimed while it does. Other secrets are yours to keep out of the checkout.
+
+The real-engine test, `test/container.integration.test.ts`, runs only where an engine answers, and is skipped otherwise. `.github/workflows/integration.yml` runs it on Ubuntu for each pull request, where Docker is installed.
 
 ## Cheap test runs
 

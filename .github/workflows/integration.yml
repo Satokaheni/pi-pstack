@@ -1,0 +1,30 @@
+name: integration
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # package.json lists Pi as a peerDependency with "*", so it pins nothing. This is the Pi the tests were
+      # last run against (the version in node_modules here, and the "Pi 1.10" the plans name). Change it with Pi.
+      PI_VERSION: 1.10.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Pi
+        run: npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
+      # Docker is on the runner, so the real-engine test in test/container.integration.test.ts runs here.
+      - name: Test
+        run: |
+          export PI_NODE_MODULES="$(npm root -g)"
+          npm test
