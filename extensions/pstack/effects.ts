@@ -11,7 +11,7 @@ import { isForbiddenRemote } from "./orchestrator-mode.ts";
 import type { PrStateFetcher } from "./pr-state.ts";
 import type { CuratorResult, IssueDraft } from "./results.ts";
 import { parseRole, type Role } from "./roles.ts";
-import { isSandboxPaused, type Sandbox, type Tree } from "./sandbox.ts";
+import { isSandboxPaused, type Sandbox, SandboxPaused, type Tree } from "./sandbox.ts";
 import { findStep } from "./steps.ts";
 import { epicDir, lessonsFile } from "./store.ts";
 import type { WorkflowConfig } from "./workflow.ts";
