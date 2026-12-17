@@ -120,7 +120,7 @@ test("orchestrator mode keeps only allowed tools, plus workflow.json orchestrato
 	await start();
 	assert.deepEqual(
 		[...active()].sort(),
-		["ask_user", "bash", "epic", "find", "grep", "ls", "mcp__docs__search", "read", "save_report", "task", "task_control", "todo"],
+		["ask_user", "bash", "epic", "find", "grep", "ls", "mcp__docs__search", "notes", "read", "save_report", "task", "task_control", "todo"],
 	);
 	for (const name of ["powershell", "mcp__fs__write_file", "edit", "write"]) {
 		const blocked = (await emit("tool_call", toolCall(name, { command: "Get-ChildItem", path: "x" }), ctx)) as { block: boolean; reason: string };

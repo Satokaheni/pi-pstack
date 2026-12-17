@@ -85,7 +85,7 @@ export function fakePi() {
 				resolve(text);
 			});
 		});
-	return { pi: pi as never, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, declare, log, emitted, extraTools };
+	return { pi: pi as never, api, tools, commands, emit, activeCalls, messages, nextMessage, active: () => active, declare, log, emitted, extraTools };
 }
 
 export type FakePi = ReturnType<typeof fakePi>;

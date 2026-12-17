@@ -7,7 +7,7 @@ import { ALL_MODELS, dirs, type FakePi, freshDirs, removeDirs, requestTools, set
 
 const HELPER_ENV = { PSTACK_SUBAGENT_ID: "a1", PSTACK_DEPTH: "1", PSTACK_READONLY_HELPER: "1" };
 const SEARCH = ["find", "grep", "ls"];
-const MAIN = ["ask_user", "bash", "epic", "find", "grep", "ls", "read", "save_report", "task", "task_control", "todo"];
+const MAIN = ["ask_user", "bash", "epic", "find", "grep", "ls", "notes", "read", "save_report", "task", "task_control", "todo"];
 
 beforeEach(freshDirs);
 afterEach(() => {
