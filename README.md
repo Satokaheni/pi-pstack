@@ -25,7 +25,7 @@ The script is safe to run again. It installs:
 | Piece | What it does |
 | --- | --- |
 | [Pi](https://pi.dev) | The agent harness. Uses the official installer, which also installs Node.js 22.19+ if it's missing. |
-| pi-pstack (this repo) | 58 pstack skills plus `orchestrate`, `deep-research`, `deslop` and `thermo-nuclear-code-quality-review`, the orchestrator and its default roles, the `task` subagent tool, `todo`, `ask_user`, and the Chat / Agents dashboard. |
+| pi-pstack (this repo) | 58 pstack skills plus `orchestrate`, `deep-research`, `deslop`, `thermo-nuclear-code-quality-review`, `domain-modeling` and `grilling`, the orchestrator and its default roles, the `task` subagent tool, `todo`, `notes`, `ask_user`, and the Chat / Agents dashboard. |
 | [pi-tuck](https://www.npmjs.com/package/pi-tuck) 1.18.1 | Compacts long sessions without calling a model. |
 | [pi-codegraph](https://www.npmjs.com/package/@henryqw/pi-codegraph) 0.10.0, with the CodeGraph CLI 1.6.7 | A code graph for each worktree, so agents find code without grepping. It asks before it indexes a repo. |
 | [pi-web-access](https://www.npmjs.com/package/pi-web-access) 0.48.0 | Searches the web (through Exa, no key needed) and reads pages, for [`deep-research`](#deep-research). Search terms leave your machine. |
@@ -87,7 +87,7 @@ The default flow (a [workflow file](#workflow-file) can change it):
 | --- | --- |
 | `/approve` | Approves the reported plan, so the stories start. |
 | `/auto on\|off` | Auto mode skips the plan approval and the Curator's confirmation for this session. It skips nothing else: a Curator edit that changes a role's model, thinking, readonly, kind or skills still waits for you. The tab bar shows `AUTO`. |
-| `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `ask_user`, `save_report`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. While it is on, this session's `bash` and `powershell` run without your GitHub credentials. In every mode and session, pstack refuses the commands it recognizes as merging a PR or deleting a remote branch (best effort; see below). |
+| `/orchestrator on\|off` | Orchestrator mode is on by default: the main session keeps only read-only tools, `bash` without writes, and its own tools (`task`, `epic`, `todo`, `notes`, `ask_user`, `save_report`), plus any you list in `orchestratorAllowTools`. Off gives you normal Pi for this session. The tab bar shows `ORCH` while it is on. While it is on, this session's `bash` and `powershell` run without your GitHub credentials. In every mode and session, pstack refuses the commands it recognizes as merging a PR or deleting a remote branch (best effort; see below). |
 | `/curator-history` | Lists the Curator's edits to your role files, newest first: id, time, role, epic and a one-line reason. |
 | `/curator-undo <id>` | Puts a role file back as it was before that Curator edit (an edit that created your copy removes it, so the packaged role applies again). With no id it lists the last 10 edits. The undo is recorded too, so you can undo it. |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: accept it as it is, grant n more rounds (default 1), or drop it and block the stories that depend on it. |
@@ -279,6 +279,25 @@ Neither kind of subagent has a shell, or an edit or write tool. Repositories and
 
 To use others, add them to the list (see [pi-web-access](https://www.npmjs.com/package/pi-web-access)). Without this setting, a failed Exa search can go to another provider and use a paid key you have in Pi, such as OpenAI's. The setting limits search only: opening a YouTube link can use a Gemini or Perplexity key if you have one set.
 
+## Working notes
+
+A long session is cut from time to time: pi-tuck, or Pi itself, replaces the old conversation with a summary. What a summary loses first is why something was decided. So the agent keeps short notes with the `notes` tool: the goal, each decision with its reason, and the questions still open. After every cut, pstack puts them back right before the summary. This works in the main session and in subagents, whoever makes the cut.
+
+- `/notes` shows you the notes. To change one, tell the agent.
+- The notes belong to the session. They come back with `/resume` and follow its branches, and a new session starts without any.
+- They hold at most 8,000 characters. At the limit, the agent has to drop what no longer matters.
+- If a session is cut before any notes exist, pstack asks the agent to write them from the summary.
+- The `researcher` and `report-writer` helpers have no `notes` tool.
+
+Notes are for one session. Two skills help with what should outlive it:
+
+| Skill | What it does |
+| --- | --- |
+| `/skill:grilling` | Interviews you about a plan before anything is built. It asks every question that can be answered now in one round, each with a recommended answer, until nothing is left open. |
+| `/skill:domain-modeling` | Settles what the project's words mean, in `GLOSSARY.md`, and records the few decisions worth it in `docs/adr/`. |
+
+The agent may also start either one itself when a request fits. When the root of the checkout has a `GLOSSARY.md`, a `GLOSSARY-MAP.md` or a `docs/adr` folder, pstack tells every session and subagent to use it.
+
 ## Loops, limits and long reports
 
 - **Loops.** When an agent makes the same tool call with the same arguments 3, 5 or 8 times in a row, pstack adds a reminder to the result. It never blocks the call. Calls that Pi itself turns down, such as one with a missing argument, are not counted.
@@ -447,4 +466,4 @@ pi --model anthropic/claude-haiku-4-5 --thinking off
 
 pstack is by Lauren Tan ([poteto](https://x.com/poteto)) and is MIT licensed. This port keeps that license (see [LICENSE](LICENSE)). The Pi extension in `extensions/pstack` and the setup scripts are additions made for this port.
 
-`skills/deslop` and `skills/thermo-nuclear-code-quality-review` are copied from Cursor's [cursor-team-kit](https://github.com/cursor/plugins/tree/main/cursor-team-kit) (MIT, Copyright (c) Cursor). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+`skills/deslop` and `skills/thermo-nuclear-code-quality-review` are copied from Cursor's [cursor-team-kit](https://github.com/cursor/plugins/tree/main/cursor-team-kit) (MIT, Copyright (c) Cursor). `skills/domain-modeling` and `skills/grilling` are copied from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT, Copyright (c) 2026 Matt Pocock). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

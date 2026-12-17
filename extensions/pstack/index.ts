@@ -44,6 +44,7 @@ import { chooseSandbox } from "./isolation.ts";
 import { openPr, pushContextFor, runCommand, runTool } from "./mechanics.ts";
 import { EFFORTS, type Effort, resolveModel, shortModel } from "./models.ts";
 import { type Board, planPending } from "./next.ts";
+import { changeNotes, NOTES_ENTRY, notesOf, notesText, withNotesAfterCut } from "./notes.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { HEARTBEAT_MS, startHeartbeat } from "./owners.ts";
 import { epicLeft, storyLeft } from "./epic-estimate.ts";
@@ -982,6 +983,13 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		} else if (event.reason === "quit" || event.reason === "reload") manager?.stopAll(event.reason === "quit" ? "quit" : "stopped");
 	});
 
+	// After every extension's context handlers, where pi-tuck puts in a cut it has not saved yet. It can still cut in its own
+	// context_with_system handler; that one request then carries the notes of the cut before.
+	pi.on("context_with_system", (event, ctx) => {
+		const messages = withNotesAfterCut(event.messages, ctx.sessionManager.getBranch(), pi.getActiveTools().includes("notes"));
+		return messages && { messages };
+	});
+
 	pi.on("before_agent_start", async (event, ctx) => {
 		repeats.reset();
 		reminders.clear();
@@ -997,6 +1005,8 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 			event.systemPromptOptions.selectedTools = [...tools, ...tools.slice(0, 1)];
 		}
 		const rules = modelRules();
+		const project = checkoutRoot(ctx.cwd) ?? ctx.cwd;
+		const has = (...parts: string[]) => fs.existsSync(path.join(project, ...parts));
 		const lines = [
 			`pstack is installed at ${PKG_DIR}. Its skills use Cursor tool names. Before you follow any pstack skill, read ${ADAPTER} once per session. It maps those names to Pi.`,
 			`The poteto-mode skill is ${path.join(PKG_DIR, "skills", "poteto-mode", "SKILL.md")}.`,
@@ -1005,6 +1015,9 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		];
 		if (rules) lines.push(`pstack model roles, from ${rules.file}:`, rules.text);
 		else lines.push("No pstack model rule exists yet. Each role uses its skill's default until /skill:setup-pstack writes ~/.pi/agent/pstack-models.md.");
+		const glossary = ["GLOSSARY-MAP.md", "GLOSSARY.md"].find((name) => has(name));
+		if (glossary) lines.push(`${glossary} at the project's root fixes what its terms mean. Read it before you plan, write or review code here, and use its words.`);
+		if (has("docs", "adr")) lines.push("docs/adr records decisions of this project and why they were made. Read the ones that touch your change before you go against them.");
 		if (subagentId) {
 			lines.push(
 				"",
@@ -1346,7 +1359,38 @@ export default function pstack(pi: ExtensionAPI, overrides: Partial<PstackDeps> 
 		},
 	});
 
+	pi.registerTool({
+		name: "notes",
+		label: "Notes",
+		description:
+			"Add to your working notes for this session: the goal, decisions with their reason, and open questions. They stay whole when the old conversation is cut to a summary. Each call adds to the earlier notes; goal replaces the goal, and drop removes notes by id, such as a question that got its answer. With no arguments it returns the notes.",
+		promptSnippet: "Keep working notes that stay when the old conversation is cut.",
+		promptGuidelines: [
+			"Call notes when the goal is clear or changes, when the user settles something, when you choose between real alternatives, and when a question stays open. One short line each. The old conversation can be cut at any time, and the reasons behind choices are what a summary loses. Steps and progress go in todo, not in notes.",
+		],
+		parameters: Type.Object({
+			goal: Type.Optional(Type.String({ description: "What the user wants in the end, in one line" })),
+			decisions: Type.Optional(Type.Array(Type.Object({ what: Type.String(), why: Type.String({ description: "The reason, and what was turned down" }) }))),
+			questions: Type.Optional(Type.Array(Type.String(), { description: "Questions still open" })),
+			drop: Type.Optional(Type.Array(Type.String(), { description: "Ids of notes that no longer hold, such as d2 or q3" })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const before = notesOf(ctx.sessionManager.getBranch());
+			const made = changeNotes(before, params);
+			if ("refused" in made) return text(made.refused);
+			if (notesText(made.notes) !== notesText(before)) pi.appendEntry(NOTES_ENTRY, made.notes);
+			return text(made.said);
+		},
+	});
+
 	if (!subagentId) {
+		pi.registerCommand("notes", {
+			description: "Show the agent's working notes: the goal, decisions and open questions it keeps when the old conversation is cut",
+			handler: async (_args, ctx) => {
+				ctx.ui.notify(notesText(notesOf(ctx.sessionManager.getBranch())) || "No working notes yet. Ask the agent to note something, or let it do so as you work.", "info");
+			},
+		});
+
 		// The orchestrator cannot write files: this is how it saves a report. It runs in Pi's own process on the host, like todo and epic.
 		pi.registerTool({
 			name: "save_report",

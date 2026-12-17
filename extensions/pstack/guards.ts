@@ -4,7 +4,7 @@
 /** The identical calls in a row that draw a reminder. Past the last, a subagent's turn limit is what stops it. */
 const REMIND_AT = [3, 5, 8];
 /** Bookkeeping between two calls: it neither counts nor ends a row. */
-const NOT_COUNTED = new Set(["todo", "report_step"]);
+const NOT_COUNTED = new Set(["todo", "notes", "report_step"]);
 
 /** The value with every object's keys in order, so the same arguments always read the same. */
 function ordered(value: unknown): unknown {

@@ -157,7 +157,7 @@ test("a persona's first request has its whole tool list, whatever is active and 
 
 test("a helper without a type has only the tools it may use", async () => {
 	const { requestTools } = await helperProcess({ PSTACK_READONLY_HELPER: "1" }, { before: webLoaderOnly });
-	assert.deepEqual(await requestTools(), ["bash", "find", "grep", "ls", "mcp_search", "read", "report_step", "task", "task_control", "todo"]);
+	assert.deepEqual(await requestTools(), ["bash", "find", "grep", "ls", "mcp_search", "notes", "read", "report_step", "task", "task_control", "todo"]);
 });
 
 test("only a subagent that can open a pull request is told how to report one", async () => {

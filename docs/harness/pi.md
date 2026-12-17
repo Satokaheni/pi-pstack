@@ -2,7 +2,7 @@
 
 pstack skills use Cursor names. In Pi, read this file once per session, then map each Cursor name in a skill with the tables below. `<pstack>` means the folder that holds `skills/`, `agents/` and `docs/`. The pstack extension names its absolute path in your system prompt. If a Cursor field has no row, drop it and say so. Never pass a field or value the tool schema rejects.
 
-The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user` and `todo`. It also adds `epic` and `save_report` in the main session only, `report_step` in subagents, and `submit_result` in role subagents only. Pi has no other subagent, question or todo tool.
+The pstack extension adds the tools this file names: `task`, `task_control`, `ask_user`, `todo` and `notes`. It also adds `epic` and `save_report` in the main session only, `report_step` in subagents, and `submit_result` in role subagents only. Pi has no other subagent, question or todo tool.
 
 ## Tools
 
@@ -11,6 +11,7 @@ The pstack extension adds the tools this file names: `task`, `task_control`, `as
 | `Task` | `task`. See Subagent fields. |
 | `AskQuestion` | `ask_user`. In the main session each question needs a `recommendation`, and the call needs `duck_run`: the id of a finished `task` with `role` `rubber-duck` on the decision, started after your previous `ask_user`. In print mode (`pi -p`) it has no UI and hands the questions back with the duck's second opinion. Then ask in plain text. |
 | Open a todolist | `todo`. Send the whole list each time with one item `in_progress`. The user sees it under the pstack dashboard. |
+| None: what must outlive a cut of the conversation | `notes`: the goal, decisions with their reason, and open questions. Each call adds to the earlier notes, and `drop` removes some by id. After a cut, pstack puts them back before the summary. |
 | Run another pstack skill (`/name` or "the **name** skill") | `read` `<pstack>/skills/<name>/SKILL.md` and follow it. When you tell the user to type it, write `/skill:<name>`. |
 | `Grep`, `Glob` | `grep` and `find` when the session has them. Otherwise `bash` with `rg`. |
 | `ReadFile`, `StrReplace`, `Write`, `Shell` | `read`, `edit`, `write`, `bash`. |
@@ -97,7 +98,7 @@ Agents must not merge, bypass a rule, or create, edit or delete a ruleset, and G
 | --- | --- |
 | `/approve` | Approves the reported plan. Only the user can approve. |
 | `/auto on\|off` | Auto mode for this session: skips the plan approval and the Curator's confirmation, nothing else. A Curator edit that changes a role's settings still waits for the user. The tab bar shows `AUTO`. |
-| `/orchestrator on\|off` | Orchestrator mode for this session. On keeps only `read`, `grep`, `find`, `ls`, `bash` (writes blocked), `task`, `task_control`, `epic`, `todo`, `ask_user`, `save_report` and the tools in `workflow.json` `orchestratorAllowTools`; a `task` without `role` is a read-only helper under the same limits. Off restores the other tools. The tab bar shows `ORCH` while it is on. |
+| `/orchestrator on\|off` | Orchestrator mode for this session. On keeps only `read`, `grep`, `find`, `ls`, `bash` (writes blocked), `task`, `task_control`, `epic`, `todo`, `notes`, `ask_user`, `save_report` and the tools in `workflow.json` `orchestratorAllowTools`; a `task` without `role` is a read-only helper under the same limits. Off restores the other tools. The tab bar shows `ORCH` while it is on. |
 | `/story <id> pass\|retry [n]\|drop` | Resolves a stuck story: continue as if the loop passed, grant n more rounds (default 1), or drop it and block its dependents. `/story spec retry [n]\|pass` does the same for the spec loop. `retry` on a story at `pr` whose PR failed to open tries the PR again. |
 | `/replan spec\|split` | Sends an epic's plan, while it awaits approval, back to the spec or the story split. Its stories are cleared. |
 

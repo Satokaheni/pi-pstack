@@ -44,6 +44,7 @@ test("todo and report_step between the calls do not hide a loop, and draw no rem
 	for (let i = 0; i < 9; i++) assert.equal(calls.note("report_step", { step: "Read" }), undefined);
 	calls.note("read", { path: "a.ts" });
 	calls.note("todo", { items: [] });
+	calls.note("notes", { goal: "G" });
 	assert.ok(calls.note("read", { path: "a.ts" }));
 });
 
